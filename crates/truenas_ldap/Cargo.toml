@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_ldap"
+version = "0.1.0"
+description = "LDAP's client protocol without I/O, with SASL GSSAPI and GSS-SPNEGO binds and their layers"
+categories = ["network-programming"]
+keywords = ["ldap", "sasl", "gssapi", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["client"]
+client = [
+  "truenas_ros/net-client-starttls",
+  "truenas_ros/net-client-async",
+  "dep:truenas_ktls",
+  "dep:truenas_dns",
+  "truenas_dns/client",
+]
+
+[dependencies]
+truenas_gssapi = { path = "../truenas_gssapi" }
+# The resolver that a connect looks its host up through, on the loop.
+truenas_dns = { path = "../truenas_dns", default-features = false, optional = true }
+
+# Pinned to commits of truenas_ros and truenas_ros_utils, so that a change there reaches this crate through a
+# deliberate edit here.
+[dependencies.truenas_ros]
+git = "https://github.com/truenas/truenas_ros"
+rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+default-features = false
+features = ["secrets"]
+
+[dependencies.truenas_ktls]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+optional = true
+
+[dev-dependencies]
+tempfile = "3"
+# Stands up the realm that the SASL suite binds in, and acquires its client ticket.
+truenas_krb5 = { path = "../truenas_krb5" }
+# The userspace TLS server that the client suite's TLS cases run against.
+openssl = "0.10"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "message"
+path = "tests/message.rs"
+
+[[test]]
+name = "filter"
+path = "tests/filter.rs"
+
+[[test]]
+name = "dn"
+path = "tests/dn.rs"
+
+[[test]]
+name = "extended"
+path = "tests/extended.rs"
+
+[[test]]
+name = "syntax"
+path = "tests/syntax.rs"
+
+[[test]]
+name = "connection"
+path = "tests/connection.rs"
+
+[[test]]
+name = "robustness"
+path = "tests/robustness.rs"
+
+[[test]]
+name = "gss"
+path = "tests/gss.rs"
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client"]
+
+[[test]]
+name = "pool"
+path = "tests/pool.rs"
+required-features = ["client"]
+
+[[test]]
+name = "slapd"
+path = "tests/slapd.rs"
+required-features = ["client"]

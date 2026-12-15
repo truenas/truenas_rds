@@ -1,0 +1,348 @@
+// SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+// SPDX-License-Identifier: MIT
+#![allow(unsafe_code)]
+
+use crate::buf::{OwnedBuffer, borrowed, channel_bindings};
+use crate::context::Context;
+use crate::cred::AcceptorCred;
+use crate::error::{Error, Result, RoutineError, continues};
+use crate::ffi;
+use crate::name::Name;
+use crate::oid::Oid;
+
+bitflags::bitflags! {
+    /// Flags a completed context reports (RFC 2744 §3.7's `ret_flags`).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    pub struct ContextFlags: u32 {
+        /// The initiator delegated credentials.
+        const DELEGATED = ffi::GSS_C_DELEG_FLAG;
+        /// The initiator authenticated the acceptor in turn.
+        const MUTUAL = ffi::GSS_C_MUTUAL_FLAG;
+        /// Replay detection is active for per-message tokens.
+        const REPLAY = ffi::GSS_C_REPLAY_FLAG;
+        /// Sequencing is enforced for per-message tokens.
+        const SEQUENCE = ffi::GSS_C_SEQUENCE_FLAG;
+        /// Confidentiality is available.
+        const CONF = ffi::GSS_C_CONF_FLAG;
+        /// Integrity is available.
+        const INTEG = ffi::GSS_C_INTEG_FLAG;
+        /// The initiator is anonymous.
+        const ANON = ffi::GSS_C_ANON_FLAG;
+        /// Per-message protection is ready before the context completes.
+        const PROT_READY = ffi::GSS_C_PROT_READY_FLAG;
+        /// The context may be exported and imported elsewhere.
+        const TRANS = ffi::GSS_C_TRANS_FLAG;
+
+        const _ = !0;
+    }
+}
+
+/// One outcome of a step of an acceptor or an initiator.
+#[derive(Debug)]
+pub enum Step {
+    /// The handshake needs another leg: send these bytes to the peer and
+    /// feed its reply back to the next step.
+    Continue {
+        /// The token to send the peer, which is never empty on a continue.
+        token: Vec<u8>,
+    },
+    /// The context is established. `token`, when non-empty, is the final
+    /// leg still owed to the peer, such as an acceptor's reply to mutual
+    /// authentication. An acceptor's established identity is read from the
+    /// [`Acceptor`].
+    Complete {
+        /// The final token owed to the peer, or empty when none is.
+        token: Vec<u8>,
+    },
+}
+
+struct State {
+    context: ffi::gss_ctx_id_t,
+    established: bool,
+    source: Option<Name>,
+    mech: Option<Oid>,
+    flags: ContextFlags,
+    bindings: Option<Vec<u8>>,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            context: std::ptr::null_mut(),
+            established: false,
+            source: None,
+            mech: None,
+            flags: ContextFlags::empty(),
+            bindings: None,
+        }
+    }
+
+    fn step(&mut self, cred: ffi::gss_cred_id_t, token: &[u8]) -> Result<Step> {
+        let mut input = borrowed(token);
+        let mut bindings = self.bindings.as_deref().map(channel_bindings);
+        let bindings = bindings.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        let mut out = OwnedBuffer::empty();
+        let mut src: ffi::gss_name_t = std::ptr::null_mut();
+        let mut mech: ffi::gss_OID = std::ptr::null_mut();
+        let mut ret_flags: ffi::OM_uint32 = 0;
+        let mut minor: ffi::OM_uint32 = 0;
+
+        // SAFETY: the context handle is null on the first call and owned by
+        // this value after it. The input token, and the bindings where there
+        // are any, are borrowed for the call. `OwnedBuffer` releases the out
+        // token, and the source name and the mechanism are outputs that the
+        // library owns, handled below. No delegation out-parameter is passed.
+        let major = unsafe {
+            ffi::gss_accept_sec_context(
+                &mut minor,
+                &mut self.context,
+                cred,
+                &mut input,
+                bindings,
+                &mut src,
+                &mut mech,
+                out.as_mut_ptr(),
+                &mut ret_flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+
+        if !src.is_null() {
+            self.source = Some(Name::from_raw(src));
+        }
+        // SAFETY: null or a static descriptor the library keeps.
+        if let Some(oid) = unsafe { Oid::from_raw(mech) } {
+            self.mech = Some(oid);
+        }
+
+        let supplementary = crate::error::check(major, minor, self.mech.as_ref())?;
+
+        self.flags = ContextFlags::from_bits_retain(ret_flags);
+        if continues(supplementary)? {
+            Ok(Step::Continue { token: out.to_vec() })
+        } else {
+            self.established = true;
+            Ok(Step::Complete { token: out.to_vec() })
+        }
+    }
+
+    fn source_name(&self) -> Option<&Name> {
+        self.established.then_some(self.source.as_ref()).flatten()
+    }
+
+    fn take_context(&mut self) -> Result<Context> {
+        if !self.established {
+            return Err(Error::synthetic(
+                (RoutineError::NO_CONTEXT as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
+                "the context is not established".to_string(),
+            ));
+        }
+        let raw = std::mem::replace(&mut self.context, std::ptr::null_mut());
+        Ok(Context::new(
+            raw,
+            self.source.take(),
+            self.mech.take(),
+            self.flags,
+        ))
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.context.is_null() {
+            return;
+        }
+        // SAFETY: this value established the context, wholly or in part, and
+        // deletes it exactly once without asking for an output token.
+        unsafe {
+            let mut minor: ffi::OM_uint32 = 0;
+            ffi::gss_delete_sec_context(&mut minor, &mut self.context, std::ptr::null_mut());
+        }
+    }
+}
+
+/// An accept-side security context, stepped one token at a time.
+///
+/// Kerberos completes in a single step, and SPNEGO may take an extra leg
+/// to settle the mechanism. Either way the loop is the same. Feed the
+/// initiator's token, send back any token the step yields, and stop when
+/// the step completes.
+///
+/// It borrows its credential, so it stays on the thread that holds it.
+/// [`OwningAcceptor`] is the same loop over a credential of its own.
+pub struct Acceptor<'cred> {
+    cred: &'cred AcceptorCred,
+    state: State,
+}
+
+impl<'cred> Acceptor<'cred> {
+    /// Start an acceptor against a credential (see
+    /// [`AcceptorCred::acquire`]).
+    pub fn new(cred: &'cred AcceptorCred) -> Acceptor<'cred> {
+        Acceptor {
+            cred,
+            state: State::new(),
+        }
+    }
+
+    /// Feed one initiator token.
+    ///
+    /// On failure this returns `Err` and drops any error token the mechanism
+    /// produced.
+    ///
+    /// Calling again after [`Step::Complete`] is a usage error the library
+    /// reports, not a panic here.
+    pub fn step(&mut self, token: &[u8]) -> Result<Step> {
+        self.state.step(self.cred.raw(), token)
+    }
+
+    /// Hold the initiator to channel bindings that carry `data` as their
+    /// application data and no address, as
+    /// [`Initiator::with_channel_bindings`](crate::Initiator::with_channel_bindings)
+    /// sends them. An initiator's other bindings are refused with the
+    /// routine error `BAD_BINDINGS`. Set before the first step.
+    pub fn set_channel_bindings(&mut self, data: &[u8]) {
+        self.state.bindings = Some(data.to_vec());
+    }
+
+    /// Whether the context is established.
+    pub fn is_established(&self) -> bool {
+        self.state.established
+    }
+
+    /// The authenticated initiator, once established, and `None` while the
+    /// handshake is under way, so a caller cannot read an identity the
+    /// exchange has not yet proven.
+    /// This is the name to map to a local account with
+    /// [`Name::localname`](crate::Name::localname).
+    pub fn source_name(&self) -> Option<&Name> {
+        self.state.source_name()
+    }
+
+    /// The PAC of the initiator's ticket, where the library authenticated it,
+    /// as [`Name::pac`] gives it.
+    pub fn source_pac(&self) -> Result<Option<Vec<u8>>> {
+        match self.source_name() {
+            Some(name) => name.pac(),
+            None => Ok(None),
+        }
+    }
+
+    /// The mechanism that settled the context (Kerberos, once SPNEGO has
+    /// negotiated it).
+    pub fn mechanism(&self) -> Option<&Oid> {
+        self.state.mech.as_ref()
+    }
+
+    /// The flags the established context reports.
+    pub fn flags(&self) -> ContextFlags {
+        self.state.flags
+    }
+
+    /// The established context on its own, which no longer needs the
+    /// credential and signs, checks, seals and opens messages. An
+    /// acceptor whose exchange has not completed is refused with the
+    /// routine error `NO_CONTEXT`, and the exchange is lost with it.
+    pub fn into_context(mut self) -> Result<Context> {
+        self.state.take_context()
+    }
+}
+
+impl std::fmt::Debug for Acceptor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Acceptor")
+            .field("established", &self.state.established)
+            .field("mechanism", &self.state.mech)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An accept-side security context over a credential of its own, stepped
+/// one token at a time as an [`Acceptor`] is.
+///
+/// It owns the credential, so it moves between threads and outlives the
+/// call that made it, and an exchange that needs another leg can wait for
+/// it. A thread that accepts away from the one that keeps the key table
+/// acquires a credential of its own, as [`AcceptorCred::from_keytab`]
+/// does, and steps here.
+pub struct OwningAcceptor {
+    cred: AcceptorCred,
+    state: State,
+}
+
+// SAFETY: the credential is `Send` and read only, and the context is used
+// from one thread at a time, which the raw pointer field guarantees by
+// denying `Sync`, and the library binds neither to a thread.
+unsafe impl Send for OwningAcceptor {}
+
+impl OwningAcceptor {
+    /// Start an acceptor over `cred`, which it keeps.
+    pub fn new(cred: AcceptorCred) -> OwningAcceptor {
+        OwningAcceptor {
+            cred,
+            state: State::new(),
+        }
+    }
+
+    /// Feed one initiator token, as [`Acceptor::step`] does.
+    pub fn step(&mut self, token: &[u8]) -> Result<Step> {
+        self.state.step(self.cred.raw(), token)
+    }
+
+    /// Hold the initiator to channel bindings, as
+    /// [`Acceptor::set_channel_bindings`] does.
+    pub fn set_channel_bindings(&mut self, data: &[u8]) {
+        self.state.bindings = Some(data.to_vec());
+    }
+
+    /// Whether the context is established.
+    pub fn is_established(&self) -> bool {
+        self.state.established
+    }
+
+    /// The authenticated initiator, once established, as
+    /// [`Acceptor::source_name`] gives it.
+    pub fn source_name(&self) -> Option<&Name> {
+        self.state.source_name()
+    }
+
+    /// The PAC of the initiator's ticket, where the library authenticated it,
+    /// as [`Name::pac`] gives it.
+    pub fn source_pac(&self) -> Result<Option<Vec<u8>>> {
+        match self.source_name() {
+            Some(name) => name.pac(),
+            None => Ok(None),
+        }
+    }
+
+    /// The mechanism that settled the context.
+    pub fn mechanism(&self) -> Option<&Oid> {
+        self.state.mech.as_ref()
+    }
+
+    /// The flags the established context reports.
+    pub fn flags(&self) -> ContextFlags {
+        self.state.flags
+    }
+
+    /// The credential it accepts with.
+    pub fn credential(&self) -> &AcceptorCred {
+        &self.cred
+    }
+
+    /// The established context on its own, as [`Acceptor::into_context`]
+    /// gives it, and the credential goes with this acceptor.
+    pub fn into_context(mut self) -> Result<Context> {
+        self.state.take_context()
+    }
+}
+
+impl std::fmt::Debug for OwningAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwningAcceptor")
+            .field("established", &self.state.established)
+            .field("mechanism", &self.state.mech)
+            .finish_non_exhaustive()
+    }
+}

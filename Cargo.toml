@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+# Virtual workspace with no umbrella crate, so a consumer depends on the crates it wants.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+authors = ["iXsystems, Inc., dba TrueNAS <dev@truenas.com>"]
+repository = "https://github.com/truenas/truenas_rds"
+rust-version = "1.100.1"
+
+# Lint policy shared by every member, each of which opts in with
+# `lints.workspace = true`. `unsafe_code` is `deny` and not `forbid`, so that
+# the FFI bindings `truenas_krb5` and `truenas_gssapi` can lift it per module with
+# `#![allow(unsafe_code)]` and a `// SAFETY:` note on every block. A crate with no FFI forbids it at its
+# own root.
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"

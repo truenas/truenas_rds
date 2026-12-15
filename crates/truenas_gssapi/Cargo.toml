@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+[package]
+name = "truenas_gssapi"
+version = "0.1.0"
+description = "GSSAPI over the system libgssapi_krb5: names, credentials, both sides of the context loop for SPNEGO and Kerberos, and the per message calls of an established context"
+categories = ["authentication", "api-bindings"]
+keywords = ["gssapi", "spnego", "kerberos", "negotiate", "truenas"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bitflags = "2.6"
+
+[dev-dependencies]
+tempfile = "3"
+# Builds the key tables the acceptor suites accept against, and acquires
+# the client tickets the live loop initiates with.
+truenas_krb5 = { path = "../truenas_krb5" }
+# Decodes the PAC of the live loop's tickets.
+truenas_pac = { path = "../truenas_pac" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "gssapi"
+path = "tests/gssapi.rs"
+
+[[test]]
+name = "negotiate"
+path = "tests/negotiate.rs"

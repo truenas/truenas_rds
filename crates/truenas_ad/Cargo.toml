@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_ad"
+version = "0.1.0"
+description = "Active Directory's client side: the domain controller locator, and accounts, groups and trusts over LDAP"
+categories = ["authentication", "network-programming"]
+keywords = ["active-directory", "ldap", "dns", "domain-controller", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["client", "cache"]
+# The drivers on a loop of `truenas_ldap`'s client, which run the locator through DNS and the loop's UDP
+# sockets and read the directory over the loop's LDAP connections.
+client = ["truenas_ldap/client", "dep:truenas_ros", "truenas_ros/net-client-udp", "truenas_dns/client"]
+# The cache of the DCs that the locator found and that clients used, in `truenas_dns`'s cache of lookups.
+cache = ["truenas_dns/cache"]
+
+[dependencies]
+truenas_dns = { path = "../truenas_dns", default-features = false }
+truenas_ldap = { path = "../truenas_ldap", default-features = false }
+
+# Pinned to the commit of truenas_ros that truenas_ldap takes, so that the loop is one type.
+[dependencies.truenas_ros]
+git = "https://github.com/truenas/truenas_ros"
+rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+default-features = false
+optional = true
+
+[dev-dependencies]
+# The locator suite interrupts a wait with a signal, whose handler it installs through libc.
+libc = "0.2"
+tempfile = "3"
+# The live suites bind to the directory with a ticket.
+truenas_krb5 = { path = "../truenas_krb5" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "ping"
+path = "tests/ping.rs"
+
+[[test]]
+name = "directory"
+path = "tests/directory.rs"
+
+[[test]]
+name = "locate"
+path = "tests/locate.rs"
+
+[[test]]
+name = "schema"
+path = "tests/schema.rs"
+
+[[test]]
+name = "dc_cache"
+path = "tests/dc_cache.rs"
+required-features = ["cache"]
+
+[[test]]
+name = "locator"
+path = "tests/locator.rs"
+required-features = ["client"]
+
+[[test]]
+name = "samba_ad"
+path = "tests/samba_ad.rs"
+required-features = ["client"]
+
+[[test]]
+name = "active_directory"
+path = "tests/active_directory.rs"
+required-features = ["client"]

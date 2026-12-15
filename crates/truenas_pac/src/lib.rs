@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+// SPDX-License-Identifier: MIT
+
+//! The PAC of a Kerberos ticket, [MS-PAC], decoded with no I/O.
+//!
+//! A Windows domain's KDC puts a PAC in each ticket that it issues. [`Pac::decode`] reads the PAC's buffers
+//! (section 2.4) and gives what three of them hold:
+//! - [`Pac::sids`] gives the SIDs of the client's token, from the logon information (2.5), as the DC
+//!   computed them when the ticket was issued;
+//! - [`Pac::upn_dns`] gives the client's UPN and DNS domain (2.10);
+//! - [`Pac::client`] gives the client's name and time of authentication (2.7).
+//!
+//! The other buffers, the signatures and claims among them, are passed by, as 2.4 says of a type that a
+//! reader does not understand.
+//!
+//! Decoding checks no signature. A PAC is decoded only after the library that accepted its ticket verified
+//! it, as `truenas_gssapi`'s `Name::pac` gives it.
+//!
+//! ```
+//! # fn sids(pac: &[u8]) -> truenas_pac::Result<()> {
+//! let pac = truenas_pac::Pac::decode(pac)?;
+//! for token in pac.sids().unwrap_or_default() {
+//!     println!("{} {:?} {:?}", token.sid, token.origin, token.attributes);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod client;
+mod error;
+mod logon;
+mod ndr;
+mod sid;
+mod upn;
+
+pub use client::ClientInfo;
+pub use error::{Error, Result};
+pub use sid::Sid;
+pub use upn::UpnDnsInfo;
+
+const LOGON_INFO: u32 = 0x1;
+const CLIENT_INFO: u32 = 0xA;
+const UPN_DNS_INFO: u32 = 0xC;
+
+bitflags::bitflags! {
+    /// The attributes of a group in a token, [MS-PAC] 2.2.1. Bits that it does not name are dropped, as
+    /// 2.2.1 says that a reader ignores them.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct GroupAttributes: u32 {
+        /// The group is mandatory, and cannot be disabled.
+        const MANDATORY = 0x0000_0001;
+        /// The group is enabled by default.
+        const ENABLED_BY_DEFAULT = 0x0000_0002;
+        /// The group is enabled.
+        const ENABLED = 0x0000_0004;
+        /// The group may own a resource.
+        const OWNER = 0x0000_0008;
+        /// The group is a domain-local or resource group.
+        const RESOURCE = 0x2000_0000;
+    }
+}
+
+/// The field of the logon information that a SID of the token comes from, [MS-PAC] 2.5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// `LogonDomainId` and `UserId`, or the first of the extra SIDs where `UserId` is 0.
+    User,
+    /// `LogonDomainId` and `PrimaryGroupId`.
+    PrimaryGroup,
+    /// `LogonDomainId` and one of `GroupIds`.
+    Group,
+    /// One of `ExtraSids`.
+    ExtraSid,
+    /// `ResourceGroupDomainSid` and one of `ResourceGroupIds`.
+    ResourceGroup,
+}
+
+/// A SID of the client's token, with its attributes and the field that it comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TokenSid {
+    /// The SID.
+    pub sid: Sid,
+    /// Its attributes as a group, which are empty for the user and the primary group.
+    pub attributes: GroupAttributes,
+    /// The field of the logon information that it comes from.
+    pub origin: Origin,
+}
+
+/// What a PAC holds that this crate reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pac {
+    sids: Option<Vec<TokenSid>>,
+    upn_dns: Option<UpnDnsInfo>,
+    client: Option<ClientInfo>,
+}
+
+impl Pac {
+    /// Decode the PAC `bytes`, [MS-PAC] 2.3: a count of buffers and a version of 0, then for each buffer its
+    /// type, size and offset, all little-endian. Each offset is a multiple of eight that lies past the array,
+    /// and each buffer lies within the PAC. A buffer of a type that this crate reads may appear once.
+    pub fn decode(bytes: &[u8]) -> Result<Pac> {
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        if bytes.len() < 8 {
+            return Err(Error::new("a PAC shorter than its header", 0));
+        }
+        if word(4) != 0 {
+            return Err(Error::new("a PAC whose version is not 0", 4));
+        }
+        let count = word(0) as usize;
+        let end = count
+            .checked_mul(16)
+            .and_then(|size| size.checked_add(8))
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| Error::new("a PAC whose buffers overrun it", 0))?;
+        let mut pac = Pac {
+            sids: None,
+            upn_dns: None,
+            client: None,
+        };
+        for at in (8..end).step_by(16) {
+            let kind = word(at);
+            let size = u64::from(word(at + 4));
+            let offset = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("eight bytes"));
+            if offset % 8 != 0 {
+                return Err(Error::new(
+                    "a buffer whose offset is not a multiple of eight",
+                    at + 8,
+                ));
+            }
+            if offset < end as u64 {
+                return Err(Error::new("a buffer that lies within the PAC's header", at + 8));
+            }
+            let start = usize::try_from(offset).ok();
+            let span = start
+                .zip(usize::try_from(size).ok())
+                .and_then(|(start, size)| bytes.get(start..start.checked_add(size)?))
+                .ok_or_else(|| Error::new("a buffer that overruns the PAC", at + 8))?;
+            let base = start.expect("an offset within the PAC");
+            match kind {
+                LOGON_INFO if pac.sids.is_some() => {
+                    return Err(Error::new("a second logon information", at));
+                }
+                LOGON_INFO => pac.sids = Some(logon::decode(span, base)?),
+                CLIENT_INFO if pac.client.is_some() => {
+                    return Err(Error::new("a second client information", at));
+                }
+                CLIENT_INFO => pac.client = Some(client::decode(span, base)?),
+                UPN_DNS_INFO if pac.upn_dns.is_some() => {
+                    return Err(Error::new("a second UPN and DNS information", at));
+                }
+                UPN_DNS_INFO => pac.upn_dns = Some(upn::decode(span, base)?),
+                _ => {}
+            }
+        }
+        Ok(pac)
+    }
+
+    /// The SIDs of the client's token, from the logon information, or `None` where the PAC holds none, as
+    /// in a PAC that an MIT Kerberos KDC issues. They come in this order:
+    /// 1. the user;
+    /// 2. the primary group;
+    /// 3. the groups of `GroupIds`, which usually hold the primary group again;
+    /// 4. the extra SIDs;
+    /// 5. the resource groups.
+    pub fn sids(&self) -> Option<&[TokenSid]> {
+        self.sids.as_deref()
+    }
+
+    /// The client's UPN and DNS domain, where the PAC gives them.
+    pub fn upn_dns(&self) -> Option<&UpnDnsInfo> {
+        self.upn_dns.as_ref()
+    }
+
+    /// The client's name and time of authentication, where the PAC gives them.
+    pub fn client(&self) -> Option<&ClientInfo> {
+        self.client.as_ref()
+    }
+}
+
+fn utf16(bytes: &[u8]) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit));
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .ok()
+}

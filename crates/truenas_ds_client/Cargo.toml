@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_ds_client"
+version = "0.1.0"
+description = "Users, groups, SIDs and domains from the local winbindd and sssd, over their client protocols"
+categories = ["network-programming", "authentication"]
+keywords = ["winbind", "sssd", "passwd", "sid", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# A connect whose wait the send timeout bounds, which std cannot set before it connects.
+rustix = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+# The fork suite forks and waits through libc.
+libc = "0.2"
+tempfile = "3"
+truenas_ds_cache = { path = "../truenas_ds_cache" }
+# The Samba AD and Active Directory suites ask the KDC and the directory
+# beside winbindd.
+truenas_krb5 = { path = "../truenas_krb5" }
+# The Active Directory suite accepts a ticket of its own and reads the token in its PAC.
+truenas_gssapi = { path = "../truenas_gssapi" }
+truenas_pac = { path = "../truenas_pac" }
+truenas_ldap = { path = "../truenas_ldap" }
+# The Active Directory suite makes the certificates that it maps.
+openssl = "0.10"
+# The Active Directory suite reads what a build kept of the DCs that it used.
+truenas_ad = { path = "../truenas_ad" }
+truenas_dns = { path = "../truenas_dns", features = ["cache"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "winbind_wire"
+path = "tests/winbind_wire.rs"
+
+[[test]]
+name = "winbind_client"
+path = "tests/winbind_client.rs"
+
+[[test]]
+name = "sss_wire"
+path = "tests/sss_wire.rs"
+
+[[test]]
+name = "sss_client"
+path = "tests/sss_client.rs"
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+
+[[test]]
+name = "fork"
+path = "tests/fork.rs"
+
+[[test]]
+name = "robustness"
+path = "tests/robustness.rs"
+
+[[test]]
+name = "sssd"
+path = "tests/sssd.rs"
+
+[[test]]
+name = "samba_ad"
+path = "tests/samba_ad.rs"
+
+[[test]]
+name = "winbindd"
+path = "tests/winbindd.rs"
+
+[[test]]
+name = "active_directory"
+path = "tests/active_directory.rs"

@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_ipa"
+version = "0.1.0"
+description = "FreeIPA's client side over LDAP: enrollment, keytabs, services, CA certificates and the SMB domain"
+categories = ["authentication", "network-programming"]
+keywords = ["freeipa", "ipa", "kerberos", "keytab", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["client"]
+# The driver on a loop of `truenas_ldap`'s client.
+client = ["truenas_ldap/client"]
+
+[dependencies]
+truenas_krb5 = { path = "../truenas_krb5" }
+truenas_ldap = { path = "../truenas_ldap", default-features = false }
+
+# The burn of a buffer that held a password or keys, pinned as truenas_ldap pins it.
+[dependencies.truenas_ros]
+git = "https://github.com/truenas/truenas_ros"
+rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+default-features = false
+features = ["secrets"]
+
+[dev-dependencies]
+# The live suite makes the certificates that it maps.
+openssl = "0.10"
+# The live suite accepts a ticket for the enrolled host and reads the token in its PAC.
+truenas_gssapi = { path = "../truenas_gssapi" }
+truenas_pac = { path = "../truenas_pac" }
+tempfile = "3"
+# The live suite asks the enrolled host's sssd through its client.
+truenas_ds_client = { path = "../truenas_ds_client" }
+truenas_ds_cache = { path = "../truenas_ds_cache" }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "getkeytab"
+path = "tests/getkeytab.rs"
+
+[[test]]
+name = "domain"
+path = "tests/domain.rs"
+
+[[test]]
+name = "ipa"
+path = "tests/ipa.rs"
+required-features = ["client"]
+
+[[test]]
+name = "freeipa"
+path = "tests/freeipa.rs"
+required-features = ["client"]
