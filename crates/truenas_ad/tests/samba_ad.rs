@@ -185,7 +185,7 @@ fn samba_ad() {
     if let Err(why) = available() {
         let required = std::env::var_os(REQUIRE).is_some_and(|v| v == "1");
         assert!(!required, "{REQUIRE} is set and the suite cannot run: {why}");
-        eprintln!("skipping: {why}");
+        truenas_testkit::ignored!(why);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -246,9 +246,9 @@ fn logs(t: &Path) -> String {
 fn child() {
     let mut lp = common::new_loop().expect("a loop, which needs io_uring");
     let locator = Locator::new(Resolver::system().unwrap());
-    wait_for_the_dc(&mut lp, &locator);
-    locate(&mut lp, &locator);
-    directory(&mut lp);
+    truenas_testkit::check!("dc_answers", || wait_for_the_dc(&mut lp, &locator));
+    truenas_testkit::check!("locate", || locate(&mut lp, &locator));
+    truenas_testkit::check!("directory", || directory(&mut lp));
 }
 
 fn find(

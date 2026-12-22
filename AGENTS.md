@@ -86,6 +86,9 @@ proves the code still does what it did, not that it does the right thing.
 A suite that can skip must be able to fail instead, under an environment
 variable CI sets. A skip must never be able to read as a pass.
 
+A live suite runs its steps as the named checks of `truenas_testkit`, so that a log names each step that ran,
+failed or could not run. A step or a suite that cannot run prints as `ignored` with its reason.
+
 ## Memory safety
 
 Every crate runs its suites under valgrind memcheck in CI, through
@@ -578,14 +581,19 @@ builds from the joined host's key table, and holds the process's default credent
 held before the build. The sssd suite builds again over TLS with a client certificate, whose subject alone may
 read the directory there. Each suite asks its daemon and the cache for a name in another case: winbindd and
 `Case::Daemon` find it, and sssd and `Case::Daemon` do not. The builds there set `verify = 0`, since those
-daemons answer at sockets of their own and NSS asks the system's. The sssd suite and the Active Directory
-suite then change their directories and refresh. A refresh after no change keeps the last cache, a refresh
-holds a removed entry until it checks for removals, and the refreshed cache equals a new build entry for
-entry. The Active Directory suite also renames the RDN of a member of its group, which Samba records on the
-member alone, and changes an account's name. Each suite then publishes a certificate it makes on a user and
-maps it. The Active Directory suite also maps by issuer and serial, by subject key identifier and by SID,
-refuses a weak mapping, holds the CAs to NTAuth's, and has `Confirm` refuse a disabled and an expired user,
-against Samba and Windows. The FreeIPA suite holds that the host reads the CAs of the certificate store.
+daemons answer at sockets of their own and NSS asks the system's. The Active Directory and FreeIPA suites then
+run one build with `verify` in a child that enters a mount namespace with the daemon's sockets at the system's
+path. That child runs outside memcheck, which does not follow `unshare`. The build passes, and it fails where
+the homes differ from winbindd's or where no sssd answers. Each of those suites also finds every cached user
+and group again by its id and its SID, and the daemon gives the same name for each id. The sssd suite and the
+Active Directory suite then change their directories and refresh. A refresh after no change keeps the last
+cache, a refresh holds a removed entry until it checks for removals, and the refreshed cache equals a new
+build entry for entry. The Active Directory suite also renames the RDN of a member of its group, which Samba
+records on the member alone, and changes an account's name. Each suite then publishes a certificate it makes
+on a user and maps it. The Active Directory suite also maps by issuer and serial, by subject key identifier
+and by SID, refuses a weak mapping, holds the CAs to NTAuth's, and has `Confirm` refuse a disabled and an
+expired user, against Samba and Windows. The FreeIPA suite holds that the host reads the CAs of the
+certificate store.
 
 The crate knows how winbindd and sssd present a directory and nothing above that. Which domains, when to
 build and refresh, and who may read the store are the consumer's.
@@ -779,7 +787,12 @@ so every id is the range's first plus the RID and every mapping
 `ID_TYPE_BOTH`, and asks it through the winbind client and the one handle.
 It builds a `truenas_ds_cache` of the domain with the member's settings,
 holds every user in it and every group's name and id to winbindd's
-answer. Then it gives its own entries RFC 2307 attributes, starts
+answer. The member keeps its keys in a dedicated key table, which must hold
+its account's principal, and that build binds as the member from it. A
+build that names an absent key table fails. Where `TRUENAS_DS_AD_DNS=1`
+says that this host's DNS serves the domain, a build with no `servers`
+finds the controller through it and keeps it in its cache of lookups.
+Then it gives its own entries RFC 2307 attributes, starts
 winbindd again under `idmap_ad` with `schema_mode = rfc2307`,
 `unix_primary_group` and `unix_nss_info`, and compares a cache built
 under the same mapping again. alice gets a uid, a gid, a home, a shell
@@ -1362,6 +1375,13 @@ corpus to `Ok` or `Err`, and counts past the input to a refusal. The Active Dire
 alice for the suite's service and accepts it, against Samba in CI and the Windows lab. It holds the PAC's
 token to the DC's `tokenGroups`, with a group that holds alice through another and a domain-local group. The
 FreeIPA suite holds the PAC's user to alice's `ipaNTSecurityIdentifier`.
+
+## `truenas_testkit`
+
+A test-only crate, which is not published. `check!` runs a step of a live suite and prints `test
+<package>::<target>::<step> ... ok`, or `FAILED` with the panic resumed, as libtest prints a test. `ignored!`
+prints a step or a suite that cannot run, with the reason. The lines go to stderr past libtest's capture, so a
+log shows them whether or not the test passes.
 
 ## Verification
 

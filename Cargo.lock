@@ -421,6 +421,7 @@ dependencies = [
  "truenas_krb5",
  "truenas_ldap",
  "truenas_ros",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -466,6 +467,7 @@ dependencies = [
  "truenas_krb5",
  "truenas_ldap",
  "truenas_pac",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -476,6 +478,7 @@ dependencies = [
  "tempfile",
  "truenas_krb5",
  "truenas_pac",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -491,6 +494,7 @@ dependencies = [
  "truenas_ldap",
  "truenas_pac",
  "truenas_ros",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -500,6 +504,7 @@ dependencies = [
  "bitflags",
  "libc",
  "tempfile",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -524,6 +529,7 @@ dependencies = [
  "truenas_krb5",
  "truenas_ktls",
  "truenas_ros",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -559,6 +565,10 @@ dependencies = [
  "libc",
  "loom",
 ]
+
+[[package]]
+name = "truenas_testkit"
+version = "0.1.0"
 
 [[package]]
 name = "truenas_xdr"

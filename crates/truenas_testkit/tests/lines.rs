@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+// SPDX-License-Identifier: MIT
+
+//! The lines that named checks print, read back from a re-executed run of this suite.
+
+use std::process::Command;
+
+const CHILD: &str = "TRUENAS_TESTKIT_LINES_CHILD";
+
+#[test]
+fn lines() {
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(truenas_testkit::check!("adds", || 2 + 2), 4);
+        truenas_testkit::ignored!("skipped", "no server here");
+        truenas_testkit::ignored!("the whole suite cannot run");
+        let failed = std::panic::catch_unwind(|| truenas_testkit::check!("panics", || panic!("on purpose")));
+        assert!(failed.is_err());
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lines", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("test truenas_testkit"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "test truenas_testkit::lines::adds ... ok",
+            "test truenas_testkit::lines::skipped ... ignored, no server here",
+            "test truenas_testkit::lines ... ignored, the whole suite cannot run",
+            "test truenas_testkit::lines::panics ... FAILED",
+        ]
+    );
+}

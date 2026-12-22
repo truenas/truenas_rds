@@ -46,6 +46,8 @@ tempfile = "3"
 truenas_krb5 = { path = "../truenas_krb5" }
 # The userspace TLS server that the client suite's TLS cases run against.
 openssl = "0.10"
+# Names each step of the live suites in the log.
+truenas_testkit = { path = "../truenas_testkit" }
 
 [lints]
 workspace = true

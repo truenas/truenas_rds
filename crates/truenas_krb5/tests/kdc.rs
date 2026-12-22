@@ -45,10 +45,7 @@ fn kdc_initial_credentials() {
         if std::env::var_os(REQUIRE).is_some() {
             panic!("{REQUIRE} is set but the MIT KDC tools are not installed");
         }
-        eprintln!(
-            "skipped: MIT KDC tools (kdb5_util, kadmin.local, krb5kdc, \
-             kinit) not installed"
-        );
+        truenas_testkit::ignored!("MIT KDC tools (kdb5_util, kadmin.local, krb5kdc, kinit) not installed");
         return;
     };
 
@@ -80,88 +77,105 @@ fn kdc_initial_credentials() {
 fn child() {
     let svc_kt = std::env::var("TRUENAS_KRB5_TEST_SVC_KT").unwrap();
     let dir = PathBuf::from(std::env::var("TRUENAS_KRB5_TEST_DIR").unwrap());
-    passwords(&dir);
+    truenas_testkit::check!("passwords", || passwords(&dir));
 
-    let cc_name = format!("FILE:{}", dir.join("cc-password").display());
-    let cc = kinit_password("user", USER_PW, Some(&cc_name)).unwrap();
-    assert_eq!(cc.cc_type(), "FILE");
-    let creds: Vec<_> = cc.credentials().unwrap().collect::<Result<_, _>>().unwrap();
-    let tgt = creds
-        .iter()
-        .find(|c| c.server.components.first().is_some_and(|c| c == "krbtgt"))
-        .expect("no TGT in the cache");
-    assert_eq!(tgt.client.realm, REALM);
-    assert_eq!(tgt.client.components, ["user"]);
-    assert_eq!(tgt.server.components, ["krbtgt", REALM]);
-    assert!(tgt.ticket_flags.contains(TicketFlags::INITIAL));
-    assert!(tgt.ticket_flags.contains(TicketFlags::PRE_AUTH));
-    assert!(tgt.times.endtime > tgt.times.starttime);
-    assert!(!tgt.keyblock.contents.is_empty());
-    assert!(tgt.keyblock.enc_type().is_some());
+    let cc = truenas_testkit::check!("password_ticket", || {
+        let cc_name = format!("FILE:{}", dir.join("cc-password").display());
+        let cc = kinit_password("user", USER_PW, Some(&cc_name)).unwrap();
+        assert_eq!(cc.cc_type(), "FILE");
+        let creds: Vec<_> = cc.credentials().unwrap().collect::<Result<_, _>>().unwrap();
+        let tgt = creds
+            .iter()
+            .find(|c| c.server.components.first().is_some_and(|c| c == "krbtgt"))
+            .expect("no TGT in the cache");
+        assert_eq!(tgt.client.realm, REALM);
+        assert_eq!(tgt.client.components, ["user"]);
+        assert_eq!(tgt.server.components, ["krbtgt", REALM]);
+        assert!(tgt.ticket_flags.contains(TicketFlags::INITIAL));
+        assert!(tgt.ticket_flags.contains(TicketFlags::PRE_AUTH));
+        assert!(tgt.times.endtime > tgt.times.starttime);
+        assert!(!tgt.keyblock.contents.is_empty());
+        assert!(tgt.keyblock.enc_type().is_some());
 
-    let principal = cc.principal().unwrap();
-    assert_eq!(principal.realm, REALM);
-    assert_eq!(principal.components, ["user"]);
+        let principal = cc.principal().unwrap();
+        assert_eq!(principal.realm, REALM);
+        assert_eq!(principal.components, ["user"]);
+        cc
+    });
 
-    let half_hour = InitOptions {
-        lifetime: Some(Duration::from_secs(1800)),
-    };
-    let cc_name = format!("FILE:{}", dir.join("cc-lifetime").display());
-    let before = now();
-    let short = kinit_password_with("user", USER_PW, Some(&cc_name), &half_hour).unwrap();
-    let end = ticket_granting(&short).times.endtime;
-    assert!((before + 1800..=now() + 1800).contains(&end), "{end}");
-    let cc_name = format!("FILE:{}", dir.join("cc-lifetime-kt").display());
-    let before = now();
-    let short = kinit_keytab_with("svc/nas.example.test", Some(&svc_kt), Some(&cc_name), &half_hour).unwrap();
-    let end = ticket_granting(&short).times.endtime;
-    assert!((before + 1800..=now() + 1800).contains(&end), "{end}");
-    assert_eq!(short.principal().unwrap().components, ["svc", "nas.example.test"]);
-    let two_days = InitOptions {
-        lifetime: Some(Duration::from_secs(2 * 86_400)),
-    };
-    let cc_name = format!("FILE:{}", dir.join("cc-lifetime-long").display());
-    let long = kinit_password_with("user", USER_PW, Some(&cc_name), &two_days).unwrap();
-    let times = ticket_granting(&long).times;
-    assert_eq!(times.endtime - times.authtime, 86_400);
+    truenas_testkit::check!("lifetimes", || {
+        let half_hour = InitOptions {
+            lifetime: Some(Duration::from_secs(1800)),
+        };
+        let cc_name = format!("FILE:{}", dir.join("cc-lifetime").display());
+        let before = now();
+        let short = kinit_password_with("user", USER_PW, Some(&cc_name), &half_hour).unwrap();
+        let end = ticket_granting(&short).times.endtime;
+        assert!((before + 1800..=now() + 1800).contains(&end), "{end}");
+        let cc_name = format!("FILE:{}", dir.join("cc-lifetime-kt").display());
+        let before = now();
+        let short =
+            kinit_keytab_with("svc/nas.example.test", Some(&svc_kt), Some(&cc_name), &half_hour).unwrap();
+        let end = ticket_granting(&short).times.endtime;
+        assert!((before + 1800..=now() + 1800).contains(&end), "{end}");
+        assert_eq!(short.principal().unwrap().components, ["svc", "nas.example.test"]);
+        let two_days = InitOptions {
+            lifetime: Some(Duration::from_secs(2 * 86_400)),
+        };
+        let cc_name = format!("FILE:{}", dir.join("cc-lifetime-long").display());
+        let long = kinit_password_with("user", USER_PW, Some(&cc_name), &two_days).unwrap();
+        let times = ticket_granting(&long).times;
+        assert_eq!(times.endtime - times.authtime, 86_400);
+    });
 
-    let err = kinit_password("user", "wrong", None).unwrap_err();
-    assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_PREAUTH_FAILED));
+    truenas_testkit::check!("refusals", || {
+        let err = kinit_password("user", "wrong", None).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_PREAUTH_FAILED));
 
-    let err = kinit_password("ghost", USER_PW, None).unwrap_err();
-    assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN));
+        let err = kinit_password("ghost", USER_PW, None).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN));
+    });
 
-    let cc_name = format!("FILE:{}", dir.join("cc-keytab").display());
-    let cc2 = kinit_keytab("svc/nas.example.test", Some(&svc_kt), Some(&cc_name)).unwrap();
-    let creds: Vec<_> = cc2.credentials().unwrap().collect::<Result<_, _>>().unwrap();
-    assert!(!creds.is_empty());
-    s4u2self(&cc2);
+    let cc2 = truenas_testkit::check!("keytab_ticket", || {
+        let cc_name = format!("FILE:{}", dir.join("cc-keytab").display());
+        let cc2 = kinit_keytab("svc/nas.example.test", Some(&svc_kt), Some(&cc_name)).unwrap();
+        let creds: Vec<_> = cc2.credentials().unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(!creds.is_empty());
+        cc2
+    });
+    truenas_testkit::check!("s4u2self", || s4u2self(&cc2));
 
-    let err = kinit_keytab("user", Some(&svc_kt), None).unwrap_err();
-    assert_eq!(err.kind(), Some(ErrCode::KRB5_KT_NOTFOUND));
+    truenas_testkit::check!("absent_principal", || {
+        let err = kinit_keytab("user", Some(&svc_kt), None).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_KT_NOTFOUND));
+    });
 
-    let derived = Keytab::from_bytes(&[]).unwrap();
-    for enctype in [
-        EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96,
-        EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96,
-    ] {
-        derived
-            .add_entry(
-                &format!("derived@{REALM}"),
-                enctype,
-                1,
-                KeySpec::Password(DERIVED_PW),
-            )
-            .unwrap();
-    }
-    let cc_name = format!("FILE:{}", dir.join("cc-derived").display());
-    let cc3 = kinit_keytab("derived", Some(&derived.name().unwrap()), Some(&cc_name)).unwrap();
-    assert!(cc3.credentials().unwrap().next().is_some());
+    truenas_testkit::check!("derived_keys", || {
+        let derived = Keytab::from_bytes(&[]).unwrap();
+        for enctype in [
+            EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+            EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96,
+        ] {
+            derived
+                .add_entry(
+                    &format!("derived@{REALM}"),
+                    enctype,
+                    1,
+                    KeySpec::Password(DERIVED_PW),
+                )
+                .unwrap();
+        }
+        let cc_name = format!("FILE:{}", dir.join("cc-derived").display());
+        let cc3 = kinit_keytab("derived", Some(&derived.name().unwrap()), Some(&cc_name)).unwrap();
+        assert!(cc3.credentials().unwrap().next().is_some());
+    });
 
-    let path = dir.join("cc-password");
-    assert!(path.exists());
-    cc.destroy().unwrap();
-    assert!(!path.exists());
+    truenas_testkit::check!("destroy", || {
+        let path = dir.join("cc-password");
+        assert!(path.exists());
+        cc.destroy().unwrap();
+        assert!(!path.exists());
+    });
 }
 
 fn s4u2self(service: &Ccache) {

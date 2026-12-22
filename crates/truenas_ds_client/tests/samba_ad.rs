@@ -110,7 +110,7 @@ fn samba_ad() {
     if let Err(why) = available() {
         let required = std::env::var_os(REQUIRE).is_some_and(|v| v == "1");
         assert!(!required, "{REQUIRE} is set and the suite cannot run: {why}");
-        eprintln!("skipping: {why}");
+        truenas_testkit::ignored!(why);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -174,13 +174,13 @@ fn logs(t: &Path) -> String {
 }
 
 fn child() {
-    let mut winbindd = wait_for_the_dc();
-    let domain = domain(&mut winbindd);
-    tickets();
-    let alice = accounts(&mut winbindd, &domain);
-    state_blind(&mut winbindd);
-    handle(&alice);
-    directory();
+    let mut winbindd = truenas_testkit::check!("dc_answers", wait_for_the_dc);
+    let domain = truenas_testkit::check!("domain", || domain(&mut winbindd));
+    truenas_testkit::check!("tickets", tickets);
+    let alice = truenas_testkit::check!("accounts", || accounts(&mut winbindd, &domain));
+    truenas_testkit::check!("state_blind", || state_blind(&mut winbindd));
+    truenas_testkit::check!("handle", || handle(&alice));
+    truenas_testkit::check!("directory", directory);
 }
 
 fn wait_for_the_dc() -> winbind::Client {

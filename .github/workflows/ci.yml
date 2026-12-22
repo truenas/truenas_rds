@@ -323,7 +323,7 @@ jobs:
         include:
         - shard: samba
           packages: >-
-            samba samba-ad-dc samba-ad-provision winbind samba-common-bin
+            samba samba-ad-dc samba-ad-provision winbind libnss-winbind samba-common-bin
             libkrb5-dev liblmdb-dev libssl-dev pkg-config iproute2 valgrind
           tests: >-
             -p truenas_ds_client -p truenas_ad
@@ -348,6 +348,8 @@ jobs:
       TRUENAS_DS_AD_SERVER: dc1.ci.test
       TRUENAS_DS_AD_TRUSTED_SERVER: dc2.trust.test
       TRUENAS_DS_AD_PASSWORD: Ad-hoc-DC-0
+      # The DCs are the job's nameserver, so its DNS serves both domains.
+      TRUENAS_DS_AD_DNS: "1"
     steps:
     - uses: actions/checkout@v4
 
@@ -531,7 +533,7 @@ jobs:
         chmod +x /usr/sbin/policy-rc.d
         apt-get update
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-          libkrb5-dev liblmdb-dev libssl-dev pkg-config openssl sssd-ipa \
+          libkrb5-dev liblmdb-dev libssl-dev pkg-config openssl sssd-ipa libnss-sss \
           libsasl2-modules-gssapi-mit valgrind
         cargo --version && rustc --version
         EOF

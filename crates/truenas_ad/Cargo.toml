@@ -37,6 +37,8 @@ libc = "0.2"
 tempfile = "3"
 # The live suites bind to the directory with a ticket.
 truenas_krb5 = { path = "../truenas_krb5" }
+# Names each step of the live suites in the log.
+truenas_testkit = { path = "../truenas_testkit" }
 
 [lints]
 workspace = true

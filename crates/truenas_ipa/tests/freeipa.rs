@@ -30,6 +30,7 @@ const CHILD: &str = "TRUENAS_IPA_SUITE_CHILD";
 const SSSD_ROOT: &str = "TRUENAS_IPA_SSSD_ROOT";
 const DIR: &str = "TRUENAS_IPA_SUITE_DIR";
 const REQUIRE: &str = "TRUENAS_IPA_REQUIRE_SERVER";
+const VERIFY: &str = "TRUENAS_IPA_SUITE_VERIFY";
 
 const PASSED: &str = "passed";
 
@@ -110,7 +111,7 @@ fn required() -> bool {
 
 fn skip(why: &str) {
     assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    eprintln!("skipped: {why}");
+    truenas_testkit::ignored!(why);
 }
 
 const NAMESPACE: &str = r#"set -e
@@ -119,8 +120,49 @@ mount --bind "$1/hosts" /etc/hosts
 exec "$2" --exact freeipa --nocapture --test-threads=1
 "#;
 
+const VERIFY_NAMESPACE: &str = r#"set -e
+mount --make-rprivate /
+mkdir -p /var/lib/sss
+mount -t tmpfs -o mode=0755 tmpfs /var/lib/sss
+mkdir /var/lib/sss/pipes /var/lib/sss/mc
+mount --bind "$1" /var/lib/sss/pipes
+exec "$2" --exact freeipa --nocapture --test-threads=1
+"#;
+
+fn build_for_verify(path: &Path) {
+    use truenas_ds_cache::config::{Config as Settings, Secrets};
+    let settings = Settings::parse(&fs::read_to_string(path).unwrap()).unwrap();
+    let secrets = Rc::new(Secrets::default());
+    let outcome = match sync(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)) {
+        Ok(_) => "ok".to_owned(),
+        Err(err) => err.to_string(),
+    };
+    fs::write(path.with_extension("outcome"), outcome).unwrap();
+}
+
+fn verified(text: &str, pipes: &Path) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("verify.conf");
+    fs::write(&settings, text).unwrap();
+    fs::write(dir.path().join("verify.sh"), VERIFY_NAMESPACE).unwrap();
+    let status = Command::new("unshare")
+        .args(["--mount", "sh"])
+        .arg(dir.path().join("verify.sh"))
+        .arg(pipes)
+        .arg(std::env::current_exe().unwrap())
+        .env(VERIFY, &settings)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the build in its own namespace: {status}");
+    fs::read_to_string(settings.with_extension("outcome")).unwrap()
+}
+
 #[test]
 fn freeipa() {
+    if let Some(settings) = std::env::var_os(VERIFY) {
+        build_for_verify(Path::new(&settings));
+        return;
+    }
     if std::env::var_os(CHILD).is_some() {
         child();
         return;
@@ -351,28 +393,35 @@ fn now() -> u64 {
 }
 
 fn run(config: &Config, dir: &Path, tag: &str, admin: &IpaOn) {
-    certificates(config, dir, admin);
-    if !under_memcheck() {
-        schema_table(&admin.ldap());
+    truenas_testkit::check!("certificates", || certificates(config, dir, admin));
+    if under_memcheck() {
+        truenas_testkit::ignored!("schema_table", "under memcheck");
+    } else {
+        truenas_testkit::check!("schema_table", || schema_table(&admin.ldap()));
     }
-    let users = Users::add(config, tag, admin);
+    let users = truenas_testkit::check!("users", || Users::add(config, tag, admin));
     let fqdn = format!("{tag}.{}", config.domain);
-    let keytab = enroll(config, dir, &fqdn, admin);
+    let keytab = truenas_testkit::check!("enroll", || enroll(config, dir, &fqdn, admin));
 
-    let principal = format!("host/{fqdn}@{}", config.realm);
-    let host_cc = kinit_keytab(&principal, Some(&format!("FILE:{}", keytab.display())), None)
-        .expect("a ticket as the joined host");
-    let host = connect(config).expect("binding as the joined host");
-    assert_eq!(
-        bound_as(&host.ldap()),
-        format!("fqdn={fqdn},cn=computers,cn=accounts,{}", config.base)
-    );
+    let (host_cc, host) = truenas_testkit::check!("host_binds", || {
+        let principal = format!("host/{fqdn}@{}", config.realm);
+        let host_cc = kinit_keytab(&principal, Some(&format!("FILE:{}", keytab.display())), None)
+            .expect("a ticket as the joined host");
+        let host = connect(config).expect("binding as the joined host");
+        assert_eq!(
+            bound_as(&host.ldap()),
+            format!("fqdn={fqdn},cn=computers,cn=accounts,{}", config.base)
+        );
+        (host_cc, host)
+    });
 
-    services(config, dir, &fqdn, tag, &host, admin);
-    tickets(config, &users, &host_cc, admin);
-    sssd(config, dir, &fqdn, &keytab, &users, &host, admin);
-    pac_names_the_user(config, &fqdn, &keytab, &users, admin);
-    leave(config, &fqdn, &keytab, &host, admin);
+    truenas_testkit::check!("services", || services(config, dir, &fqdn, tag, &host, admin));
+    truenas_testkit::check!("tickets", || tickets(config, &users, &host_cc, admin));
+    truenas_testkit::check!("sssd", || sssd(config, dir, &fqdn, &keytab, &users, &host, admin));
+    truenas_testkit::check!("pac", || pac_names_the_user(
+        config, &fqdn, &keytab, &users, admin
+    ));
+    truenas_testkit::check!("leave", || leave(config, &fqdn, &keytab, &host, admin));
 }
 
 /// RFC 4532.
@@ -1006,7 +1055,7 @@ fn sssd(config: &Config, dir: &Path, fqdn: &str, keytab: &Path, users: &Users, h
         .unwrap_or_else(|| "/".into());
     if let Err(why) = can_run_sssd(&root) {
         assert!(!required(), "{REQUIRE} is set and {why}");
-        eprintln!("without sssd: {why}");
+        truenas_testkit::ignored!("sssd", why);
         return;
     }
 
@@ -1162,7 +1211,7 @@ fn sssd(config: &Config, dir: &Path, fqdn: &str, keytab: &Path, users: &Users, h
             domain: None,
         }
     );
-    cache_agrees(config, fqdn, keytab, users, &mut nss, &admin.ldap());
+    cache_agrees(config, fqdn, keytab, users, &mut nss, &admin.ldap(), &pipes);
     drop(nss);
     drop(rig);
     let _ = fqdn;
@@ -1175,6 +1224,7 @@ fn cache_agrees(
     users: &Users,
     nss: &mut truenas_ds_client::sss::Client,
     admin: &Conn,
+    pipes: &Path,
 ) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
     use truenas_ds_cache::{Cache, Case, Identity, Page};
@@ -1183,11 +1233,11 @@ fn cache_agrees(
     const EINVAL: u32 = 22;
 
     let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache").display().to_string();
     let text = format!(
         "[cache]\npath = {path}\nverify = 0\n\n\
          [domain {domain}]\nkind = ipa\nrealm = {realm}\nservers = {server}\nbase = {base}\n\
          keytab = {keytab}\nprincipal = host/{fqdn}@{realm}\n",
-        path = dir.path().join("cache").display(),
         domain = config.domain,
         realm = config.realm,
         server = config.server,
@@ -1315,6 +1365,89 @@ fn cache_agrees(
             group.name
         );
     }
+
+    truenas_testkit::check!("sssd::lookups_by_id_and_sid", || {
+        let alice = cached_users.iter().find(|user| user.name == users.alice).unwrap();
+        assert!(alice.identity.sid().is_some(), "{} has no SID", users.alice);
+        for user in &cached_users {
+            let name = Some(user.name.as_str());
+            let by_uid = cache.user_by_uid(user.uid).unwrap();
+            assert_eq!(
+                by_uid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+            let entry = nss.getpwuid(user.uid).unwrap();
+            assert_eq!(
+                entry.as_ref().map(|entry| entry.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+            if let Some(sid) = user.identity.sid() {
+                let by_sid = cache.user_by_sid(sid).unwrap();
+                assert_eq!(
+                    by_sid.as_ref().map(|found| found.name.as_str()),
+                    name,
+                    "{}",
+                    user.name
+                );
+                let theirs: truenas_ds_client::Sid = sid.to_string().parse().unwrap();
+                let mapped = nss.id_by_sid(&theirs).unwrap();
+                assert_eq!(mapped.map(|mapped| mapped.id), Some(user.uid), "{}", user.name);
+            }
+        }
+        for group in &cached_groups {
+            let name = Some(group.name.as_str());
+            let by_gid = cache.group_by_gid(group.gid).unwrap();
+            assert_eq!(
+                by_gid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                group.name
+            );
+            let entry = nss.getgrgid(group.gid).unwrap();
+            assert_eq!(
+                entry.as_ref().map(|entry| entry.name.as_str()),
+                name,
+                "{}",
+                group.name
+            );
+            if let Some(sid) = group.identity.sid() {
+                let by_sid = cache.group_by_sid(sid).unwrap();
+                assert_eq!(
+                    by_sid.as_ref().map(|found| found.name.as_str()),
+                    name,
+                    "{}",
+                    group.name
+                );
+                let theirs: truenas_ds_client::Sid = sid.to_string().parse().unwrap();
+                let mapped = nss.id_by_sid(&theirs).unwrap();
+                assert_eq!(mapped.map(|mapped| mapped.id), Some(group.gid), "{}", group.name);
+            }
+        }
+    });
+    truenas_testkit::check!("sssd::verify", || {
+        let other = tempfile::tempdir().unwrap();
+        let checked = text
+            .replace(&path, &other.path().join("cache").display().to_string())
+            .replace("verify = 0\n", "verify = 100000\n");
+        assert_eq!(verified(&checked, pipes), "ok");
+    });
+    truenas_testkit::check!("sssd::verify_needs_the_daemon", || {
+        let other = tempfile::tempdir().unwrap();
+        let empty = other.path().join("pipes");
+        fs::create_dir(&empty).unwrap();
+        let checked = text
+            .replace(&path, &other.path().join("cache").display().to_string())
+            .replace("verify = 0\n", "verify = 100000\n");
+        let outcome = verified(&checked, &empty);
+        assert!(
+            outcome.contains("the cache and the daemon differ in"),
+            "{outcome}"
+        );
+    });
 
     refresh_agrees(&text, users, admin, config);
     certificate_maps(&text, users, admin, config);

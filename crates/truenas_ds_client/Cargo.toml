@@ -33,6 +33,8 @@ openssl = "0.10"
 # The Active Directory suite reads what a build kept of the DCs that it used.
 truenas_ad = { path = "../truenas_ad" }
 truenas_dns = { path = "../truenas_dns", features = ["cache"] }
+# Names each step of the live suites in the log.
+truenas_testkit = { path = "../truenas_testkit" }
 
 [lints]
 workspace = true

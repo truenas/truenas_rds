@@ -284,7 +284,7 @@ fn winbindd() {
             if std::env::var_os(REQUIRE).is_some_and(|v| v == "1") {
                 panic!("{REQUIRE} is set and the suite cannot run: {why}");
             }
-            eprintln!("skipping: {why}");
+            truenas_testkit::ignored!(why);
             return;
         }
     };
@@ -292,13 +292,13 @@ fn winbindd() {
     let mut client = Client::connect(rig.sockets()).unwrap();
 
     let group: Sid = format!("{}-{LOCAL_GROUP_RID}", rig.domain).parse().unwrap();
-    daemon(&mut client);
-    domains(&mut client, &rig.domain);
-    accounts(&mut client, &tools, &rig, &group);
-    mapping(&mut client, &tools, &rig.user, &group);
-    lists(&mut client);
-    strangers(&mut client);
-    either(&rig, &tools, &group);
+    truenas_testkit::check!("daemon", || daemon(&mut client));
+    truenas_testkit::check!("domains", || domains(&mut client, &rig.domain));
+    truenas_testkit::check!("accounts", || accounts(&mut client, &tools, &rig, &group));
+    truenas_testkit::check!("mapping", || mapping(&mut client, &tools, &rig.user, &group));
+    truenas_testkit::check!("lists", || lists(&mut client));
+    truenas_testkit::check!("strangers", || strangers(&mut client));
+    truenas_testkit::check!("either", || either(&rig, &tools, &group));
 
     client.ping().unwrap();
 

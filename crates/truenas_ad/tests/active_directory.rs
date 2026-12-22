@@ -124,7 +124,7 @@ fn required() -> bool {
 
 fn skip(why: &str) {
     assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    eprintln!("skipped: {why}");
+    truenas_testkit::ignored!(why);
 }
 
 const NAMESPACE: &str = r#"set -e
@@ -192,12 +192,13 @@ fn child() {
     let config = Config::from_env().unwrap();
     let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
     let mut lp = common::new_loop().expect("a loop, which needs io_uring");
-    let controller = locate(&mut lp, &config);
-    let ldap =
-        administrator(&mut lp, &config).unwrap_or_else(|err| panic!("binding as the administrator: {err}"));
+    let controller = truenas_testkit::check!("locate", || locate(&mut lp, &config));
+    let ldap = truenas_testkit::check!("administrator_binds", || {
+        administrator(&mut lp, &config).unwrap_or_else(|err| panic!("binding as the administrator: {err}"))
+    });
     let directory = Directory::new(ldap, &config.base);
-    read(&mut lp, &config, &controller, &directory);
-    schema_table(&mut lp, ldap);
+    truenas_testkit::check!("read", || read(&mut lp, &config, &controller, &directory));
+    truenas_testkit::check!("schema_table", || schema_table(&mut lp, ldap));
     fs::write(dir.join(PASSED), b"").unwrap();
 }
 

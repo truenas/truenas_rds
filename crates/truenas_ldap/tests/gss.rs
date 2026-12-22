@@ -27,7 +27,7 @@ fn sasl_binds_with_kerberos() {
         if std::env::var_os(REQUIRE).is_some() {
             panic!("{REQUIRE} is set but the MIT KDC tools are not installed");
         }
-        eprintln!("skipped: MIT KDC tools not installed");
+        truenas_testkit::ignored!("MIT KDC tools not installed");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -55,45 +55,53 @@ fn child() {
     let keytab = format!("FILE:{}", std::env::var("TRUENAS_LDAP_TEST_KT").unwrap());
     truenas_krb5::kinit_password("user", USER_PW, None).expect("client kinit");
 
-    for protection in [Protection::Integrity, Protection::Confidentiality] {
-        let (mut conn, mut server) = bind(&keytab, GssMechanism::Gssapi, protection, None);
-        assert_eq!(
-            conn.framing(),
-            Framing::Sasl {
-                max: sasl::RECEIVE_MAX
-            }
+    truenas_testkit::check!("gssapi_layers", || {
+        for protection in [Protection::Integrity, Protection::Confidentiality] {
+            let (mut conn, mut server) = bind(&keytab, GssMechanism::Gssapi, protection, None);
+            assert_eq!(
+                conn.framing(),
+                Framing::Sasl {
+                    max: sasl::RECEIVE_MAX
+                }
+            );
+            delete_under_layer(&mut conn, &mut server, protection == Protection::Confidentiality);
+        }
+    });
+    truenas_testkit::check!("gssapi_without_layer", || {
+        let (conn, _) = bind(&keytab, GssMechanism::Gssapi, Protection::None, None);
+        assert!(conn.layer().is_none());
+    });
+
+    truenas_testkit::check!("spnego_layers", || {
+        let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Integrity, None);
+        delete_under_layer(&mut conn, &mut server, false);
+        let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Confidentiality, None);
+        delete_under_layer(&mut conn, &mut server, true);
+    });
+
+    truenas_testkit::check!("channel_bindings", || {
+        let bindings = b"tls-server-end-point:0123456789abcdef";
+        let (conn, _) = bind(
+            &keytab,
+            GssMechanism::Spnego,
+            Protection::None,
+            Some((bindings, bindings)),
         );
-        delete_under_layer(&mut conn, &mut server, protection == Protection::Confidentiality);
-    }
-    let (conn, _) = bind(&keytab, GssMechanism::Gssapi, Protection::None, None);
-    assert!(conn.layer().is_none());
-
-    let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Integrity, None);
-    delete_under_layer(&mut conn, &mut server, false);
-    let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Confidentiality, None);
-    delete_under_layer(&mut conn, &mut server, true);
-
-    let bindings = b"tls-server-end-point:0123456789abcdef";
-    let (conn, _) = bind(
-        &keytab,
-        GssMechanism::Spnego,
-        Protection::None,
-        Some((bindings, bindings)),
-    );
-    assert!(conn.layer().is_none());
-    let mut conn = Connection::new(false);
-    let initiator =
-        sasl::initiator(HOST, GssMechanism::Spnego, Protection::None, None, Some(bindings)).unwrap();
-    conn.bind_gss(GssMechanism::Spnego, initiator, Protection::None, "")
-        .unwrap();
-    let (_, creds) = request(&mut conn, GssMechanism::Spnego);
-    let mut acceptor = OwningAcceptor::new(AcceptorCred::from_keytab(&keytab, None).unwrap());
-    acceptor.set_channel_bindings(b"tls-server-end-point:other");
-    let err = acceptor
-        .step(&creds)
-        .expect_err("an acceptor took channel bindings that differ");
-    assert_eq!(err.routine(), Some(RoutineError::BAD_BINDINGS), "{err}");
-    assert!(sasl::initiator(HOST, GssMechanism::Gssapi, Protection::None, None, Some(bindings)).is_err());
+        assert!(conn.layer().is_none());
+        let mut conn = Connection::new(false);
+        let initiator =
+            sasl::initiator(HOST, GssMechanism::Spnego, Protection::None, None, Some(bindings)).unwrap();
+        conn.bind_gss(GssMechanism::Spnego, initiator, Protection::None, "")
+            .unwrap();
+        let (_, creds) = request(&mut conn, GssMechanism::Spnego);
+        let mut acceptor = OwningAcceptor::new(AcceptorCred::from_keytab(&keytab, None).unwrap());
+        acceptor.set_channel_bindings(b"tls-server-end-point:other");
+        let err = acceptor
+            .step(&creds)
+            .expect_err("an acceptor took channel bindings that differ");
+        assert_eq!(err.routine(), Some(RoutineError::BAD_BINDINGS), "{err}");
+        assert!(sasl::initiator(HOST, GssMechanism::Gssapi, Protection::None, None, Some(bindings)).is_err());
+    });
 }
 
 struct Server {

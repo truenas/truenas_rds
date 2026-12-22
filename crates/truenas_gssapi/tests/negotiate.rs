@@ -32,7 +32,7 @@ fn negotiate_end_to_end() {
         if std::env::var_os(REQUIRE).is_some() {
             panic!("{REQUIRE} is set but the MIT KDC tools are not installed");
         }
-        eprintln!("skipped: MIT KDC tools not installed");
+        truenas_testkit::ignored!("MIT KDC tools not installed");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -62,52 +62,62 @@ fn child() {
 
     truenas_krb5::kinit_password("user", USER_PW, None).expect("client kinit");
 
-    let mut krb5 = run_exchange(&kt, RawInitiator::new(&Oid::krb5()));
-    messages_both_ways(&mut krb5);
-    krb5.initiator.release();
-    let mut spnego = run_exchange(&kt, RawInitiator::new(&Oid::spnego()));
-    messages_both_ways(&mut spnego);
-    spnego.initiator.release();
+    truenas_testkit::check!("kerberos", || {
+        let mut krb5 = run_exchange(&kt, RawInitiator::new(&Oid::krb5()));
+        messages_both_ways(&mut krb5);
+        krb5.initiator.release();
+    });
+    truenas_testkit::check!("spnego", || {
+        let mut spnego = run_exchange(&kt, RawInitiator::new(&Oid::spnego()));
+        messages_both_ways(&mut spnego);
+        spnego.initiator.release();
+    });
 
-    let mut initiator = RawInitiator::new(&Oid::krb5());
-    let first = initiator.start();
-    let keytab = format!("FILE:{kt}");
-    let (context, owed) = std::thread::spawn(move || {
-        let cred = AcceptorCred::from_keytab(&keytab, None).expect("acquire");
-        let mut acceptor = OwningAcceptor::new(cred);
-        assert!(!acceptor.is_established());
-        let Step::Complete { token } = acceptor.step(&first).expect("accept") else {
-            panic!("Kerberos asked for a second leg");
+    truenas_testkit::check!("owning_acceptor", || {
+        let mut initiator = RawInitiator::new(&Oid::krb5());
+        let first = initiator.start();
+        let keytab = format!("FILE:{kt}");
+        let (context, owed) = std::thread::spawn(move || {
+            let cred = AcceptorCred::from_keytab(&keytab, None).expect("acquire");
+            let mut acceptor = OwningAcceptor::new(cred);
+            assert!(!acceptor.is_established());
+            let Step::Complete { token } = acceptor.step(&first).expect("accept") else {
+                panic!("Kerberos asked for a second leg");
+            };
+            assert!(acceptor.is_established());
+            assert!(acceptor.source_name().is_some());
+            (acceptor.into_context().expect("established"), token)
+        })
+        .join()
+        .expect("the accepting thread");
+        assert!(initiator.step(&owed).is_empty());
+        assert!(initiator.is_complete());
+        let display = context.source_name().unwrap().display().unwrap();
+        assert!(display.contains("user@EXAMPLE.TEST"), "{display}");
+        let mut owning = Exchange {
+            context,
+            initiator,
+            legs: 0,
         };
-        assert!(acceptor.is_established());
-        assert!(acceptor.source_name().is_some());
-        (acceptor.into_context().expect("established"), token)
-    })
-    .join()
-    .expect("the accepting thread");
-    assert!(initiator.step(&owed).is_empty());
-    assert!(initiator.is_complete());
-    let display = context.source_name().unwrap().display().unwrap();
-    assert!(display.contains("user@EXAMPLE.TEST"), "{display}");
-    let mut owning = Exchange {
-        context,
-        initiator,
-        legs: 0,
-    };
-    messages_both_ways(&mut owning);
-    owning.initiator.release();
+        messages_both_ways(&mut owning);
+        owning.initiator.release();
+    });
 
-    const IAKERB: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x02, 0x05];
-    const KRB5: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
-    let mut multi = run_exchange(&kt, RawInitiator::with_neg_mechs(&[IAKERB, KRB5]));
-    assert!(multi.legs <= 1, "{} acceptor legs", multi.legs);
-    multi.initiator.release();
+    truenas_testkit::check!("mechanism_list", || {
+        const IAKERB: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x02, 0x05];
+        const KRB5: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+        let mut multi = run_exchange(&kt, RawInitiator::with_neg_mechs(&[IAKERB, KRB5]));
+        assert!(multi.legs <= 1, "{} acceptor legs", multi.legs);
+        multi.initiator.release();
+    });
 
-    let missing = Name::import("HTTP@absent.example.test", &Oid::nt_hostbased_service()).unwrap();
-    assert!(AcceptorCred::from_keytab(&format!("FILE:{kt}"), Some(&missing)).is_err());
+    truenas_testkit::check!("absent_name", || {
+        let missing = Name::import("HTTP@absent.example.test", &Oid::nt_hostbased_service()).unwrap();
+        assert!(AcceptorCred::from_keytab(&format!("FILE:{kt}"), Some(&missing)).is_err());
+    });
 
-    initiator_exchanges(&kt);
-    pac_of_the_ticket(&kt);
+    truenas_testkit::check!("initiators", || initiator_exchanges(&kt));
+    truenas_testkit::check!("pac", || pac_of_the_ticket(&kt));
 }
 
 fn pac_of_the_ticket(keytab: &str) {

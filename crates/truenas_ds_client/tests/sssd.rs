@@ -357,7 +357,7 @@ impl Sssd {
             Ok(served) => Some(served),
             Err(why) if required() => return Err(why),
             Err(why) => {
-                eprintln!("without the directory domain: {why}");
+                truenas_testkit::ignored!("directory_domain", why);
                 None
             }
         };
@@ -500,28 +500,28 @@ fn sssd() {
             if required() {
                 panic!("{REQUIRE} is set and the suite cannot run: {why}");
             }
-            eprintln!("skipping: {why}");
+            truenas_testkit::ignored!(why);
             return;
         }
     };
     let mut client = Client::connect(rig.pipes()).unwrap();
 
-    users(&mut client);
-    groups(&mut client);
-    strangers(&mut client);
-    without_sids(&mut client);
-    walks(&mut client);
-    accounts(&rig.pipes());
-    either(&rig.pipes());
+    truenas_testkit::check!("users", || users(&mut client));
+    truenas_testkit::check!("groups", || groups(&mut client));
+    truenas_testkit::check!("strangers", || strangers(&mut client));
+    truenas_testkit::check!("without_sids", || without_sids(&mut client));
+    truenas_testkit::check!("walks", || walks(&mut client));
+    truenas_testkit::check!("accounts", || accounts(&rig.pipes()));
+    truenas_testkit::check!("either", || either(&rig.pipes()));
     if let Some(directory) = &rig.directory {
-        with_sids(&mut client, &rig.pipes());
-        cache_agrees(&mut client, directory.port);
-        certificate_bind(directory);
+        truenas_testkit::check!("with_sids", || with_sids(&mut client, &rig.pipes()));
+        truenas_testkit::check!("cache_agrees", || cache_agrees(&mut client, directory.port));
+        truenas_testkit::check!("certificate_bind", || certificate_bind(directory));
     }
-    idle_connection(&mut client, &rig.pipes());
+    truenas_testkit::check!("idle_connection", || idle_connection(&mut client, &rig.pipes()));
     if let Some(directory) = &rig.directory {
-        refresh_agrees(directory);
-        certificate_maps(directory);
+        truenas_testkit::check!("refresh_agrees", || refresh_agrees(directory));
+        truenas_testkit::check!("certificate_maps", || certificate_maps(directory));
     }
 }
 

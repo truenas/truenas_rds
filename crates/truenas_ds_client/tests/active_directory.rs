@@ -31,6 +31,8 @@ const DIR: &str = "TRUENAS_DS_AD_SUITE_DIR";
 const REQUIRE: &str = "TRUENAS_DS_REQUIRE_AD";
 const REQUIRE_TRUST: &str = "TRUENAS_DS_REQUIRE_AD_TRUST";
 const BIN_DIR: &str = "TRUENAS_DS_SAMBA_BIN";
+const VERIFY: &str = "TRUENAS_DS_AD_SUITE_VERIFY";
+const DNS: &str = "TRUENAS_DS_AD_DNS";
 
 const PASSED: &str = "passed";
 
@@ -144,7 +146,7 @@ fn trust_required() -> bool {
 
 fn skip(why: &str) {
     assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    eprintln!("skipped: {why}");
+    truenas_testkit::ignored!(why);
 }
 
 const NAMESPACE: &str = r#"set -e
@@ -153,8 +155,46 @@ mount --bind "$1/hosts" /etc/hosts
 exec "$2" --exact active_directory --nocapture --test-threads=1
 "#;
 
+const VERIFY_NAMESPACE: &str = r#"set -e
+mount --make-rprivate /
+mkdir -p /var/run/samba/winbindd
+mount --bind "$1" /var/run/samba/winbindd
+exec "$2" --exact active_directory --nocapture --test-threads=1
+"#;
+
+fn build_for_verify(path: &Path) {
+    use truenas_ds_cache::config::{Config as Settings, Secrets};
+    let settings = Settings::parse(&fs::read_to_string(path).unwrap()).unwrap();
+    let outcome = match on_loop::build(&settings, Secrets::default()) {
+        Ok(_) => "ok".to_owned(),
+        Err(err) => err.to_string(),
+    };
+    fs::write(path.with_extension("outcome"), outcome).unwrap();
+}
+
+fn verified(text: &str, sockets: &Path) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("verify.conf");
+    fs::write(&settings, text).unwrap();
+    fs::write(dir.path().join("verify.sh"), VERIFY_NAMESPACE).unwrap();
+    let status = Command::new("unshare")
+        .args(["--mount", "sh"])
+        .arg(dir.path().join("verify.sh"))
+        .arg(sockets)
+        .arg(std::env::current_exe().unwrap())
+        .env(VERIFY, &settings)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the build in its own namespace: {status}");
+    fs::read_to_string(settings.with_extension("outcome")).unwrap()
+}
+
 #[test]
 fn active_directory() {
+    if let Some(settings) = std::env::var_os(VERIFY) {
+        build_for_verify(Path::new(&settings));
+        return;
+    }
     if std::env::var_os(CHILD).is_some() {
         child();
         return;
@@ -168,7 +208,7 @@ fn active_directory() {
     if config.trusted.is_none() {
         let why = "no trusted domain's controller is named by TRUENAS_DS_AD_TRUSTED_SERVER";
         assert!(!trust_required(), "{REQUIRE_TRUST} is set and {why}");
-        eprintln!("without a trusted domain: {why}");
+        truenas_testkit::ignored!("trusted_domain", why);
     }
     let dir = tempfile::tempdir().unwrap();
     let t = dir.path();
@@ -282,14 +322,16 @@ fn administrator(config: &Config) -> Result<Conn, truenas_ldap::Error> {
 }
 
 fn run(config: &Config, dir: &Path, tag: &str, domain: &Domain, admin: &Conn) {
-    let users = Users::add(config, tag, admin);
-    directory(config, domain, &users, admin);
-    tickets(config, domain, &users, admin);
-    machine_keys(config, tag, &users, admin);
+    let users = truenas_testkit::check!("users", || Users::add(config, tag, admin));
+    truenas_testkit::check!("directory", || directory(config, domain, &users, admin));
+    truenas_testkit::check!("tickets", || tickets(config, domain, &users, admin));
+    truenas_testkit::check!("machine_keys", || machine_keys(config, tag, &users, admin));
     member(config, dir, tag, domain, &users, admin);
-    refresh(config, tag, domain, &users, admin);
-    certificates(config, tag, domain, &users, admin);
-    pac_holds_the_token(config, tag, &users, admin);
+    truenas_testkit::check!("refresh", || refresh(config, tag, domain, &users, admin));
+    truenas_testkit::check!("certificates", || certificates(
+        config, tag, domain, &users, admin
+    ));
+    truenas_testkit::check!("pac", || pac_holds_the_token(config, tag, &users, admin));
 }
 
 /// [MS-ADTS] 3.1.1.4.5.19.
@@ -1370,7 +1412,7 @@ fn member(config: &Config, dir: &Path, tag: &str, domain: &Domain, users: &Users
         Ok(samba) => samba,
         Err(why) => {
             assert!(!required(), "{REQUIRE} is set and {why}");
-            eprintln!("without the member: {why}");
+            truenas_testkit::ignored!("member", why);
             return;
         }
     };
@@ -1414,7 +1456,7 @@ fn member(config: &Config, dir: &Path, tag: &str, domain: &Domain, users: &Users
     .unwrap();
     let user = format!("{netbios}\\{}", config.admin);
     let mut member = Member { root, child: None };
-    let (joined, said) = member.tool(
+    let (joined, said) = truenas_testkit::check!("member::join", || member.tool(
         config,
         &samba.net,
         &[
@@ -1427,8 +1469,20 @@ fn member(config: &Config, dir: &Path, tag: &str, domain: &Domain, users: &Users
             "--no-dns-updates",
             &format!("createcomputer={tag}"),
         ],
-    );
+    ));
     assert!(joined, "net ads join: {said}");
+    truenas_testkit::check!("member::keytab", || {
+        let keytab =
+            truenas_krb5::Keytab::open(&format!("FILE:{}", member.root.join("krb5.keytab").display()))
+                .unwrap();
+        let principal = format!("{host}$@{}", config.realm);
+        let held: Vec<String> = keytab
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().principal.unparse().unwrap())
+            .collect();
+        assert!(held.contains(&principal), "{principal} not in {held:?}");
+    });
     let computer = format!("CN={host},{}", users.ou);
     let query = Query {
         attributes: &["1.1"],
@@ -1442,14 +1496,26 @@ fn member(config: &Config, dir: &Path, tag: &str, domain: &Domain, users: &Users
     ));
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        winbindd(config, &host, domain, trusted.as_ref(), users, &member, admin);
-        idmap_ad(config, &host, domain, users, &mut member, &samba, admin);
+        truenas_testkit::check!("member::winbindd", || {
+            winbindd(config, &host, domain, trusted.as_ref(), users, &member, admin)
+        });
+        truenas_testkit::check!("member::idmap_ad", || idmap_ad(
+            config,
+            &host,
+            domain,
+            users,
+            &mut member,
+            &samba,
+            admin
+        ));
     }));
-    let (left, said) = member.tool(
-        config,
-        &samba.net,
-        &["ads", "leave", "-U", &user, "-S", &config.server],
-    );
+    let (left, said) = truenas_testkit::check!("member::leave", || {
+        member.tool(
+            config,
+            &samba.net,
+            &["ads", "leave", "-U", &user, "-S", &config.server],
+        )
+    });
     drop(member);
     if let Err(panic) = outcome {
         resume_unwind(panic);
@@ -1495,7 +1561,8 @@ fn member_conf(
          netbios name = {host}\n\
          password server = {server}\n\
          name resolve order = host\n\
-         kerberos method = secrets only\n\
+         kerberos method = dedicated keytab\n\
+         dedicated keytab file = FILE:{keytab}\n\
          state directory = {state}\n\
          cache directory = {cache}\n\
          lock directory = {lock}\n\
@@ -1523,6 +1590,7 @@ fn member_conf(
         pid = at("pid"),
         ncalrpc = at("ncalrpc"),
         sockets = at("winbindd"),
+        keytab = at("krb5.keytab"),
         log = at("log.%m"),
     )
 }
@@ -1571,7 +1639,7 @@ fn winbindd(
             Err(Error::Version(version)) => {
                 let why = format!("winbindd speaks interface version {version}");
                 assert!(!required(), "{REQUIRE} is set and {why}");
-                eprintln!("without the member's answers: {why}");
+                truenas_testkit::ignored!("member::answers", why);
                 return;
             }
             other => assert!(
@@ -1704,7 +1772,16 @@ fn winbindd(
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    cache_agrees(config, domain, trusted, users, &mut client, admin, Mapping::Rid);
+    cache_agrees(
+        config,
+        domain,
+        trusted,
+        users,
+        &mut client,
+        admin,
+        Mapping::Rid,
+        Some((member, host)),
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1812,9 +1889,11 @@ fn idmap_ad(
         &mut client,
         admin,
         Mapping::Ad { base },
+        None,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cache_agrees(
     config: &Config,
     domain: &Domain,
@@ -1823,10 +1902,15 @@ fn cache_agrees(
     client: &mut winbind::Client,
     admin: &Conn,
     mapping: Mapping,
+    joined: Option<(&Member, &str)>,
 ) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
     use truenas_ds_cache::{Cache, Case, Identity, Page};
 
+    let label = match mapping {
+        Mapping::Rid => "rid",
+        Mapping::Ad { .. } => "idmap_ad",
+    };
     let dir = tempfile::tempdir().unwrap();
     let idmap = match mapping {
         Mapping::Rid => format!("idmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\n"),
@@ -1848,18 +1932,45 @@ fn cache_agrees(
         ),
         None => String::new(),
     };
+    let keytab = joined.map(|(member, _)| member.root.join("krb5.keytab").display().to_string());
+    let bind = match joined {
+        Some((_, host)) => format!(
+            "keytab = {}\nprincipal = {host}$@{}\n",
+            keytab.as_deref().unwrap(),
+            config.realm
+        ),
+        None => String::new(),
+    };
+    let path = dir.path().join("cache").display().to_string();
     let text = format!(
         "[cache]\npath = {path}\nverify = 0\n{resolve}\n\
          [domain {name}]\nkind = ad\nrealm = {realm}\nnetbios_name = {netbios}\nservers = {server}\n\
-         {idmap}homedir = /home/%D/%U\n{trusts}",
-        path = dir.path().join("cache").display(),
+         {bind}{idmap}homedir = /home/%D/%U\n{trusts}",
         name = config.domain,
         realm = config.realm,
         netbios = domain.netbios,
         server = config.server,
     );
     let settings = Settings::parse(&text).unwrap();
-    let report = on_loop::build(&settings, Secrets::default()).unwrap();
+    let report = truenas_testkit::check!(format!("member::{label}::build"), || {
+        on_loop::build(&settings, Secrets::default()).unwrap()
+    });
+    let elsewhere = |text: &str| {
+        let other = tempfile::tempdir().unwrap();
+        let moved = text.replace(&path, &other.path().join("cache").display().to_string());
+        (other, moved)
+    };
+    if let Some(keytab) = &keytab {
+        truenas_testkit::check!(format!("member::{label}::machine_keys_required"), || {
+            let (other, moved) = elsewhere(&text);
+            let absent = moved.replace(
+                keytab.as_str(),
+                &other.path().join("absent.keytab").display().to_string(),
+            );
+            let settings = Settings::parse(&absent).unwrap();
+            assert!(on_loop::build(&settings, Secrets::default()).is_err());
+        });
+    }
     let cache = Cache::open(&settings.cache.path).unwrap();
     let all = Page {
         limit: usize::MAX,
@@ -2153,6 +2264,128 @@ fn cache_agrees(
     for ((name, _, id, kind), mapped) in entries.iter().zip(ids) {
         let expected = UnixId { kind: *kind, id: *id };
         assert_eq!(mapped, Some(expected), "{name}");
+    }
+
+    truenas_testkit::check!(format!("member::{label}::lookups_by_id_and_sid"), || {
+        for user in &cached_users {
+            let name = Some(user.name.as_str());
+            let sid = user
+                .identity
+                .sid()
+                .unwrap_or_else(|| panic!("{} has no SID", user.name));
+            let theirs: Sid = sid.to_string().parse().unwrap();
+            let by_uid = cache.user_by_uid(user.uid).unwrap();
+            assert_eq!(
+                by_uid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+            let by_sid = cache.user_by_sid(sid).unwrap();
+            assert_eq!(
+                by_sid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+            let entry = client.getpwuid(user.uid).unwrap();
+            assert_eq!(
+                entry.as_ref().map(|entry| entry.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+            let entry = client.getpwsid(&theirs).unwrap();
+            assert_eq!(
+                entry.as_ref().map(|entry| entry.name.as_str()),
+                name,
+                "{}",
+                user.name
+            );
+        }
+        for group in &cached_groups {
+            let name = Some(group.name.as_str());
+            let sid = group
+                .identity
+                .sid()
+                .unwrap_or_else(|| panic!("{} has no SID", group.name));
+            let by_gid = cache.group_by_gid(group.gid).unwrap();
+            assert_eq!(
+                by_gid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                group.name
+            );
+            let by_sid = cache.group_by_sid(sid).unwrap();
+            assert_eq!(
+                by_sid.as_ref().map(|found| found.name.as_str()),
+                name,
+                "{}",
+                group.name
+            );
+            let entry = client.getgrgid(group.gid).unwrap();
+            assert_eq!(
+                entry.as_ref().map(|entry| entry.name.as_str()),
+                name,
+                "{}",
+                group.name
+            );
+        }
+    });
+
+    if mapping == Mapping::Rid {
+        if std::env::var_os(DNS).is_none_or(|v| v != "1") {
+            truenas_testkit::ignored!(
+                "member::rid::dns_discovery",
+                format!("{DNS} does not say that this host's DNS serves the domain")
+            );
+        } else {
+            truenas_testkit::check!("member::rid::dns_discovery", || {
+                let (other, moved) = elsewhere(&text);
+                let lookups = other.path().join("lookups");
+                let found = moved
+                    .replace(&format!("servers = {}\n", config.server), "")
+                    .replace(&resolve, "")
+                    .replacen(
+                        "verify = 0\n",
+                        &format!("verify = 0\nresolve_cache = {}\n", lookups.display()),
+                        1,
+                    );
+                let settings = Settings::parse(&found).unwrap();
+                on_loop::build(&settings, Secrets::default()).unwrap();
+                let rebuilt = Cache::open(&settings.cache.path).unwrap();
+                let names = |users: Vec<truenas_ds_cache::User>| -> Vec<(String, u32)> {
+                    users.into_iter().map(|user| (user.name, user.uid)).collect()
+                };
+                assert_eq!(
+                    names(rebuilt.users(&all).unwrap()),
+                    names(cache.users(&all).unwrap())
+                );
+                let kept = truenas_dns::cache::Cache::open(&lookups).unwrap();
+                let dcs = truenas_ad::cache::DcCache::new(&kept).unwrap();
+                let located = dcs.located(&config.domain, SystemTime::now()).unwrap();
+                assert!(located.is_some(), "no DC of {} is kept", config.domain);
+            });
+        }
+    }
+
+    if let Some((member, _)) = joined {
+        truenas_testkit::check!(format!("member::{label}::verify"), || {
+            let (_other, moved) = elsewhere(&text);
+            let checked = moved.replace("verify = 0\n", "verify = 100000\n");
+            assert_eq!(verified(&checked, &member.sockets()), "ok");
+        });
+        truenas_testkit::check!(format!("member::{label}::verify_compares"), || {
+            let (_other, moved) = elsewhere(&text);
+            let differs = moved
+                .replace("verify = 0\n", "verify = 100000\n")
+                .replace("homedir = /home/%D/%U\n", "homedir = /elsewhere/%D/%U\n");
+            let outcome = verified(&differs, &member.sockets());
+            assert!(
+                outcome.contains("the cache and the daemon differ in home"),
+                "{outcome}"
+            );
+        });
     }
 }
 

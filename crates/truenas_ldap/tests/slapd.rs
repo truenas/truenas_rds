@@ -87,10 +87,10 @@ fn required() -> bool {
     std::env::var_os(REQUIRE).is_some_and(|v| v == "1")
 }
 
-fn part<T>(part: Option<T>, missing: &str) -> Option<T> {
+fn part<T>(part: Option<T>, step: &str, missing: &str) -> Option<T> {
     if part.is_none() {
         assert!(!required(), "{REQUIRE} is set and there is no {missing}");
-        eprintln!("without {missing}");
+        truenas_testkit::ignored!(step, format!("no {missing}"));
     }
     part
 }
@@ -128,19 +128,19 @@ fn slapd() {
     for tool in ["slapd", "slapadd"] {
         if !root.join("usr/sbin").join(tool).is_file() {
             assert!(!required(), "{REQUIRE} is set and there is no {tool}");
-            eprintln!("skipped: no {tool} under {}", root.display());
+            truenas_testkit::ignored!(format!("no {tool} under {}", root.display()));
             return;
         }
     }
     if !io_uring() {
         assert!(!required(), "{REQUIRE} is set and there is no io_uring");
-        eprintln!("skipped: no io_uring");
+        truenas_testkit::ignored!("no io_uring");
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let tls = part(Tls::make(dir.path()), "openssl");
-    let kdc = part(Kdc::start(dir.path()), "MIT KDC tools");
+    let tls = part(Tls::make(dir.path()), "tls", "openssl");
+    let kdc = part(Kdc::start(dir.path()), "kerberos", "MIT KDC tools");
     let server = Slapd::start(&root, dir.path(), tls.as_ref(), kdc.as_ref());
 
     let mut child = Command::new(std::env::current_exe().unwrap());
@@ -620,24 +620,27 @@ fn child() {
     let uri = std::env::var(URI).unwrap();
     let ldap = Conn::open(&lp, &uri, None).unwrap();
 
-    identities(&ldap);
-    entries(&ldap);
-    refusals(&ldap);
-    pages(&ldap);
-    controls(&ldap);
-    over_the_socket(&lp);
-    let tls_up = std::env::var(TLS_URI).is_ok_and(|tls_uri| tls(&lp, &uri, &tls_uri));
+    truenas_testkit::check!("identities", || identities(&ldap));
+    truenas_testkit::check!("entries", || entries(&ldap));
+    truenas_testkit::check!("refusals", || refusals(&ldap));
+    truenas_testkit::check!("pages", || pages(&ldap));
+    truenas_testkit::check!("controls", || controls(&ldap));
+    truenas_testkit::check!("over_the_socket", || over_the_socket(&lp));
+    let tls_up = match std::env::var(TLS_URI) {
+        Ok(tls_uri) => truenas_testkit::check!("tls", || tls(&lp, &uri, &tls_uri)),
+        Err(_) => false,
+    };
     if let Ok(kerberos_uri) = std::env::var(KERBEROS_URI) {
-        kerberos(&lp, &kerberos_uri, tls_up);
+        truenas_testkit::check!("kerberos", || kerberos(&lp, &kerberos_uri, tls_up));
     }
-
-    let other = Conn::open(&lp, &uri, None).unwrap();
-    ldap.bind_simple(ADMIN, PASSWORD).unwrap();
-    assert_eq!(other.whoami().unwrap(), "");
-    assert_eq!(ldap.whoami().unwrap(), format!("dn:{ADMIN}"));
-
-    changes(&ldap);
-    extended_operations(&lp, &uri);
+    truenas_testkit::check!("simple_bind", || {
+        let other = Conn::open(&lp, &uri, None).unwrap();
+        ldap.bind_simple(ADMIN, PASSWORD).unwrap();
+        assert_eq!(other.whoami().unwrap(), "");
+        assert_eq!(ldap.whoami().unwrap(), format!("dn:{ADMIN}"));
+    });
+    truenas_testkit::check!("changes", || changes(&ldap));
+    truenas_testkit::check!("extended_operations", || extended_operations(&lp, &uri));
 }
 
 fn dns(found: &[Entry]) -> BTreeSet<String> {
@@ -880,7 +883,7 @@ fn tls(lp: &Shared, uri: &str, tls_uri: &str) -> bool {
     match Conn::open(lp, tls_uri, Some(&accepting_any())) {
         Ok(_) => {}
         Err(Error::Tls(truenas_ktls::Error::NotEngaged { .. })) => {
-            part(None::<()>, "kernel TLS");
+            part(None::<()>, "ktls", "kernel TLS");
             return false;
         }
         Err(err) => panic!("the kernel TLS probe: {err}"),
@@ -1138,7 +1141,7 @@ fn kerberos(lp: &Shared, uri: &str, tls_up: bool) {
     let offered = found.entries[0]
         .get("supportedSASLMechanisms")
         .is_some_and(|a| a.values.contains(&b"GSSAPI".to_vec()));
-    if part(offered.then_some(()), "GSSAPI mechanism in slapd").is_none() {
+    if part(offered.then_some(()), "gssapi", "GSSAPI mechanism in slapd").is_none() {
         return;
     }
 

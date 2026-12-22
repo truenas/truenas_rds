@@ -38,6 +38,8 @@ tempfile = "3"
 # The live suite asks the enrolled host's sssd through its client.
 truenas_ds_client = { path = "../truenas_ds_client" }
 truenas_ds_cache = { path = "../truenas_ds_cache" }
+# Names each step of the live suites in the log.
+truenas_testkit = { path = "../truenas_testkit" }
 
 [lints]
 workspace = true

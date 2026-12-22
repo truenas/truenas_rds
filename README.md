@@ -17,6 +17,7 @@ it builds on it; depend on the ones you need.
 | [`truenas_krb5`](crates/truenas_krb5/) | Bindings to the system MIT Kerberos (`libkrb5`): principals, key tables (including fully in-memory ones), keys derived from a password under any salt, credential caches, initial-credential acquisition, S4U2Self, and changing and setting passwords through the KDC's password service |
 | [`truenas_ldap`](crates/truenas_ldap/) | LDAP's client protocol without I/O: every message of RFC 4511, filters and DNs in their string forms, the syntaxes of RFC 4517, paged results, StartTLS, "Who am I?" and Password Modify, and simple, `EXTERNAL`, `GSSAPI` and `GSS-SPNEGO` binds with their SASL security layers; with its `client` feature, connections on a callback loop of truenas_ros's io_uring client, with TLS through truenas_ktls, paged searches, the values Active Directory gives in ranges, changes to entries and extended operations, and a pool of connections to one directory |
 | [`truenas_pac`](crates/truenas_pac/) | The PAC of a Kerberos ticket decoded with no I/O: the SIDs of the client's token, its UPN and DNS domain, and its name and time of authentication |
+| [`truenas_testkit`](crates/truenas_testkit/) | Named checks for the live test suites, printed as libtest prints its tests; test-only and unpublished |
 
 ## Requirements
 
@@ -143,7 +144,8 @@ the member where Samba's tools are missing; `TRUENAS_DS_REQUIRE_AD=1` makes eith
 `TRUENAS_DS_AD_TRUSTED_SERVER` names a controller of a domain that trusts the first, and
 `TRUENAS_DS_AD_TRUSTED_ADDRESS` its address. The member then maps that domain too, and a cache built
 through the trust agrees with winbindd on it. `TRUENAS_DS_REQUIRE_AD_TRUST=1` makes a run without one a
-failure.
+failure. `TRUENAS_DS_AD_DNS=1` says that this host's DNS serves the domain, so that a build with no servers
+finds its controller there.
 
 `truenas_ad`'s ping, locator, cache and directory suites need nothing: the
 locator runs against a scripted nameserver and scripted domain controllers
