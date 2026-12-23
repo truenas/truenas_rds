@@ -278,6 +278,72 @@ fn domain_record(flags: u8, sid: &[u8], dns_name: &[u8], netbios_name: &[u8]) ->
     record
 }
 
+/// [MS-ADTS] 6.1.6.9.3.1, a top-level name's record, of type 0, or an exclusion's, of type 1.
+fn name_record(kind: u8, flags: u8, name: &[u8]) -> Vec<u8> {
+    let mut record = vec![(4 + 8 + 1 + 4 + name.len()) as u8, 0, 0, 0, flags, 0, 0, 0];
+    record.extend_from_slice(&[0; 8]);
+    record.push(kind);
+    record.extend_from_slice(&[name.len() as u8, 0, 0, 0]);
+    record.extend_from_slice(name);
+    record
+}
+
+/// [MS-ADTS] 6.1.6.9.3.2: an enabled top-level name of the forest holds a routed domain, and no disabled
+/// top-level name, no enabled exclusion and no domain disabled for SIDs above it does. A disabled exclusion
+/// excludes nothing, and a NetBIOS flag disables the NetBIOS name alone.
+#[test]
+fn which_domains_a_forest_routes() {
+    let sid = |n: u8| {
+        let mut sid = DOMAIN_SID;
+        sid[12] = n;
+        sid
+    };
+    let records = [
+        name_record(0, 0, b"other.test"),
+        name_record(0, 1, b"new.test"),
+        name_record(0, 2, b"sub.other.test"),
+        name_record(1, 0, b"out.other.test"),
+        name_record(1, 2, b"kept.other.test"),
+        domain_record(0, &sid(1), b"other.test", b"OTHER"),
+        domain_record(0, &sid(2), b"a.new.test", b"NEW"),
+        domain_record(0, &sid(3), b"y.sub.other.test", b"SUB"),
+        domain_record(0, &sid(4), b"x.out.other.test", b"OUT"),
+        domain_record(0, &sid(5), b"kept.other.test", b"KEPT"),
+        domain_record(1, &sid(6), b"off.other.test", b"OFF"),
+        domain_record(0, &sid(7), b"under.off.other.test", b"UNDER"),
+        domain_record(8, &sid(8), b"named.other.test", b"NAMED"),
+        domain_record(0, &sid(9), b"stray.test", b"STRAY"),
+    ];
+    let mut bytes = vec![1, 0, 0, 0, records.len() as u8, 0, 0, 0];
+    for record in &records {
+        bytes.extend_from_slice(record);
+    }
+    let verdicts: Vec<(String, bool, bool)> = forest_domains(&bytes)
+        .unwrap()
+        .iter()
+        .map(|domain| {
+            (
+                domain.netbios_name.clone(),
+                domain.enabled(),
+                domain.netbios_enabled(),
+            )
+        })
+        .collect();
+    let want = [
+        ("OTHER", true, true),
+        ("NEW", false, false),
+        ("SUB", false, false),
+        ("OUT", false, false),
+        ("KEPT", true, true),
+        ("OFF", false, false),
+        ("UNDER", false, false),
+        ("NAMED", true, false),
+        ("STRAY", false, false),
+    ]
+    .map(|(name, routed, netbios)| (name.to_owned(), routed, netbios));
+    assert_eq!(verdicts, want);
+}
+
 /// [MS-ADTS] 6.1.6.9.3.
 #[test]
 fn a_forests_trust_information() {
@@ -326,6 +392,13 @@ fn forest_trust_information_refused() {
     malformed(
         &[&[1, 0, 0, 0, 1, 0, 0, 0][..], &spare].concat(),
         "a forest's domain record with bytes to spare",
+    );
+    let mut spare_name = name_record(0, 0, b"a.test");
+    spare_name[0] += 1;
+    spare_name.push(0);
+    malformed(
+        &[&[1, 0, 0, 0, 1, 0, 0, 0][..], &spare_name].concat(),
+        "a forest's name record with bytes to spare",
     );
     let not_utf8 = domain_record(0, &DOMAIN_SID, &[0xff], b"A");
     malformed(

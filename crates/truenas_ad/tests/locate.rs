@@ -157,6 +157,54 @@ fn the_clients_own_site() {
     assert_eq!(failed.finish().unwrap(), far);
 }
 
+/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 6.3.2.3: the records looked up follow the flags needed. A PDC has no
+/// records of a site, so neither a site asked for nor the client's own adds any. The records of a GC and of a
+/// KDC give the ports of their services, 3268 and 88, and their DCs are pinged at the LDAP ping's port,
+/// [MS-ADTS] 3.1.1.3.1.11.
+#[test]
+fn the_records_of_what_is_needed() {
+    let at = |port| SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), port));
+    let mut pdc = Search::new(DOMAIN, Some("Here"), DcFlags::PDC | DcFlags::LDAP);
+    assert_eq!(pdc.next(), Next::Resolve("_ldap._tcp.pdc._msdcs.ad.test"));
+    pdc.resolved(Ok(vec![at(389)]));
+    assert_eq!(pdc.next(), Next::Ping(&[at(389)]));
+    let elsewhere = netlogon(
+        LOGON_SAM_LOGON_RESPONSE_EX,
+        DcFlags::PDC | DcFlags::LDAP,
+        "There",
+        "Here",
+    );
+    pdc.pinged(Some(dc(at(389), &elsewhere)));
+    assert_eq!(pdc.finish().unwrap().address, at(389));
+
+    let mut gc = Search::new(DOMAIN, Some("Here"), DcFlags::GC);
+    assert_eq!(
+        gc.next(),
+        Next::Resolve("_ldap._tcp.Here._sites.gc._msdcs.ad.test")
+    );
+    gc.resolved(Ok(Vec::new()));
+    assert_eq!(gc.next(), Next::Resolve("_ldap._tcp.gc._msdcs.ad.test"));
+    gc.resolved(Ok(vec![at(3268)]));
+    assert_eq!(gc.next(), Next::Ping(&[at(389)]));
+
+    let mut kdc = Search::new(DOMAIN, None, DcFlags::KDC);
+    kdc.set_ping_port(1389);
+    assert_eq!(kdc.next(), Next::Resolve("_kerberos._tcp.dc._msdcs.ad.test"));
+    kdc.resolved(Ok(vec![at(88)]));
+    assert_eq!(kdc.next(), Next::Ping(&[at(1389)]));
+    let elsewhere = netlogon(LOGON_SAM_LOGON_RESPONSE_EX, DcFlags::KDC, "There", "Here");
+    kdc.pinged(Some(dc(at(1389), &elsewhere)));
+    assert_eq!(
+        kdc.next(),
+        Next::Resolve("_kerberos._tcp.Here._sites.dc._msdcs.ad.test")
+    );
+
+    let mut ldap = Search::new(DOMAIN, None, DcFlags::LDAP);
+    ldap.set_ping_port(1389);
+    ldap.resolved(Ok(vec![at(3890)]));
+    assert_eq!(ldap.next(), Next::Ping(&[at(3890)]));
+}
+
 #[test]
 fn a_dc_taken_at_once() {
     for (bytes, site) in [

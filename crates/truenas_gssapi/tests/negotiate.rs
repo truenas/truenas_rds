@@ -126,6 +126,7 @@ fn child() {
     truenas_testkit::check!("initiators", || initiator_exchanges(&kt));
     truenas_testkit::check!("pac", || pac_of_the_ticket(&kt));
     truenas_testkit::check!("impersonation", || impersonation(&kt));
+    truenas_testkit::check!("service_name", || service_name(&kt));
 }
 
 /// [MS-SFU] 1.3.1 and 3.2.5.1.2, the service's ticket to itself in the user's name, which names the user and
@@ -205,6 +206,35 @@ fn exchange(initiator: &mut Initiator, acceptor: &mut Acceptor<'_>) -> truenas_g
             return Ok(());
         }
     }
+}
+
+/// [MS-KILE] 3.1.5.11, an application names the SPN of its service. The host keeps the form it was given, in lower
+/// case, under the realm that krb5.conf's `domain_realm` maps it to or the referral realm, and the ticket that the
+/// initiator gets is for that principal.
+fn service_name(keytab: &str) {
+    let name = Name::service("HTTP", &HOST.to_ascii_uppercase()).unwrap();
+    assert_eq!(name.display().unwrap(), format!("HTTP/{HOST}@EXAMPLE.TEST"));
+    let unmapped = Name::service("HTTP", "nas.elsewhere.invalid").unwrap();
+    assert_eq!(unmapped.display().unwrap(), "HTTP/nas.elsewhere.invalid@");
+    for (service, host) in [
+        ("", HOST),
+        ("HTTP", ""),
+        ("HTTP", "a/b"),
+        ("HTTP", "a@b"),
+        ("HT\\TP", HOST),
+    ] {
+        let refused = Name::service(service, host).unwrap_err();
+        assert_eq!(
+            refused.routine(),
+            Some(RoutineError::BAD_NAME),
+            "{service} {host}"
+        );
+    }
+    let cred = AcceptorCred::from_keytab(&format!("FILE:{keytab}"), None).expect("acquire acceptor cred");
+    let mut initiator = Initiator::new(name, &Oid::krb5());
+    let mut acceptor = Acceptor::new(&cred);
+    exchange(&mut initiator, &mut acceptor).expect("exchange");
+    assert!(initiator.is_established() && acceptor.is_established());
 }
 
 fn initiator_exchanges(keytab: &str) {

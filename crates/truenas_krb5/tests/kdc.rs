@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use truenas_krb5::{
     Ccache, Credential, EncType, ErrCode, InitOptions, KRB5_KPASSWD_ACCESSDENIED,
     KRB5_KPASSWD_INITIAL_FLAG_NEEDED, KRB5_KPASSWD_SOFTERROR, KeySpec, Keytab, PasswordError, TicketFlags,
-    change_password, change_password_keytab, kinit_keytab, kinit_keytab_with, kinit_password,
-    kinit_password_with,
+    change_password, change_password_at, change_password_keytab, kinit_keytab, kinit_keytab_with,
+    kinit_password, kinit_password_with,
 };
 use truenas_testkit::kdc::{REALM, Realm, Tools};
 
@@ -23,6 +23,7 @@ const CHANGER_PW: &str = "the changer's password";
 const CHANGED_PW: &str = "the changer's new one";
 const PICKY_PW: &str = "the picky one's password";
 const ROTATED_PW: &str = "the rotated one";
+const PINNED_PW: &str = "the pinned one's password";
 const BOSS_PW: &str = "the administrator's password";
 const TARGET_PW: &str = "set by the administrator";
 
@@ -59,6 +60,7 @@ fn kdc_initial_credentials() {
         "addprinc -pw x -policy lockout +requires_preauth locked".to_string(),
         format!("ktadd -k {} svc/nas.example.test", svc_keytab.display()),
         format!("addprinc -pw \"{CHANGER_PW}\" +requires_preauth changer"),
+        format!("addprinc -pw \"{PINNED_PW}\" +requires_preauth pinned"),
         format!("addpol -minlength {PICKY_MIN_LENGTH} picky"),
         format!("addprinc -pw \"{PICKY_PW}\" -policy picky picky"),
         format!("addprinc -pw \"{BOSS_PW}\" boss/admin"),
@@ -189,6 +191,14 @@ fn child() {
             .unwrap();
         let err = at(silent.to_string()).unwrap_err();
         assert_eq!(err.kind(), Some(ErrCode::KRB5_KDC_UNREACH));
+    });
+
+    // RFC 3244: the password server of a KDC named is that KDC's host at the password service's own port.
+    truenas_testkit::check!("named_password_server", || {
+        let kdc = std::env::var("TRUENAS_KRB5_TEST_KDC").unwrap();
+        let err = change_password_at("pinned", PINNED_PW, "a password that never lands", &kdc).unwrap_err();
+        assert!(matches!(err, PasswordError::Krb5(_)), "{err:?}");
+        kinit_password("pinned", PINNED_PW, Some("MEMORY:pinned")).expect("the password as it was");
     });
 
     let cc2 = truenas_testkit::check!("keytab_ticket", || {

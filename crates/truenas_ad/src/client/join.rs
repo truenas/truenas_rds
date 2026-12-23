@@ -3,8 +3,10 @@
 
 use std::fmt;
 
+use std::borrow::Cow;
 use truenas_ldap::client::{Loop, Query};
-use truenas_ldap::{Attribute, Modification, Scope};
+
+use truenas_ldap::{Attribute, Control, Modification, Scope};
 use truenas_ros::secrets::scrub_vec;
 
 use super::directory::Directory;
@@ -14,6 +16,9 @@ use crate::error::{Error, Result};
 use crate::schema;
 
 const NO_ATTRIBUTES: &str = "1.1";
+
+/// LDAP_SERVER_TREE_DELETE_OID, [MS-ADTS] 3.1.1.3.4.1.15.
+const TREE_DELETE: &str = "1.2.840.113556.1.4.805";
 
 const PASSWORD_LEN: usize = 120;
 
@@ -131,8 +136,12 @@ impl Directory {
     }
 
     /// Create the account of `computer` with `password`, and run `done` with the account as the DC holds it
-    /// after. The DC takes the password only over a connection that is sealed or under TLS, [MS-ADTS]
-    /// 3.1.1.3.1.5.1.
+    /// after. The add carries only what [MS-ADTS] 3.1.1.5.2.2 lets a requester give that creates the account
+    /// through its quota of machine accounts, and a modify then sets [`Computer::settings`] where there are
+    /// any. Where the DC refuses the modify, `done` runs with its error and the account stays without those
+    /// settings, for the caller to keep or remove. The account's enctypes are left to
+    /// [`Directory::set_enctypes`], which runs bound as the machine. The DC takes the password only over a
+    /// connection that is sealed or under TLS, [MS-ADTS] 3.1.1.3.1.5.1.
     pub fn join(
         &self,
         lp: &mut Loop,
@@ -142,38 +151,61 @@ impl Directory {
     ) {
         let dn = computer.dn();
         let mut entry = computer.entry(password);
+        let settings = computer.settings();
         let directory = self.clone();
         let at = dn.clone();
         self.ldap().add(lp, &dn, &entry, move |lp, added| match added {
-            Ok(()) => directory.computer_at(lp, &at, done),
+            Ok(()) if settings.is_empty() => directory.computer_at(lp, &at, done),
+            Ok(()) => {
+                let reader = directory.clone();
+                let read_at = at.clone();
+                directory.change(lp, &at, settings, move |lp, set| match set {
+                    Ok(()) => reader.computer_at(lp, &read_at, done),
+                    Err(err) => done(lp, Err(err)),
+                });
+            }
             Err(err) => done(lp, Err(err.into())),
         });
         burn(&mut entry);
     }
 
-    /// Make the account at `dn` the account of `computer`, with `password` set as an administrator sets it,
-    /// and run `done` with the account as the DC holds it after. The account must have been made by the
-    /// caller or by a principal that the caller trusts, because its creator keeps the rights to change it and
-    /// its delegation and key credentials are left as they are.
+    /// Make `account` the account of `computer`, with `password` set as an administrator sets it, and run
+    /// `done` with the account as the DC holds it after. The account must have been made by the caller or by
+    /// a principal that the caller trusts, because its creator keeps the rights to change it. Its delegation
+    /// and key credentials are left as they are, and of its `userAccountControl` only the disabled bit and the
+    /// bits of its type change, [MS-ADTS] 2.2.16.
     pub fn rejoin(
         &self,
         lp: &mut Loop,
-        dn: &str,
+        account: &ComputerAccount,
         computer: &Computer,
         password: &str,
         done: impl FnOnce(&mut Loop, Result<ComputerAccount>) + 'static,
     ) {
         let directory = self.clone();
-        let at = dn.to_owned();
+        let at = account.dn.clone();
         self.change(
             lp,
-            dn,
-            computer.changes(password),
+            &account.dn,
+            computer.changes(password, account.control),
             move |lp, changed| match changed {
                 Ok(()) => directory.computer_at(lp, &at, done),
                 Err(err) => done(lp, Err(err)),
             },
         );
+    }
+
+    /// Set the enctypes of the account at `dn` to those of `computer`, as the account itself does it on a
+    /// connection bound as the machine once the machine holds its keys. A DC lets an account made through a
+    /// quota of machine accounts write them itself and refuses its creator, [MS-KILE] 2.2.7.
+    pub fn set_enctypes(
+        &self,
+        lp: &mut Loop,
+        dn: &str,
+        computer: &Computer,
+        done: impl FnOnce(&mut Loop, Result<()>) + 'static,
+    ) {
+        self.change(lp, dn, computer.enctypes_change(), done);
     }
 
     /// Add `spns` to the service principal names of the account at `dn`.
@@ -238,10 +270,24 @@ impl Directory {
         self.change(lp, &account.dn, vec![change], done);
     }
 
-    /// Delete the account at `dn`, which is how a computer leaves the domain.
+    /// Delete the account at `dn` with what the DC holds below it, which is how a computer leaves the domain.
+    /// The delete carries the tree delete control, since a DC refuses to delete an entry that holds others,
+    /// [MS-ADTS] 3.1.1.3.4.1.15.
     pub fn leave(&self, lp: &mut Loop, dn: &str, done: impl FnOnce(&mut Loop, Result<()>) + 'static) {
-        self.ldap()
-            .delete(lp, dn, move |lp, deleted| done(lp, deleted.map_err(Error::from)));
+        let dn = dn.to_owned();
+        let tree_delete = Control {
+            oid: Cow::Borrowed(TREE_DELETE),
+            critical: true,
+            value: None,
+        };
+        self.ldap().run(
+            lp,
+            move |session| session.delete(&dn, &[tree_delete]),
+            move |lp, deleted| {
+                let deleted = deleted.and_then(|deleted| deleted.response.result().success());
+                done(lp, deleted.map_err(Error::from));
+            },
+        );
     }
 
     fn change(

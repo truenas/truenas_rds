@@ -73,7 +73,7 @@ pub mod schema;
 pub use directory::{
     Account, ForestDomain, ForestMember, Group, TRUST_ATTRIBUTE_FOREST_TRANSITIVE,
     TRUST_ATTRIBUTE_WITHIN_FOREST, TRUST_DIRECTION_INBOUND, TRUST_DIRECTION_OUTBOUND, TRUST_TYPE_UPLEVEL,
-    Trust, control, escape, forest_domains, token_groups,
+    Trust, control, domain_scope, escape, forest_domains, token_groups,
 };
 pub use error::{Error, Result};
 pub use locate::DomainController;

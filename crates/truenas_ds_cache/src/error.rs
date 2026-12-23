@@ -56,6 +56,16 @@ pub enum Error {
         /// What cannot be mapped.
         reason: String,
     },
+    /// Two entries of a domain hold one name, uid, gid, SID or UUID, so the cache cannot map both. An
+    /// account deleted and made again under its name before the next check for removals gives this.
+    Shared {
+        /// The domain.
+        domain: String,
+        /// The second entry's name or DN.
+        entry: String,
+        /// What it shares, and with which entry.
+        reason: String,
+    },
     /// After a build, the domain's daemon answered for an entry other than the cache does. The build
     /// was not kept.
     Verify {
@@ -66,6 +76,9 @@ pub enum Error {
         /// What differs, as `field: cache vs daemon`.
         difference: String,
     },
+    /// A read met a continuation reference to the URI, RFC 4511 §4.5.3, which names a server that holds
+    /// entries the read would miss. The cache follows none.
+    Referred(String),
     /// The configuration asks for something this version does not do yet.
     Unsupported(String),
     /// No worker thread of the loop's pool took the blocking step named.
@@ -123,7 +136,13 @@ impl fmt::Display for Error {
                 domain,
                 entry,
                 reason,
+            }
+            | Error::Shared {
+                domain,
+                entry,
+                reason,
             } => write!(f, "{domain}: {entry}: {reason}"),
+            Error::Referred(uri) => write!(f, "a read met a continuation reference to {uri}"),
             Error::Verify {
                 domain,
                 name,

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use truenas_ldap::Entry;
 use truenas_ldap::syntax::{AttributeType, Syntax};
+use truenas_ldap::{Control, Entry};
 
 use crate::Sid;
 use crate::error::{Error, Result, codec};
@@ -17,6 +18,8 @@ pub mod control {
     /// The account is locked out, as `msDS-User-Account-Control-Computed`
     /// reports it.
     pub const LOCKOUT: u32 = 0x0000_0010;
+    /// The account of a user whose primary account is in another domain.
+    pub const TEMP_DUPLICATE_ACCOUNT: u32 = 0x0000_0100;
     /// An ordinary account.
     pub const NORMAL_ACCOUNT: u32 = 0x0000_0200;
     /// The account of a trusting domain.
@@ -29,6 +32,12 @@ pub mod control {
     pub const DONT_EXPIRE_PASSWORD: u32 = 0x0001_0000;
     /// The account logs on with a smartcard.
     pub const SMARTCARD_REQUIRED: u32 = 0x0004_0000;
+    /// Services of the account may act for any user that it holds a ticket of.
+    pub const TRUSTED_FOR_DELEGATION: u32 = 0x0008_0000;
+    /// The account's tickets may not be delegated.
+    pub const NOT_DELEGATED: u32 = 0x0010_0000;
+    /// Services of the account may get tickets for users without their passwords, [MS-SFU].
+    pub const TRUSTED_TO_AUTH_FOR_DELEGATION: u32 = 0x0100_0000;
     /// The password has expired or must be changed, as
     /// `msDS-User-Account-Control-Computed` reports it.
     pub const PASSWORD_EXPIRED: u32 = 0x0080_0000;
@@ -45,6 +54,16 @@ const FILETIME_TO_UNIX: i64 = 11_644_473_600;
 
 const TICKS_PER_SECOND: i128 = 10_000_000;
 const NANOS_PER_TICK: u32 = 100;
+
+/// LDAP_SERVER_DOMAIN_SCOPE_OID, which has a DC send no continuation reference and keep a search within the
+/// naming context that holds its base, [MS-ADTS] 3.1.1.3.4.1.4. It carries no value.
+pub fn domain_scope() -> Control<'static> {
+    Control {
+        oid: Cow::Borrowed("1.2.840.113556.1.4.1339"),
+        critical: false,
+        value: None,
+    }
+}
 
 /// A user's or a computer's account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +235,14 @@ pub const TRUST_TYPE_UPLEVEL: u32 = 2;
 const FOREST_TRUST_INFO_VERSION: u32 = 1;
 
 const FOREST_TRUST_DOMAIN_INFO: u8 = 2;
+/// ForestTrustTopLevelName, [MS-ADTS] 6.1.6.9.3.1.
+const FOREST_TRUST_TOP_LEVEL_NAME: u8 = 0;
+/// ForestTrustTopLevelNameEx, an exclusion, [MS-ADTS] 6.1.6.9.3.1.
+const FOREST_TRUST_TOP_LEVEL_NAME_EX: u8 = 1;
+/// LSA_TLN_DISABLED_NEW, LSA_TLN_DISABLED_ADMIN and LSA_TLN_DISABLED_CONFLICT, [MS-ADTS] 6.1.6.9.3.1.
+const TLN_DISABLED: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+/// LSA_NB_DISABLED_ADMIN and LSA_NB_DISABLED_CONFLICT, [MS-ADTS] 6.1.6.9.3.1.
+const NETBIOS_DISABLED: u32 = 0x0000_0004 | 0x0000_0008;
 
 const SID_DISABLED: u32 = 0x0000_0001 | 0x0000_0002;
 
@@ -306,23 +333,33 @@ pub struct ForestDomain {
     /// The record's flags: LSA_SID_DISABLED_ADMIN 0x1, LSA_SID_DISABLED_CONFLICT 0x2, LSA_NB_DISABLED_ADMIN
     /// 0x4 and LSA_NB_DISABLED_CONFLICT 0x8.
     pub flags: u32,
+    routed: bool,
 }
 
 impl ForestDomain {
-    /// Whether the domain is trusted, which an administrator or a conflict with another trust may disable.
+    /// Whether the forest routes the domain's names and SIDs, [MS-ADTS] 6.1.6.9.3.2. An enabled top-level name
+    /// of the forest must hold the domain's DNS name, and no disabled top-level name and no enabled exclusion
+    /// may hold it. Neither the domain's record nor the record of a domain above it may be disabled for SIDs,
+    /// which an administrator or a conflict with another trust may do.
     pub fn enabled(&self) -> bool {
-        self.flags & SID_DISABLED == 0
+        self.routed
+    }
+
+    /// Whether the forest also routes the domain's NetBIOS name, which a flag of its record may disable alone.
+    pub fn netbios_enabled(&self) -> bool {
+        self.routed && self.flags & NETBIOS_DISABLED == 0
     }
 }
 
 /// The domains that `bytes`, a value of `msDS-TrustForestTrustInfo`, lists, [MS-ADTS] 6.1.6.9.3.
 ///
 /// The value is its version, 1, and its count of records, and then each record as its length, its flags, its
-/// timestamp, its type and its data. A domain's record, of type ForestTrustDomainInfo, holds the domain's
-/// SID, DNS name and NetBIOS name in that order, each after its length, and each name in UTF-8. Every number
-/// is four bytes little-endian but the timestamp, which is eight, and nothing is padded. The records of
-/// top-level names, and records of the types that do not describe a domain, are passed over. A value with
-/// bytes to spare, at its end or in a domain's record, is refused.
+/// timestamp, its type and its data. A top-level name's record and an exclusion's hold the name after its
+/// length. A domain's record, of type ForestTrustDomainInfo, holds the domain's SID, DNS name and NetBIOS name
+/// in that order, each after its length. Each name is UTF-8. Every number is four bytes little-endian but the
+/// timestamp, which is eight, and nothing is padded. Records of the types that name no domain are passed over.
+/// A value with bytes to spare, at its end or in a record that names a domain, is refused. Whether the forest
+/// routes each domain comes from all of the records together, as [`ForestDomain::enabled`] says.
 pub fn forest_domains(bytes: &[u8]) -> Result<Vec<ForestDomain>> {
     let mut value = Reader(bytes);
     if value.u32()? != FOREST_TRUST_INFO_VERSION {
@@ -331,35 +368,81 @@ pub fn forest_domains(bytes: &[u8]) -> Result<Vec<ForestDomain>> {
         ));
     }
     let count = value.u32()?;
+    let mut names: Vec<(String, u32)> = Vec::new();
+    let mut exclusions: Vec<(String, u32)> = Vec::new();
     let mut domains = Vec::new();
     for _ in 0..count {
         let length = value.u32()?;
         let mut record = Reader(value.take(length)?);
         let flags = record.u32()?;
         record.take(TIMESTAMP_LEN as u32)?;
-        if record.take(1)? != [FOREST_TRUST_DOMAIN_INFO] {
-            continue;
+        let kind = record.take(1)?[0];
+        match kind {
+            FOREST_TRUST_TOP_LEVEL_NAME | FOREST_TRUST_TOP_LEVEL_NAME_EX => {
+                let name = record.text()?;
+                if !record.0.is_empty() {
+                    return Err(Error::Malformed("a forest's name record with bytes to spare"));
+                }
+                if kind == FOREST_TRUST_TOP_LEVEL_NAME {
+                    names.push((name, flags));
+                } else {
+                    exclusions.push((name, flags));
+                }
+            }
+            FOREST_TRUST_DOMAIN_INFO => {
+                let sid_length = record.u32()?;
+                let sid = Sid::from_bytes(record.take(sid_length)?)?;
+                let dns_name = record.text()?;
+                let netbios_name = record.text()?;
+                if !record.0.is_empty() {
+                    return Err(Error::Malformed("a forest's domain record with bytes to spare"));
+                }
+                domains.push(ForestDomain {
+                    dns_name,
+                    netbios_name,
+                    sid,
+                    flags,
+                    routed: false,
+                });
+            }
+            _ => {}
         }
-        let sid_length = record.u32()?;
-        let sid = Sid::from_bytes(record.take(sid_length)?)?;
-        let dns_name = record.text()?;
-        let netbios_name = record.text()?;
-        if !record.0.is_empty() {
-            return Err(Error::Malformed("a forest's domain record with bytes to spare"));
-        }
-        domains.push(ForestDomain {
-            dns_name,
-            netbios_name,
-            sid,
-            flags,
-        });
     }
     if !value.0.is_empty() {
         return Err(Error::Malformed(
             "a forest's trust information with bytes to spare",
         ));
     }
+    let disabled: Vec<String> = domains
+        .iter()
+        .filter(|domain| domain.flags & SID_DISABLED != 0)
+        .map(|domain| domain.dns_name.clone())
+        .collect();
+    for domain in &mut domains {
+        let name = &domain.dns_name;
+        let held = |(root, _): &&(String, u32)| holds(root, name);
+        domain.routed = domain.flags & SID_DISABLED == 0
+            && names
+                .iter()
+                .filter(held)
+                .any(|(_, flags)| flags & TLN_DISABLED == 0)
+            && !names
+                .iter()
+                .filter(held)
+                .any(|(_, flags)| flags & TLN_DISABLED != 0)
+            && !exclusions
+                .iter()
+                .filter(held)
+                .any(|(_, flags)| flags & TLN_DISABLED == 0)
+            && !disabled.iter().any(|above| holds(above, name));
+    }
     Ok(domains)
+}
+
+/// Whether the DNS name `name` is `root` or a name below it, without regard to case.
+fn holds(root: &str, name: &str) -> bool {
+    let (root, name) = (root.to_ascii_lowercase(), name.to_ascii_lowercase());
+    name == root || name.strip_suffix(&root).is_some_and(|head| head.ends_with('.'))
 }
 
 struct Reader<'a>(&'a [u8]);

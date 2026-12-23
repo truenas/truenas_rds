@@ -65,6 +65,25 @@ impl Name {
         Ok(Name { raw })
     }
 
+    /// The Kerberos principal `service/host@realm` of `service` on `host`, imported as
+    /// [`Oid::nt_krb5_principal`]. The host is used as given, in lower case, and is never canonicalized
+    /// through DNS as a host-based name may be, because [MS-KILE] 3.1.5.11 has an application name the SPN
+    /// of its service. The realm is the one that krb5.conf's `domain_realm` maps the host to, or the
+    /// referral realm where none does, as for a host-based name. A service or host that is empty or holds
+    /// `/`, `@`, `\` or NUL is refused with the routine error `BAD_NAME`.
+    pub fn service(service: &str, host: &str) -> Result<Name> {
+        let plain = |part: &str| !part.is_empty() && !part.contains(['/', '@', '\\', '\0']);
+        if !plain(service) || !plain(host) {
+            return Err(Error::synthetic(
+                (RoutineError::BAD_NAME as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
+                "a service or host that a principal cannot hold".to_owned(),
+            ));
+        }
+        let host = host.to_ascii_lowercase();
+        let realm = crate::pac::Krb5::new()?.host_realm(&host)?;
+        Name::import(format!("{service}/{host}@{realm}"), &Oid::nt_krb5_principal())
+    }
+
     /// The values of the attribute `attr`, RFC 6680 §7.5, such as
     /// `urn:mspac:logon-info` of a Kerberos initiator's name. An attribute
     /// that the name does not hold has no values. A value's `authenticated` is

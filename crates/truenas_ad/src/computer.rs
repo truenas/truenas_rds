@@ -44,6 +44,7 @@ pub struct Computer {
     name: String,
     domain: String,
     container: String,
+    dns_host_name: String,
     /// The bits of [`enctypes`] that `msDS-SupportedEncryptionTypes` holds.
     pub enctypes: u32,
     /// `operatingSystem` and `operatingSystemVersion`, where they are given.
@@ -76,6 +77,7 @@ impl Computer {
             name: name.to_ascii_uppercase(),
             domain: domain.to_ascii_lowercase(),
             container: container.to_owned(),
+            dns_host_name: format!("{}.{}", name.to_ascii_lowercase(), domain.to_ascii_lowercase()),
             enctypes: enctypes::AES128_CTS_HMAC_SHA1_96 | enctypes::AES256_CTS_HMAC_SHA1_96,
             os: None,
             upn: false,
@@ -97,9 +99,22 @@ impl Computer {
         self.domain.to_ascii_uppercase()
     }
 
-    /// The computer's DNS name, `dNSHostName`.
+    /// The computer's DNS name, `dNSHostName`, which is its name in lower case in the domain unless
+    /// [`Computer::set_dns_host_name`] gave another.
     pub fn dns_host_name(&self) -> String {
-        format!("{}.{}", self.name.to_ascii_lowercase(), self.domain)
+        self.dns_host_name.clone()
+    }
+
+    /// Give the computer the DNS name `name`, as a host whose DNS name is not its NetBIOS name has. Its
+    /// service principal names and its user principal name follow it, and its salt does not. A DC lets
+    /// the account itself, or one made through a quota of machine accounts, hold only a name under the
+    /// computer's name and the domain or an allowed suffix, [MS-ADTS] 3.1.1.5.3.1.1.2.
+    pub fn set_dns_host_name(&mut self, name: &str) -> Result<()> {
+        if !truenas_dns::name::is_plain_name(name) {
+            return Err(Error::Invalid("a DNS host name that is not a DNS name"));
+        }
+        self.dns_host_name = name.to_ascii_lowercase();
+        Ok(())
     }
 
     /// The DN of the account.
@@ -153,10 +168,12 @@ impl Computer {
         )
     }
 
-    /// The attributes of the account's entry, with `password` as its password. A directory takes the password
-    /// only over a connection that is sealed or under TLS, [MS-ADTS] 3.1.1.3.1.5.1.
+    /// The attributes of the entry that creates the account, with `password` as its password. They are the
+    /// six that [MS-ADTS] 3.1.1.5.2.2 lets a requester give that creates the account through its quota of
+    /// machine accounts. [`Computer::settings`] and [`Computer::enctypes_change`] set the rest. A directory
+    /// takes the password only over a connection that is sealed or under TLS, [MS-ADTS] 3.1.1.3.1.5.1.
     pub fn entry(&self, password: &str) -> Vec<Attribute> {
-        let mut attributes = vec![
+        vec![
             text("objectClass", ["computer"]),
             text(schema::SAM_ACCOUNT_NAME.name(), [self.account()]),
             text(
@@ -165,41 +182,14 @@ impl Computer {
             ),
             text(schema::DNS_HOST_NAME.name(), [self.dns_host_name()]),
             text(schema::SERVICE_PRINCIPAL_NAME.name(), self.spns()),
-            text(
-                schema::SUPPORTED_ENCRYPTION_TYPES.name(),
-                [self.enctypes.to_string()],
-            ),
             unicode_pwd(password),
-        ];
-        if self.upn {
-            attributes.push(text(
-                schema::USER_PRINCIPAL_NAME.name(),
-                [self.user_principal_name()],
-            ));
-        }
-        if let Some((os, version)) = &self.os {
-            attributes.push(text(schema::OPERATING_SYSTEM.name(), [os.clone()]));
-            attributes.push(text(schema::OPERATING_SYSTEM_VERSION.name(), [version.clone()]));
-        }
-        attributes
+        ]
     }
 
-    /// The changes that make an existing account this one, with `password` as its password set by an
-    /// administrator. The account keeps its DN.
-    pub fn changes(&self, password: &str) -> Vec<Modification> {
-        let mut changes = vec![
-            Modification::Replace(text(
-                schema::USER_ACCOUNT_CONTROL.name(),
-                [control::WORKSTATION_TRUST_ACCOUNT.to_string()],
-            )),
-            Modification::Replace(text(schema::DNS_HOST_NAME.name(), [self.dns_host_name()])),
-            Modification::Replace(text(schema::SERVICE_PRINCIPAL_NAME.name(), self.spns())),
-            Modification::Replace(text(
-                schema::SUPPORTED_ENCRYPTION_TYPES.name(),
-                [self.enctypes.to_string()],
-            )),
-            Modification::Replace(unicode_pwd(password)),
-        ];
+    /// The changes that set the user principal name and the operating system where they are given, which
+    /// [`Computer::entry`] leaves out. There are none where neither is given.
+    pub fn settings(&self) -> Vec<Modification> {
+        let mut changes = Vec::new();
         if self.upn {
             changes.push(Modification::Replace(text(
                 schema::USER_PRINCIPAL_NAME.name(),
@@ -218,6 +208,45 @@ impl Computer {
         }
         changes
     }
+
+    /// The change that sets the account's enctypes, `msDS-SupportedEncryptionTypes`, [MS-KILE] 2.2.7. The
+    /// account itself may write them, which an account made through a quota of machine accounts needs.
+    pub fn enctypes_change(&self) -> Vec<Modification> {
+        vec![Modification::Replace(text(
+            schema::SUPPORTED_ENCRYPTION_TYPES.name(),
+            [self.enctypes.to_string()],
+        ))]
+    }
+
+    /// The changes that make an existing account this one, with `password` as its password set by an
+    /// administrator. `control` is the account's `userAccountControl`, of which the change keeps every bit
+    /// but the disabled bit and the bits of the account's type, so that what was set on the account, its
+    /// delegation among them, stays as it was, [MS-ADTS] 2.2.16. The account keeps its DN.
+    pub fn changes(&self, password: &str, control: u32) -> Vec<Modification> {
+        let mut changes = vec![
+            Modification::Replace(text(
+                schema::USER_ACCOUNT_CONTROL.name(),
+                [rejoined(control).to_string()],
+            )),
+            Modification::Replace(text(schema::DNS_HOST_NAME.name(), [self.dns_host_name()])),
+            Modification::Replace(text(schema::SERVICE_PRINCIPAL_NAME.name(), self.spns())),
+            Modification::Replace(unicode_pwd(password)),
+        ];
+        changes.extend(self.enctypes_change());
+        changes.extend(self.settings());
+        changes
+    }
+}
+
+/// The `userAccountControl` of an account that a rejoin takes over, from its `control` before: enabled, of a
+/// member computer, and with every other bit as it was.
+fn rejoined(control: u32) -> u32 {
+    let kinds = control::TEMP_DUPLICATE_ACCOUNT
+        | control::NORMAL_ACCOUNT
+        | control::INTERDOMAIN_TRUST_ACCOUNT
+        | control::WORKSTATION_TRUST_ACCOUNT
+        | control::SERVER_TRUST_ACCOUNT;
+    (control & !(control::ACCOUNT_DISABLE | kinds)) | control::WORKSTATION_TRUST_ACCOUNT
 }
 
 /// `unicodePwd` holding `password`: the password in quotation marks as UTF-16LE, [MS-ADTS] 3.1.1.3.1.5.1.

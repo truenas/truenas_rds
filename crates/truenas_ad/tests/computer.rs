@@ -62,7 +62,10 @@ fn enctype_bits() {
     assert_eq!(enctypes::AES256_CTS_HMAC_SHA384_192, 1 << (31 - 24));
 }
 
-/// [MS-ADTS] 2.2.16 and [MS-ADA1], [MS-ADA2] and [MS-ADA3].
+/// [MS-ADTS] 2.2.16 and [MS-ADA1], [MS-ADA2] and [MS-ADA3]. The entry that creates the account carries the six
+/// attributes alone that [MS-ADTS] 3.1.1.5.2.2 lets a quota of machine accounts create. The settings carry the
+/// user principal name and the operating system, and the enctypes of [MS-KILE] 2.2.7 are a change of their
+/// own.
 #[test]
 fn the_entry_of_a_computer() {
     let mut computer = nas1();
@@ -92,16 +95,103 @@ fn the_entry_of_a_computer() {
                     "RestrictedKrbHost/nas1.ad.test",
                 ]
             ),
-            attribute("msDS-SupportedEncryptionTypes", &["24"]),
             unicode_pwd("new"),
-            attribute("userPrincipalName", &["host/nas1.ad.test@AD.TEST"]),
-            attribute("operatingSystem", &["TrueNAS"]),
-            attribute("operatingSystemVersion", &["26.04"]),
         ]
+    );
+    assert_eq!(
+        computer.settings(),
+        [
+            Modification::Replace(attribute("userPrincipalName", &["host/nas1.ad.test@AD.TEST"])),
+            Modification::Replace(attribute("operatingSystem", &["TrueNAS"])),
+            Modification::Replace(attribute("operatingSystemVersion", &["26.04"])),
+        ]
+    );
+    assert_eq!(nas1().settings(), []);
+    assert_eq!(
+        nas1().enctypes_change(),
+        [Modification::Replace(attribute(
+            "msDS-SupportedEncryptionTypes",
+            &["24"]
+        ))]
     );
     assert_eq!(
         computer.principals(),
         ["NAS1$@AD.TEST", "host/nas1@AD.TEST", "host/nas1.ad.test@AD.TEST"]
+    );
+}
+
+/// [MS-ADTS] 3.1.1.5.3.1.1.2 and [MS-KILE] 3.1.1.2: a host whose DNS name is not its NetBIOS name holds that DNS
+/// name, its SPNs and its user principal name follow it, and its salt stays that of its account name.
+#[test]
+fn a_dns_name_of_its_own() {
+    let mut computer = nas1();
+    computer.upn = true;
+    computer.set_dns_host_name("TrueNAS-Prod-01.AD.test").unwrap();
+    assert_eq!(computer.dns_host_name(), "truenas-prod-01.ad.test");
+    assert_eq!(
+        computer.spns(),
+        [
+            "HOST/NAS1",
+            "HOST/truenas-prod-01.ad.test",
+            "RestrictedKrbHost/NAS1",
+            "RestrictedKrbHost/truenas-prod-01.ad.test",
+        ]
+    );
+    assert_eq!(
+        computer.user_principal_name(),
+        "host/truenas-prod-01.ad.test@AD.TEST"
+    );
+    assert_eq!(
+        computer.principals(),
+        [
+            "NAS1$@AD.TEST",
+            "host/nas1@AD.TEST",
+            "host/truenas-prod-01.ad.test@AD.TEST"
+        ]
+    );
+    assert_eq!(computer.salt(), "AD.TESThostnas1.ad.test");
+    assert!(matches!(
+        computer.set_dns_host_name("a..test"),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(computer.dns_host_name(), "truenas-prod-01.ad.test");
+}
+
+/// [MS-ADTS] 2.2.16: a rejoin enables the account and makes it a member computer's, and leaves every other bit
+/// of `userAccountControl` as it was, its delegation among them.
+#[test]
+fn a_rejoin_keeps_the_accounts_other_bits() {
+    let control = control::ACCOUNT_DISABLE
+        | control::NORMAL_ACCOUNT
+        | control::DONT_EXPIRE_PASSWORD
+        | control::NOT_DELEGATED
+        | control::TRUSTED_TO_AUTH_FOR_DELEGATION;
+    let changes = nas1().changes("new", control);
+    assert_eq!(
+        changes,
+        [
+            Modification::Replace(attribute("userAccountControl", &["17895424"])),
+            Modification::Replace(attribute("dNSHostName", &["nas1.ad.test"])),
+            Modification::Replace(attribute(
+                "servicePrincipalName",
+                &[
+                    "HOST/NAS1",
+                    "HOST/nas1.ad.test",
+                    "RestrictedKrbHost/NAS1",
+                    "RestrictedKrbHost/nas1.ad.test",
+                ]
+            )),
+            Modification::Replace(unicode_pwd("new")),
+            Modification::Replace(attribute("msDS-SupportedEncryptionTypes", &["24"])),
+        ]
+    );
+    let delegating = nas1().changes(
+        "new",
+        control::WORKSTATION_TRUST_ACCOUNT | control::TRUSTED_FOR_DELEGATION,
+    );
+    assert_eq!(
+        delegating[0],
+        Modification::Replace(attribute("userAccountControl", &["528384"]))
     );
 }
 

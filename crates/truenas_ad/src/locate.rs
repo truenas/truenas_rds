@@ -22,22 +22,65 @@ pub const STAGGER: Duration = Duration::from_millis(100);
 /// How long a round waits for an answer after its last ping is sent, unless a driver says otherwise.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The UDP port that a DC answers the LDAP ping on, [MS-ADTS] 3.1.1.3.1.10 and 3.1.1.3.1.11.
+pub const LDAP_PORT: u16 = 389;
+
 /// A domain controller that answered a ping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainController {
-    /// Where it answered from. The port is the one its SRV record gives,
-    /// which is LDAP's.
+    /// Where it answered from: the address of its SRV record, at the record's port where the record is of the
+    /// LDAP service and at the ping's port where it is of a GC's or a KDC's.
     pub address: SocketAddr,
     /// Its reply.
     pub netlogon: Netlogon,
 }
 
-fn domain_dcs(domain: &str) -> String {
-    format!("_ldap._tcp.dc._msdcs.{domain}")
+/// The SRV records that a search looks up for the flags it needs, [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 6.3.2.3:
+/// a PDC's where PDC is needed, a GC's where GC is, a KDC's where KDC is, and a DC's otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Records {
+    Pdc,
+    Gc,
+    Kdc,
+    Dc,
 }
 
-fn site_dcs(site: &str, domain: &str) -> String {
-    format!("_ldap._tcp.{site}._sites.dc._msdcs.{domain}")
+impl Records {
+    fn of(needs: DcFlags) -> Records {
+        if needs.contains(DcFlags::PDC) {
+            Records::Pdc
+        } else if needs.contains(DcFlags::GC) {
+            Records::Gc
+        } else if needs.contains(DcFlags::KDC) {
+            Records::Kdc
+        } else {
+            Records::Dc
+        }
+    }
+
+    fn domain(self, domain: &str) -> String {
+        match self {
+            Records::Pdc => format!("_ldap._tcp.pdc._msdcs.{domain}"),
+            Records::Gc => format!("_ldap._tcp.gc._msdcs.{domain}"),
+            Records::Kdc => format!("_kerberos._tcp.dc._msdcs.{domain}"),
+            Records::Dc => format!("_ldap._tcp.dc._msdcs.{domain}"),
+        }
+    }
+
+    /// The records of `site`, of which a PDC has none.
+    fn site(self, site: &str, domain: &str) -> Option<String> {
+        match self {
+            Records::Pdc => None,
+            Records::Gc => Some(format!("_ldap._tcp.{site}._sites.gc._msdcs.{domain}")),
+            Records::Kdc => Some(format!("_kerberos._tcp.{site}._sites.dc._msdcs.{domain}")),
+            Records::Dc => Some(format!("_ldap._tcp.{site}._sites.dc._msdcs.{domain}")),
+        }
+    }
+
+    /// Whether the records' port is the LDAP service's, which a GC's 3268 and a KDC's 88 are not.
+    fn of_ldap(self) -> bool {
+        matches!(self, Records::Pdc | Records::Dc)
+    }
 }
 
 /// What a [`Search`] needs next.
@@ -61,7 +104,11 @@ enum State {
 
 /// The search for a domain controller of a domain that has every flag needed.
 ///
-/// The DCs of a site are tried first where one is given, and then the domain's. A failure to look up a site's
+/// The SRV records looked up follow the flags needed, as [MS-NRPC] 3.5.4.3.1 has it: a PDC's where PDC is
+/// needed, a GC's of the forest that `domain` names where GC is, a KDC's where KDC is, and a DC's otherwise. A
+/// GC's or a KDC's record gives the port of its service, so the DCs that it lists are pinged at the LDAP ping's
+/// port, [`LDAP_PORT`] unless [`Search::set_ping_port`] gives another. The DCs of a site are tried first where
+/// one is given, and then the domain's, but a PDC has no records of a site. A failure to look up a site's
 /// records gives way to the domain's, since a site is a preference. When no site is given and the DC found
 /// says that the client is in a site of its own and that it is not the closest, the DCs of that site are
 /// tried, and then the domain's again. The DC first found stands if they give none. DCs that the domain is
@@ -70,6 +117,8 @@ enum State {
 pub struct Search {
     domain: String,
     needs: DcFlags,
+    records: Records,
+    ping_port: u16,
     wanted: Option<String>,
     site: bool,
     remembered: bool,
@@ -82,14 +131,17 @@ pub struct Search {
 impl Search {
     /// A search of `domain`, or of `site` in it first, for a DC with every flag of `needs`.
     pub fn new(domain: &str, site: Option<&str>, needs: DcFlags) -> Search {
+        let records = Records::of(needs);
         let mut names = Vec::new();
-        if let Some(site) = site {
-            names.push(site_dcs(site, domain));
+        if let Some(site) = site.and_then(|site| records.site(site, domain)) {
+            names.push(site);
         }
-        names.push(domain_dcs(domain));
+        names.push(records.domain(domain));
         Search {
             domain: domain.to_owned(),
             needs,
+            records,
+            ping_port: LDAP_PORT,
             wanted: site.map(str::to_owned),
             site: site.is_some(),
             remembered: false,
@@ -108,6 +160,11 @@ impl Search {
     /// The flags that a DC must have.
     pub fn needs(&self) -> DcFlags {
         self.needs
+    }
+
+    /// Ping the DCs of a GC's or a KDC's records at `port` in place of [`LDAP_PORT`].
+    pub fn set_ping_port(&mut self, port: u16) {
+        self.ping_port = port;
     }
 
     /// Try the DCs at `addresses` in one round before any SRV records are looked up. They are DCs that the
@@ -145,7 +202,14 @@ impl Search {
         }
         match addresses {
             Ok(addresses) if addresses.is_empty() => self.give_way(),
-            Ok(addresses) => self.state = State::Pinging(addresses),
+            Ok(mut addresses) => {
+                if !self.records.of_ldap() {
+                    for address in &mut addresses {
+                        address.set_port(self.ping_port);
+                    }
+                }
+                self.state = State::Pinging(addresses);
+            }
             Err(_) if self.at + 1 < self.names.len() => self.at += 1,
             Err(err) => self.end(Err(err)),
         }
@@ -168,15 +232,13 @@ impl Search {
             return;
         };
         let netlogon = &found.netlogon;
-        if self.site || !elsewhere(netlogon) {
+        let client_site = self.records.site(&netlogon.client_site, &self.domain);
+        let Some(client_site) = client_site.filter(|_| !self.site && elsewhere(netlogon)) else {
             self.end(Ok(found));
             return;
-        }
+        };
         self.site = true;
-        self.names = vec![
-            site_dcs(&netlogon.client_site, &self.domain),
-            domain_dcs(&self.domain),
-        ];
+        self.names = vec![client_site, self.records.domain(&self.domain)];
         self.at = 0;
         self.fallback = Some(found);
         self.state = State::Resolving;

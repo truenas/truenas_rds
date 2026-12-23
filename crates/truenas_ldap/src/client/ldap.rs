@@ -59,6 +59,7 @@ pub(crate) type Callback<T> = Box<dyn FnOnce(&mut Loop, Result<T>)>;
 enum Waiting {
     Search {
         entries: Vec<Entry>,
+        references: Vec<Vec<String>>,
         done: Callback<Found>,
     },
     StartTls {
@@ -447,8 +448,9 @@ impl Ldap {
         );
     }
 
-    /// Run `done` with every entry that `query` finds. A result other than success is the error, so a search
-    /// past the size limit is one, and [`pages`](Self::pages) reads what may be large.
+    /// Run `done` with every entry that `query` finds, and with the continuation references that the server
+    /// sent in its place, which the client does not follow. A result other than success is the error, so a
+    /// search past the size limit is one, and [`pages`](Self::pages) reads what may be large.
     pub fn search(
         self,
         lp: &mut Loop,
@@ -467,6 +469,7 @@ impl Ldap {
     ) {
         let waiting = Waiting::Search {
             entries: Vec::new(),
+            references: Vec::new(),
             done,
         };
         match search_request(query) {
@@ -892,7 +895,16 @@ fn next_call(lp: &mut Loop, ldap: Ldap) -> Option<Call> {
                     entries.push(owned_entry(entry));
                 }
             }
-            Event::Reference { .. } | Event::Intermediate { .. } | Event::Unsolicited(_) => {}
+            Event::Reference { id, uris, .. } => {
+                if let Some(Pending {
+                    waiting: Waiting::Search { references, .. },
+                    ..
+                }) = peer.pending.get_mut(&id)
+                {
+                    references.push(uris);
+                }
+            }
+            Event::Intermediate { .. } | Event::Unsolicited(_) => {}
             Event::Done {
                 id,
                 operation,
@@ -910,8 +922,19 @@ fn next_call(lp: &mut Loop, ldap: Ldap) -> Option<Call> {
                             Err(error) => Box::new(move |lp| done(lp, Err(error))),
                         }
                     }
-                    (_, Waiting::Search { entries, done }) => Box::new(move |lp| {
-                        let found = response.result().success().map(|()| Found { entries, controls });
+                    (
+                        _,
+                        Waiting::Search {
+                            entries,
+                            references,
+                            done,
+                        },
+                    ) => Box::new(move |lp| {
+                        let found = response.result().success().map(|()| Found {
+                            entries,
+                            references,
+                            controls,
+                        });
                         done(lp, found);
                     }),
                     (_, Waiting::Done(done)) => Box::new(move |lp| done(lp, Ok(Done { response, controls }))),

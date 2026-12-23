@@ -258,6 +258,16 @@ fn the_client_information_names_the_ticket() {
         "a client information of another time of authentication"
     );
 
+    // [MS-SFU] 3.2.5.1.1: `name@realm` is the form of a referral TGT's client information, and a service ticket
+    // names its client without the realm.
+    let referral = pac(&[
+        (0xA, client_info(filetime(LZHU_AUTH_TIME), "lzhu@EXAMPLE.TEST")),
+        (0x6, SERVER.to_vec()),
+        (0x7, signature(0xffff_ff76, 16, 0xaa)),
+    ]);
+    let error = Signed::check(&referral, "lzhu", LZHU_AUTH_TIME).unwrap_err();
+    assert_eq!(error.what(), "a client information that names another client");
+
     let late = pac(&[
         (0xA, client_info(filetime(LZHU_AUTH_TIME) + 1, "lzhu")),
         (0x6, SERVER.to_vec()),

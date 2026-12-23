@@ -12,7 +12,7 @@ use truenas_ds_cache::config::{Config, Secrets};
 use truenas_ldap::client::{
     Attribute, Entry, Extended, Found, Ldap, Loop, Modification, Query, Resolver, Url,
 };
-use truenas_ldap::{ModifyDnRequest, Protection, ResultCode};
+use truenas_ldap::{Control, ModifyDnRequest, Protection, ResultCode};
 
 thread_local! {
     static LOOP: RefCell<Loop> =
@@ -105,7 +105,7 @@ impl Conn {
                 query,
                 size,
                 move |lp, page, next| {
-                    seen.borrow_mut().push(page);
+                    seen.borrow_mut().push(page.entries);
                     if seen.borrow().len() < most {
                         next.more(lp);
                     } else {
@@ -128,6 +128,22 @@ impl Conn {
 
     pub fn delete(&self, dn: &str) -> truenas_ldap::Result<()> {
         sync(|lp, done| self.0.delete(lp, dn, done))
+    }
+
+    pub fn delete_with(&self, dn: &str, controls: &[Control<'static>]) -> truenas_ldap::Result<()> {
+        let (dn, controls) = (dn.to_owned(), controls.to_vec());
+        sync(|lp, done| {
+            self.0.run(
+                lp,
+                move |session| session.delete(&dn, &controls),
+                move |lp, deleted| {
+                    done(
+                        lp,
+                        deleted.and_then(|deleted| deleted.response.result().success()),
+                    )
+                },
+            );
+        })
     }
 
     pub fn extended(&self, oid: &str, value: Option<&[u8]>) -> truenas_ldap::Result<Extended> {

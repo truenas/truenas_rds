@@ -6,7 +6,9 @@
 mod common;
 
 use common::{Logon, client_info, logon, pac, sid, upn_dns};
-use truenas_pac::{GroupAttributes, Origin, Pac, TokenSid};
+use std::str::FromStr;
+
+use truenas_pac::{GroupAttributes, Origin, Pac, Sid, TokenSid, member_keeps};
 
 /// [MS-PAC] 2.2.1.
 const GROUP: u32 = 0x7;
@@ -116,6 +118,92 @@ fn the_sids_of_each_field_in_token_order() {
     );
     let resource = &decoded.sids().unwrap()[6];
     assert_eq!(resource.attributes.bits(), 0x2000_0007);
+}
+
+/// [MS-PAC] 4.1.2.2, each row of its table at the boundary of a member whose own account domain is
+/// S-1-5-21-10-20-30. The AlwaysFilter SIDs and every SID of the member's own domain are dropped, and the rest are
+/// kept: the NeverFilter SIDs, Enterprise Domain Controllers, the accounts of other domains and SIDs that the table
+/// does not name.
+#[test]
+fn the_member_boundary() {
+    let local = Sid::from_str("S-1-5-21-10-20-30").unwrap();
+    let rows = [
+        ("S-1-0-0", false),
+        ("S-1-1-0", false),
+        ("S-1-2-0", false),
+        ("S-1-3-0", false),
+        ("S-1-3-3", false),
+        ("S-1-4-1", true),
+        ("S-1-5-1", false),
+        ("S-1-5-5-0-1234", false),
+        ("S-1-5-7", false),
+        ("S-1-5-9", true),
+        ("S-1-5-11", false),
+        ("S-1-5-15", true),
+        ("S-1-5-17", false),
+        ("S-1-5-18", false),
+        ("S-1-5-21-1", false),
+        ("S-1-5-21-1-2", false),
+        ("S-1-5-21-1-2-3", false),
+        ("S-1-5-21-1-2-3-4-5", false),
+        ("S-1-5-21-0-0-0-496", true),
+        ("S-1-5-21-0-0-0-497", true),
+        ("S-1-5-21-1-2-3-500", true),
+        ("S-1-5-21-1-2-3-519", true),
+        ("S-1-5-21-1-2-3-1105", true),
+        ("S-1-5-21-10-20-30-500", false),
+        ("S-1-5-21-10-20-30-1001", false),
+        ("S-1-5-32-544", false),
+        ("S-1-5-32-555", false),
+        ("S-1-5-64-10", false),
+        ("S-1-5-999", false),
+        ("S-1-5-1000-1", true),
+        ("S-1-5-1100-7", true),
+        ("S-1-6-1", false),
+        ("S-1-7-1", false),
+        ("S-1-8-1", false),
+        ("S-1-9-1", false),
+        ("S-1-10-1", true),
+        ("S-1-18-1", true),
+        ("S-1-18-2", true),
+    ];
+    for (text, kept) in rows {
+        let sid = Sid::from_str(text).unwrap();
+        assert_eq!(member_keeps(&sid, &local), kept, "{text}");
+    }
+}
+
+/// [MS-PAC] 4.1.2.2: the SIDs that a member takes are those of the token that its boundary keeps, in their order.
+#[test]
+fn the_sids_that_a_member_takes() {
+    let built = logon(&Logon {
+        effective_name: Some("alice".into()),
+        user_id: 1001,
+        primary_group_id: 513,
+        groups: Some(vec![(513, GROUP)]),
+        user_flags: 0x20 | 0x200,
+        logon_domain_name: Some("AD".into()),
+        domain: Some(sid(5, &[21, 1, 2, 3])),
+        extra: Some(vec![
+            (Some(sid(5, &[32, 544])), GROUP),
+            (Some(sid(5, &[21, 7, 8, 9, 1200])), 0x2000_0000 | GROUP),
+        ]),
+        resource_domain: Some(sid(5, &[21, 4, 5, 6])),
+        resources: Some(vec![(1300, 0x2000_0000 | GROUP)]),
+        ..Logon::default()
+    });
+    let decoded = Pac::decode(&pac(&[(1, built)])).unwrap();
+    let local = Sid::from_str("S-1-5-21-4-5-6").unwrap();
+    assert_eq!(
+        decoded.member_sids(&local).unwrap(),
+        [
+            token("S-1-5-21-1-2-3-1001", 0, Origin::User),
+            token("S-1-5-21-1-2-3-513", 0, Origin::PrimaryGroup),
+            token("S-1-5-21-1-2-3-513", GROUP, Origin::Group),
+            token("S-1-5-21-7-8-9-1200", 0x2000_0000 | GROUP, Origin::ExtraSid),
+        ]
+    );
+    assert_eq!(Pac::decode(&pac(&[])).unwrap().member_sids(&local), None);
 }
 
 /// [MS-PAC] 2.5.

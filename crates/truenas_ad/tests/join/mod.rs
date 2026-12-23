@@ -9,9 +9,11 @@ use truenas_ad::client::{Directory, MachinePassword};
 use truenas_ad::computer::{Computer, ComputerAccount};
 use truenas_ad::control;
 use truenas_dns::client::Resolver;
-use truenas_krb5::{EncType, ErrCode, InitOptions, KeySpec, Keytab, kinit_keytab_with};
-use truenas_ldap::Scope;
+use truenas_krb5::{
+    EncType, ErrCode, InitOptions, KeySpec, Keytab, change_password_keytab_at, kinit_keytab_with,
+};
 use truenas_ldap::client::{Ldap, Loop, Query, Url};
+use truenas_ldap::{Attribute, Modification, Scope};
 use truenas_testkit::event_loop::wait;
 
 pub struct Dc<'a> {
@@ -74,8 +76,9 @@ pub fn sweep(lp: &mut Loop, directory: &Directory, prefix: &str) {
     }
 }
 
-/// [MS-ADTS] 3.1.1.3.1.5.1 and 6.1.1.4, and [MS-KILE] 3.1.1.2. The default cache holds the administrator's
-/// ticket.
+/// [MS-ADTS] 3.1.1.3.1.5.1 and 6.1.1.4, and [MS-KILE] 3.1.1.2. The computer's DNS name is not its NetBIOS name,
+/// [MS-ADTS] 3.1.1.5.3.1.1.2, and the account holds an entry of its own when it leaves, [MS-ADTS]
+/// 3.1.1.3.4.1.15. The default cache holds the administrator's ticket.
 pub fn join(lp: &mut Loop, dc: &Dc<'_>, member: &str, rotation: Rotation) {
     let directory = bind(lp, dc, None);
     let container: truenas_ad::Result<String> = wait(lp, |lp, done| directory.computers_container(lp, done));
@@ -87,6 +90,9 @@ pub fn join(lp: &mut Loop, dc: &Dc<'_>, member: &str, rotation: Rotation) {
     let mut computer = Computer::new(member, dc.domain, &container).unwrap();
     computer.upn = true;
     computer.os = Some(("TrueNAS".into(), "26.04".into()));
+    computer
+        .set_dns_host_name(&format!("{}-host.{}", member.to_ascii_lowercase(), dc.domain))
+        .unwrap();
     let absent: truenas_ad::Result<Option<ComputerAccount>> =
         wait(lp, |lp, done| directory.computer(lp, &computer, done));
     assert_eq!(absent.unwrap(), None, "{member} is there already");
@@ -99,10 +105,20 @@ pub fn join(lp: &mut Loop, dc: &Dc<'_>, member: &str, rotation: Rotation) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         joined_account(lp, dc, &directory, &computer, &joined, &password, rotation)
     }));
+    let child = format!("CN=held,{}", joined.dn);
+    let text = |name: &str, value: &str| Attribute {
+        name: name.to_owned(),
+        values: vec![value.as_bytes().to_vec()],
+    };
+    let held: truenas_ldap::Result<()> = wait(lp, |lp, done| {
+        let attributes = [text("objectClass", "serviceConnectionPoint"), text("cn", "held")];
+        directory.ldap().add(lp, &child, &attributes, done);
+    });
     let left: truenas_ad::Result<()> = wait(lp, |lp, done| directory.leave(lp, &joined.dn, done));
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+    held.unwrap();
     left.unwrap();
     let gone: truenas_ad::Result<Option<ComputerAccount>> =
         wait(lp, |lp, done| directory.computer(lp, &computer, done));
@@ -127,7 +143,6 @@ fn joined_account(
     wanted.sort();
     assert_eq!(spns, wanted);
     assert_eq!(joined.user_principal_name, Some(computer.user_principal_name()));
-    assert_eq!(joined.enctypes, Some(computer.enctypes));
     assert_eq!(joined.os.as_deref(), Some("TrueNAS"));
 
     let dir = tempfile::tempdir().unwrap();
@@ -148,6 +163,17 @@ fn joined_account(
         kinit_keytab_with(principal, Some(&keytab), Some("MEMORY:machine"), &at_dc)
             .unwrap_or_else(|err| panic!("{principal}: {err}"));
     }
+
+    // [MS-KILE] 2.2.7: the machine sets its own enctypes once it holds its keys.
+    kinit_keytab_with(&account, Some(&keytab), Some("MEMORY:enctypes"), &at_dc).unwrap();
+    let machine = bind(lp, dc, Some("MEMORY:enctypes"));
+    let set: truenas_ad::Result<()> = wait(lp, |lp, done| {
+        machine.set_enctypes(lp, &joined.dn, computer, done)
+    });
+    set.unwrap();
+    let read: truenas_ad::Result<ComputerAccount> =
+        wait(lp, |lp, done| directory.computer_at(lp, &joined.dn, done));
+    assert_eq!(read.unwrap().enctypes, Some(computer.enctypes));
 
     let nfs = vec![format!("nfs/{}", computer.dns_host_name())];
     let spns_of = |lp: &mut Loop| {
@@ -188,6 +214,18 @@ fn joined_account(
     versions.dedup();
     assert_eq!(versions, [joined.kvno, rotated.kvno]);
     kinit_keytab_with(&account, Some(&keytab), Some("MEMORY:rotated"), &at_dc).unwrap();
+
+    // RFC 3244: a change through the password service of the DC named lands on that DC.
+    let third = MachinePassword::new().unwrap();
+    change_password_keytab_at(&account, Some(&keytab), third.as_str(), dc.server).unwrap();
+    let pinned: truenas_ad::Result<ComputerAccount> =
+        wait(lp, |lp, done| directory.computer_at(lp, &joined.dn, done));
+    let pinned = pinned.unwrap();
+    assert_eq!(pinned.kvno, rotated.kvno + 1);
+    kt.rotate(&principals, &ENCTYPES, pinned.kvno, salted(&third, &salt))
+        .unwrap();
+    kinit_keytab_with(&account, Some(&keytab), Some("MEMORY:pinned"), &at_dc).unwrap();
+
     let stale = format!("FILE:{}", dir.path().join("stale.keytab").display());
     Keytab::open(&stale)
         .unwrap()
@@ -203,4 +241,34 @@ fn joined_account(
     assert!(!read.unwrap().enabled());
     let err = kinit_keytab_with(&account, Some(&keytab), Some("MEMORY:disabled"), &at_dc).unwrap_err();
     assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_CLIENT_REVOKED), "{err}");
+
+    // [MS-ADTS] 2.2.16: a rejoin enables the account and keeps what an administrator set on it.
+    let disabled: truenas_ad::Result<ComputerAccount> =
+        wait(lp, |lp, done| directory.computer_at(lp, &joined.dn, done));
+    let disabled = disabled.unwrap();
+    let delegating = disabled.control | control::TRUSTED_TO_AUTH_FOR_DELEGATION;
+    let set: truenas_ldap::Result<()> = wait(lp, |lp, done| {
+        let change = Modification::Replace(Attribute {
+            name: "userAccountControl".to_owned(),
+            values: vec![delegating.to_string().into_bytes()],
+        });
+        directory.ldap().modify(lp, &joined.dn, &[change], done);
+    });
+    set.unwrap();
+    let delegating: truenas_ad::Result<ComputerAccount> =
+        wait(lp, |lp, done| directory.computer_at(lp, &joined.dn, done));
+    let delegating = delegating.unwrap();
+    let again = MachinePassword::new().unwrap();
+    let rejoined: truenas_ad::Result<ComputerAccount> = wait(lp, |lp, done| {
+        directory.rejoin(lp, &delegating, computer, again.as_str(), done)
+    });
+    let rejoined = rejoined.unwrap();
+    assert!(rejoined.enabled());
+    assert_eq!(
+        rejoined.control & (control::TRUSTED_TO_AUTH_FOR_DELEGATION | control::WORKSTATION_TRUST_ACCOUNT),
+        control::TRUSTED_TO_AUTH_FOR_DELEGATION | control::WORKSTATION_TRUST_ACCOUNT
+    );
+    kt.rotate(&principals, &ENCTYPES, rejoined.kvno, salted(&again, &salt))
+        .unwrap();
+    kinit_keytab_with(&account, Some(&keytab), Some("MEMORY:rejoined"), &at_dc).unwrap();
 }

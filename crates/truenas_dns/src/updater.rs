@@ -5,7 +5,7 @@
 //! GSS-TSIG of RFC 3645.
 //!
 //! The update holds one TCP connection to the server for its whole exchange. It sets up a GSS-API context
-//! under Kerberos with `DNS@<server>`, carrying each token in a TKEY query of RFC 2930 under a key name of
+//! under Kerberos with the principal `DNS/<server>`, carrying each token in a TKEY query of RFC 2930 under a key name of
 //! its own, then sends the update signed with the context's MIC as the TSIG of RFC 8945, and verifies the
 //! answer's TSIG over the request's MAC. A context step runs on the loop's pool, since it may ask the KDC.
 //! The context asks for mutual authentication, integrity and replay detection.
@@ -137,8 +137,7 @@ fn start(
     server_name: &str,
     credential: Option<InitiatorCred>,
 ) -> Result<()> {
-    let target =
-        Name::import(format!("DNS@{server_name}"), &Oid::nt_hostbased_service()).map_err(Error::Gss)?;
+    let target = Name::service("DNS", server_name).map_err(Error::Gss)?;
     let flags = ContextFlags::MUTUAL | ContextFlags::INTEG | ContextFlags::REPLAY;
     let mut initiator = Initiator::new(target, &Oid::krb5()).with_flags(flags);
     if let Some(credential) = credential {

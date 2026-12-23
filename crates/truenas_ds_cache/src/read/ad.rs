@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use truenas_ad::domain_scope;
 use truenas_ad::extended_dn::{self, ExtendedDn};
 use truenas_ad::{Sid, schema};
 use truenas_ldap::client::{Entry, Ldap, Loop, Query};
@@ -164,8 +165,10 @@ impl Reading {
             };
             let filter: String = oids.iter().map(|oid| format!("(attributeId={oid})")).collect();
             let filter = format!("(|{filter})");
+            let scope = [domain_scope()];
             let query = Query {
                 attributes: &["lDAPDisplayName", "attributeId"],
+                controls: &scope,
                 ..Query::new(&path, Scope::Subtree, &filter)
             };
             ldap.search(lp, &query, move |lp, found| {
@@ -263,8 +266,10 @@ impl Reading {
         let gid = names.gid.clone();
         let attributes = ["sAMAccountName", "objectSid", "objectGUID", "groupType", &gid];
         let base = self.ad().base.clone();
+        let scope = [domain_scope()];
         let query = Query {
             attributes: &attributes,
+            controls: &scope,
             ..Query::new(&base, Scope::Subtree, &filter)
         };
         let ldap = self.ldap;
@@ -306,8 +311,10 @@ impl Reading {
         let attributes: Vec<&str> = attributes.iter().map(String::as_str).collect();
         let base = self.ad().base.clone();
         let filter = changed("(objectClass=user)", self.since);
+        let scope = [domain_scope()];
         let query = Query {
             attributes: &attributes,
+            controls: &scope,
             ..Query::new(&base, Scope::Subtree, &filter)
         };
         let name: Arc<str> = Arc::from(self.domain.name.as_str());
@@ -336,7 +343,7 @@ impl Reading {
         }
         let base = self.ad().base.clone();
         let filter = changed("(objectClass=group)", self.since);
-        let controls = [extended_dn::control()];
+        let controls = [extended_dn::control(), domain_scope()];
         let query = Query {
             attributes: &attributes,
             controls: &controls,
@@ -500,8 +507,10 @@ pub(super) fn presence(lp: &mut Loop, domain: Rc<Domain>, ldap: Ldap, slot: Slot
     };
     let base = ad.base.clone();
     let groups_base = base.clone();
+    let scope = [domain_scope()];
     let accounts = Query {
         attributes: &["objectGUID"],
+        controls: &scope,
         ..Query::new(&base, Scope::Subtree, "(objectClass=user)")
     };
     let groups_slot = Rc::clone(&slot);
@@ -517,8 +526,10 @@ pub(super) fn presence(lp: &mut Loop, domain: Rc<Domain>, ldap: Ldap, slot: Slot
             if let Err(error) = walked {
                 return done(lp, Err(error));
             }
+            let scope = [domain_scope()];
             let groups = Query {
                 attributes: &["objectGUID", "groupType"],
+                controls: &scope,
                 ..Query::new(&groups_base, Scope::Subtree, "(objectClass=group)")
             };
             present(

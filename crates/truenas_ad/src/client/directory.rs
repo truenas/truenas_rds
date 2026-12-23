@@ -98,19 +98,35 @@ impl Directory {
     /// Run `done` with the SIDs of the groups that the object `dn` is in, directly or through other groups,
     /// its primary group among them, or with `None` where there is no such object. This is `tokenGroups` of
     /// [MS-ADTS] 3.1.1.4.5.19, which the DC works out and gives only to a search of the object itself. A DC
-    /// that no global catalog answers gives none, which is [`Error::Missing`].
+    /// that no global catalog answers gives none, which is [`Error::Missing`]. A DC gives the SIDs in ranges
+    /// of MaxValRange values unless its dSHeuristics say otherwise, [MS-ADTS] 6.1.1.2.4.1.2, and the ranges
+    /// after the first are read as [MS-ADTS] 3.1.1.3.1.3.3 has it.
     pub fn token_groups(
         &self,
         lp: &mut Loop,
         dn: &str,
         done: impl FnOnce(&mut Loop, Result<Option<Vec<Sid>>>) + 'static,
     ) {
-        self.read(lp, dn, &[schema::TOKEN_GROUPS.name()], move |lp, entry| {
-            done(
-                lp,
-                entry.and_then(|entry| entry.map(|entry| token_groups(&entry)).transpose()),
-            );
-        });
+        let ldap = self.ldap;
+        self.read(
+            lp,
+            dn,
+            &[schema::TOKEN_GROUPS.name()],
+            move |lp, entry| match entry {
+                Ok(Some(entry)) if entry.range(schema::TOKEN_GROUPS.name()).is_some() => {
+                    ldap.rest_of_values(lp, entry, schema::TOKEN_GROUPS.name(), &[], move |lp, values| {
+                        done(
+                            lp,
+                            values.map_err(Error::from).and_then(token_group_sids).map(Some),
+                        );
+                    });
+                }
+                entry => done(
+                    lp,
+                    entry.and_then(|entry| entry.map(|entry| token_groups(&entry)).transpose()),
+                ),
+            },
+        );
     }
 
     /// Run `done` with the domains of this forest, the `crossRef` objects of their naming contexts under the
@@ -211,4 +227,16 @@ impl Directory {
             done(lp, entry);
         });
     }
+}
+
+/// The SIDs of the values of `tokenGroups`, of which there is at least the primary group's, so that none is
+/// [`Error::Missing`].
+fn token_group_sids(values: Vec<Vec<u8>>) -> Result<Vec<Sid>> {
+    if values.is_empty() {
+        return Err(Error::Missing(schema::TOKEN_GROUPS.name()));
+    }
+    values
+        .iter()
+        .map(|value| Sid::from_bytes(value).map_err(Error::from))
+        .collect()
 }

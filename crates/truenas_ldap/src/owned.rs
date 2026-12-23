@@ -39,6 +39,9 @@ impl<'a> Query<'a> {
 pub struct Found {
     /// The entries, in the order that the server sent them.
     pub entries: Vec<Entry>,
+    /// The URIs of each continuation reference, RFC 4511 §4.5.3, in the order that the server sent them.
+    /// Each names servers that hold more of what the search asked for, which the client does not follow.
+    pub references: Vec<Vec<String>>,
     /// The controls of the search's done.
     pub controls: Vec<Control<'static>>,
 }

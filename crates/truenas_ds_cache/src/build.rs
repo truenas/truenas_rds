@@ -69,7 +69,9 @@ pub fn build(
 /// passed since it was last read whole. Otherwise what changed since the mark is read, and once `presence`
 /// seconds have passed since the last check, the domain is checked for entries that the directory no longer
 /// holds. Where nothing in the mirror changed, the cache that readers see stays as it was, and the report's
-/// counts are those of the last derivation. The owner of the cache calls this every `refresh` seconds.
+/// counts are those of the last derivation. Where the derivation finds two entries of one name or key, as an
+/// account deleted and made again before that check leaves them, the refresh runs once more with the check.
+/// The owner of the cache calls this every `refresh` seconds.
 pub fn refresh(
     lp: &mut Loop,
     config: &Config,
@@ -197,7 +199,7 @@ impl Building {
             move |lp, cleared| match cleared {
                 Ok(None) => self.derive_from(lp, 0),
                 Ok(Some(counts)) => self.unchanged(lp, &counts),
-                Err(error) => (self.done)(lp, Err(error)),
+                Err(error) => self.failed(lp, error),
             },
         );
     }
@@ -238,7 +240,7 @@ impl Building {
                     });
                     self.derive_from(lp, at + 1);
                 }
-                Err(error) => (self.done)(lp, Err(error)),
+                Err(error) => self.failed(lp, error),
             }),
         );
     }
@@ -252,7 +254,7 @@ impl Building {
             Staging::finish,
             move |lp, merged| match merged {
                 Ok(()) => self.check(lp, 0),
-                Err(error) => (self.done)(lp, Err(error)),
+                Err(error) => self.failed(lp, error),
             },
         );
     }
@@ -278,6 +280,30 @@ impl Building {
                 Err(error) => (self.done)(lp, Err(error)),
             },
         );
+    }
+
+    fn failed(self, lp: &mut Loop, error: Error) {
+        let again = matches!(error, Error::Shared { .. })
+            && self.intervals.is_some_and(|intervals| intervals.presence != 0);
+        let Building {
+            config,
+            secrets,
+            slot,
+            intervals,
+            done,
+            ..
+        } = self;
+        drop(slot.borrow_mut().take());
+        match intervals {
+            Some(intervals) if again => {
+                let checking = Intervals {
+                    presence: 0,
+                    ..intervals
+                };
+                run(lp, &config, secrets, Some(checking), done);
+            }
+            _ => done(lp, Err(error)),
+        }
     }
 
     fn keep(self, lp: &mut Loop) {

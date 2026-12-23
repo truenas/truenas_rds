@@ -130,7 +130,7 @@ pub(crate) fn trusted_domains(
                 trust
                     .forest
                     .iter()
-                    .filter(|domain| domain.enabled())
+                    .filter(|domain| domain.netbios_enabled())
                     .map(|domain| {
                         (
                             domain.dns_name.as_str(),
@@ -1211,10 +1211,17 @@ fn stream_with<R: Weighed + Send + 'static>(
         lp,
         query,
         PAGE,
-        move |lp, mut entries, next| {
+        move |lp, found, next| {
             if walk.borrow().failed.is_some() {
                 return next.stop(lp);
             }
+            if let Some(uri) = found.references.first().and_then(|uris| uris.first()) {
+                walk.borrow_mut()
+                    .failed
+                    .get_or_insert(Error::Referred(uri.clone()));
+                return next.stop(lp);
+            }
+            let mut entries = found.entries;
             entries.retain(keep);
             if extended {
                 for entry in &mut entries {
@@ -1815,13 +1822,32 @@ mod tests {
         }
     }
 
-    fn forest_domain(dns_name: &str, netbios: &str, flags: u32) -> ForestDomain {
-        ForestDomain {
-            dns_name: dns_name.to_owned(),
-            netbios_name: netbios.to_owned(),
-            sid: "S-1-5-21-7-8-9".parse().unwrap(),
-            flags,
+    /// [MS-ADTS] 6.1.6.9.3.1: a forest's trust information with the top-level name `forest.example` and a
+    /// record of each domain, its DNS name, NetBIOS name and flags, under the SID S-1-5-21-7-8-9.
+    fn forest(domains: &[(&str, &str, u8)]) -> Vec<ForestDomain> {
+        let sid = [
+            1, 4, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 9, 0, 0, 0,
+        ];
+        let top = b"forest.example";
+        let mut bytes = vec![1, 0, 0, 0, (1 + domains.len()) as u8, 0, 0, 0];
+        bytes.extend_from_slice(&[(4 + 8 + 1 + 4 + top.len()) as u8, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.push(0);
+        bytes.extend_from_slice(&[top.len() as u8, 0, 0, 0]);
+        bytes.extend_from_slice(top);
+        for (dns_name, netbios, flags) in domains {
+            let mut data = vec![sid.len() as u8, 0, 0, 0];
+            data.extend_from_slice(&sid);
+            data.extend_from_slice(&[dns_name.len() as u8, 0, 0, 0]);
+            data.extend_from_slice(dns_name.as_bytes());
+            data.extend_from_slice(&[netbios.len() as u8, 0, 0, 0]);
+            data.extend_from_slice(netbios.as_bytes());
+            bytes.extend_from_slice(&[(4 + 8 + 1 + data.len()) as u8, 0, 0, 0, *flags, 0, 0, 0]);
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.push(2);
+            bytes.extend(data);
         }
+        truenas_ad::forest_domains(&bytes).unwrap()
     }
 
     fn member(dns_name: &str, netbios: &str) -> ForestMember {
@@ -1862,10 +1888,10 @@ mod tests {
                     "FOREST",
                     1,
                     TRUST_ATTRIBUTE_FOREST_TRANSITIVE,
-                    vec![
-                        forest_domain("child.forest.example", "OTHERCHILD", 0),
-                        forest_domain("gone.forest.example", "GONE", 2),
-                    ],
+                    forest(&[
+                        ("child.forest.example", "OTHERCHILD", 0),
+                        ("gone.forest.example", "GONE", 2),
+                    ]),
                 ),
             ],
             members: vec![member("ad.example", "AD"), member("child.ad.example", "CHILD")],

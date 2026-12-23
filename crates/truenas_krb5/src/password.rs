@@ -10,7 +10,7 @@ use crate::ccache::Ccache;
 use crate::context::{Context, SecretCString, cstring};
 use crate::error::Error;
 use crate::ffi;
-use crate::principal::RawPrincipal;
+use crate::principal::{Principal, RawPrincipal};
 
 const CHANGEPW: &CStr = c"kadmin/changepw";
 
@@ -84,7 +84,28 @@ impl From<Error> for PasswordError {
 /// `kadmin/changepw`, which `password` gets here. The ticket is not stored.
 /// The KDC holds the new password to the principal's policy.
 pub fn change_password(principal: &str, password: &str, new_password: &str) -> Result<(), PasswordError> {
-    change(principal, new_password, |ctx, client, creds, opt| {
+    change_password_of(principal, password, new_password, None)
+}
+
+/// [`change_password`] at the KDC `kdc`, as `host` or `host:port`, in place of the KDCs that `krb5.conf` and
+/// DNS give for the principal's realm. Its host is the realm's password server too, at the port of its own,
+/// so the initial ticket and the change both reach the DC named, whose key version the caller reads next.
+pub fn change_password_at(
+    principal: &str,
+    password: &str,
+    new_password: &str,
+    kdc: &str,
+) -> Result<(), PasswordError> {
+    change_password_of(principal, password, new_password, Some(kdc))
+}
+
+fn change_password_of(
+    principal: &str,
+    password: &str,
+    new_password: &str,
+    kdc: Option<&str>,
+) -> Result<(), PasswordError> {
+    change(principal, new_password, kdc, |ctx, client, creds, opt| {
         let cpassword = SecretCString::new(password, "password")?;
         // SAFETY: every handle here was created on `ctx`. The password is
         // NUL-terminated and only read. No prompter is installed, so a
@@ -114,7 +135,26 @@ pub fn change_password_keytab(
     keytab: Option<&str>,
     new_password: &str,
 ) -> Result<(), PasswordError> {
-    change(principal, new_password, |ctx, client, creds, opt| {
+    change_password_keytab_of(principal, keytab, new_password, None)
+}
+
+/// [`change_password_keytab`] at the KDC `kdc`, as [`change_password_at`] names it.
+pub fn change_password_keytab_at(
+    principal: &str,
+    keytab: Option<&str>,
+    new_password: &str,
+    kdc: &str,
+) -> Result<(), PasswordError> {
+    change_password_keytab_of(principal, keytab, new_password, Some(kdc))
+}
+
+fn change_password_keytab_of(
+    principal: &str,
+    keytab: Option<&str>,
+    new_password: &str,
+    kdc: Option<&str>,
+) -> Result<(), PasswordError> {
+    change(principal, new_password, kdc, |ctx, client, creds, opt| {
         let mut kt: ffi::krb5_keytab = std::ptr::null_mut();
         let code = match keytab {
             Some(name) => {
@@ -172,6 +212,7 @@ impl Ccache {
 fn change(
     principal: &str,
     new_password: &str,
+    kdc: Option<&str>,
     acquire: impl FnOnce(
         &Context,
         &RawPrincipal,
@@ -179,7 +220,10 @@ fn change(
         *mut ffi::krb5_get_init_creds_opt,
     ) -> Result<(), Error>,
 ) -> Result<(), PasswordError> {
-    let ctx = Context::new()?;
+    let ctx = match kdc {
+        None => Context::new()?,
+        Some(kdc) => Context::with_kdc(&Principal::parse(principal)?.realm, kdc)?,
+    };
     let client = RawPrincipal::parse(&ctx, principal)?;
     let new = SecretCString::new(new_password, "password")?;
 

@@ -82,6 +82,11 @@ path = "tests/locator.rs"
 required-features = ["client"]
 
 [[test]]
+name = "directory_client"
+path = "tests/directory_client.rs"
+required-features = ["client"]
+
+[[test]]
 name = "samba_ad"
 path = "tests/samba_ad.rs"
 required-features = ["client"]

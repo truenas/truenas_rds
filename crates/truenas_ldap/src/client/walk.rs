@@ -49,21 +49,22 @@ impl Held {
 
 impl Ldap {
     /// Search `query` `size` entries at a time with the paged results control of RFC 2696, and run `page`
-    /// with the entries of each page in turn and the rest of the walk. The walk asks for no further page
-    /// until `page` hands the rest back through [`Next::more`] or [`Next::stop`], which it may do in a later
-    /// pass of the loop, so no more than one page is held at a time. `done` runs once the walk ends, with the
-    /// error that ended it where one did, and a walk whose [`Next`] is dropped ends with `done` never run.
+    /// with what each page found, its entries and its continuation references, in turn and the rest of the
+    /// walk. The walk asks for no further page until `page` hands the rest back through [`Next::more`] or
+    /// [`Next::stop`], which it may do in a later pass of the loop, so no more than one page is held at a
+    /// time. `done` runs once the walk ends, with the error that ended it where one did, and a walk whose
+    /// [`Next`] is dropped ends with `done` never run.
     ///
     /// The control is critical, so a server without it refuses the search. [`Next::stop`] ends the walk early
     /// by asking for a page of no entries, which releases the server's place (RFC 2696 §3). A page of no
     /// entries that hands back the cookie it was asked with ends the walk with an error, because the walk
-    /// would not move on. A last page that holds no entries is not given to `page`.
+    /// would not move on. A last page that holds neither entries nor references is not given to `page`.
     pub fn pages(
         self,
         lp: &mut Loop,
         query: &Query<'_>,
         size: u32,
-        page: impl FnMut(&mut Loop, Vec<Entry>, Next) + 'static,
+        page: impl FnMut(&mut Loop, Found, Next) + 'static,
         done: impl FnOnce(&mut Loop, Result<()>) + 'static,
     ) {
         let done: Callback<()> = Box::new(done);
@@ -171,7 +172,7 @@ impl Ldap {
     }
 }
 
-type Page = Rc<RefCell<dyn FnMut(&mut Loop, Vec<Entry>, Next)>>;
+type Page = Rc<RefCell<dyn FnMut(&mut Loop, Found, Next)>>;
 
 /// The rest of a walk of [`Ldap::pages`], which the callback of a page hands back once it has dealt with the
 /// page.
@@ -265,11 +266,11 @@ impl Paging {
         }
         let last = cookie.is_empty();
         self.cookie = cookie;
-        if found.entries.is_empty() && last {
+        if found.entries.is_empty() && found.references.is_empty() && last {
             return (self.done)(lp, Ok(()));
         }
         let page = Rc::clone(&self.page);
-        (page.borrow_mut())(lp, found.entries, Next { walk: self, last });
+        (page.borrow_mut())(lp, found, Next { walk: self, last });
     }
 }
 

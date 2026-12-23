@@ -25,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use truenas_ktls::Connector;
 use truenas_ldap::client::{
-    self, Attribute, Entry, Ldap, Loop, Modification, Next, Query, Range, Resolver, Url,
+    self, Attribute, Entry, Found, Ldap, Loop, Modification, Next, Query, Range, Resolver, Url,
 };
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
 use truenas_ldap::{Control, Error, MESSAGE_MAX, ResultCode, Scope};
@@ -74,8 +74,8 @@ fn connect(lp: &mut Loop, url: &Url, connector: Option<&Connector>) -> Ldap {
     up.unwrap()
 }
 
-fn dns(page: Vec<Entry>) -> Vec<String> {
-    page.into_iter().map(|entry| entry.dn).collect()
+fn dns(page: Found) -> Vec<String> {
+    page.entries.into_iter().map(|entry| entry.dn).collect()
 }
 
 fn listen() -> (TcpListener, SocketAddr) {
@@ -733,6 +733,12 @@ fn entry_of(dn: &str, attributes: &[(&str, Vec<&str>)]) -> Vec<u8> {
     tlv(0x64, &[tlv(0x04, dn.as_bytes()), tlv(0x30, &list)].concat())
 }
 
+/// RFC 4511 §4.5.3.
+fn reference_of(uris: &[&str]) -> Vec<u8> {
+    let list: Vec<u8> = uris.iter().flat_map(|uri| tlv(0x04, uri.as_bytes())).collect();
+    tlv(0x73, &list)
+}
+
 /// RFC 2696 §2.
 fn paged(critical: bool, size: u8, cookie: &[u8]) -> Vec<u8> {
     let value = tlv(0x30, &[tlv(0x02, &[size]), tlv(0x04, cookie)].concat());
@@ -919,6 +925,84 @@ fn rfc2696_pages_follow_the_cookie() {
         ldap.pages(lp, &query, 0, |lp, _, next| next.more(lp), done);
     });
     assert!(matches!(none, Err(Error::Refused(_))), "{none:?}");
+    ldap.close(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// The DNs of a page's entries and the URIs of its continuation references.
+type Page = (Vec<String>, Vec<Vec<String>>);
+
+/// RFC 4511 §4.5.3, a continuation reference reaches the caller with its URIs, so a read that meets one does not
+/// pass as whole, and a last page that holds a reference alone is still given to the walk.
+#[test]
+fn rfc4511_4_5_3_continuation_references_reach_the_caller() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, move |mut s| {
+        expect_bytes(&mut s, &message(1, &search_of("dc=x", 2, &[]), &[]));
+        let answer = [
+            message(1, &entry_of("cn=a,dc=x", &[]), &[]),
+            message(
+                1,
+                &reference_of(&[
+                    "ldap://b.example.test/ou=b,dc=x",
+                    "ldap://c.example.test/ou=b,dc=x",
+                ]),
+                &[],
+            ),
+            message(1, &reference_of(&["ldap://d.example.test/ou=d,dc=x"]), &[]),
+            message(1, &ldap_result(0x65, 0), &[]),
+        ];
+        s.write_all(&answer.concat()).unwrap();
+        let page = |id, cookie: &[u8]| message(id, &search_of("dc=x", 2, &[]), &[paged(true, 2, cookie)]);
+        let done = |id, cookie: &[u8]| message(id, &ldap_result(0x65, 0), &[paged(false, 0, cookie)]);
+        expect_bytes(&mut s, &page(2, b""));
+        s.write_all(&[message(2, &entry_of("cn=a,dc=x", &[]), &[]), done(2, b"c1")].concat())
+            .unwrap();
+        expect_bytes(&mut s, &page(3, b"c1"));
+        let last = message(3, &reference_of(&["ldap://b.example.test/ou=b,dc=x"]), &[]);
+        s.write_all(&[last, done(3, b"")].concat()).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let query = Query::new("dc=x", Scope::Subtree, "(objectClass=*)");
+    let found: truenas_ldap::Result<Found> = wait(&mut lp, |lp, done| ldap.search(lp, &query, done));
+    let found = found.unwrap();
+    assert_eq!(dns(found.clone()), ["cn=a,dc=x"]);
+    let uris = |uris: &[&str]| uris.iter().map(|uri| (*uri).to_owned()).collect::<Vec<String>>();
+    assert_eq!(
+        found.references,
+        [
+            uris(&[
+                "ldap://b.example.test/ou=b,dc=x",
+                "ldap://c.example.test/ou=b,dc=x"
+            ]),
+            uris(&["ldap://d.example.test/ou=d,dc=x"]),
+        ]
+    );
+    let pages: Rc<RefCell<Vec<Page>>> = Rc::default();
+    let seen = Rc::clone(&pages);
+    let walked: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| {
+        ldap.pages(
+            lp,
+            &query,
+            2,
+            move |lp, page, next| {
+                let references = page.references.clone();
+                seen.borrow_mut().push((dns(page), references));
+                next.more(lp);
+            },
+            done,
+        );
+    });
+    walked.unwrap();
+    assert_eq!(
+        *pages.borrow(),
+        [
+            (uris(&["cn=a,dc=x"]), Vec::new()),
+            (Vec::new(), vec![uris(&["ldap://b.example.test/ou=b,dc=x"])]),
+        ]
+    );
     ldap.close(&mut lp);
     finish(&mut lp, server);
 }
@@ -1445,7 +1529,7 @@ fn connections_on_one_loop_keep_apart() {
     for ldap in [a, b] {
         let found = Rc::clone(&found);
         ldap.search(&mut lp, &query, move |_, answer| {
-            found.borrow_mut().push((ldap, dns(answer.unwrap().entries)));
+            found.borrow_mut().push((ldap, dns(answer.unwrap())));
         });
     }
     turn_until(&mut lp, SOON, || found.borrow().len() == 2);

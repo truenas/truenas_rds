@@ -18,7 +18,7 @@ use truenas_ros::net::client::{SockId, TimerId};
 #[cfg(feature = "cache")]
 use crate::cache::DcCache;
 use crate::error::{Error, Result};
-use crate::locate::{Action, DomainController, Next, Pings, STAGGER, Search, TIMEOUT};
+use crate::locate::{Action, DomainController, LDAP_PORT, Next, Pings, STAGGER, Search, TIMEOUT};
 use crate::ping::{DcFlags, MAX_MESSAGE_ID, Netlogon};
 
 const RETRY: Duration = Duration::from_millis(5);
@@ -43,6 +43,7 @@ pub struct Locator {
     resolver: Resolver,
     stagger: Duration,
     timeout: Duration,
+    ping_port: u16,
     #[cfg(feature = "cache")]
     cache: Option<DcCache>,
 }
@@ -54,6 +55,7 @@ impl Locator {
             resolver,
             stagger: STAGGER,
             timeout: TIMEOUT,
+            ping_port: LDAP_PORT,
             #[cfg(feature = "cache")]
             cache: None,
         }
@@ -82,6 +84,12 @@ impl Locator {
         self.timeout = timeout;
     }
 
+    /// Set the port that the DCs of a GC's or a KDC's records are pinged at, [`LDAP_PORT`] by default, as
+    /// [`Search::set_ping_port`] says.
+    pub fn set_ping_port(&mut self, port: u16) {
+        self.ping_port = port;
+    }
+
     /// Run `done` with a domain controller of `domain` that has every flag of `needs`, found as [`Search`]
     /// says.
     ///
@@ -104,6 +112,7 @@ impl Locator {
         done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
     ) {
         let mut search = Search::new(domain, site, needs);
+        search.set_ping_port(self.ping_port);
         self.remember(&mut search);
         Finding {
             locator: self.clone(),
@@ -125,9 +134,11 @@ impl Locator {
         needs: DcFlags,
         done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
     ) {
+        let mut search = Search::new(domain, site, needs);
+        search.set_ping_port(self.ping_port);
         Finding {
             locator: self.clone(),
-            search: Search::new(domain, site, needs),
+            search,
             done: Box::new(done),
             from_cache: false,
         }

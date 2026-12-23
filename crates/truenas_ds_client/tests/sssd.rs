@@ -787,6 +787,62 @@ fn refresh_agrees(directory: &Slapd) {
         .unwrap()
         .unwrap();
     assert!(ops.members.contains(&"ldcarol".to_owned()), "{ops:?}");
+
+    // An account deleted and made again under its name before the check for removals is due leaves the
+    // mirror two entries of one name, and the refresh checks for removals to settle them.
+    admin.delete("uid=ldcarol,dc=ds,dc=test").unwrap();
+    admin
+        .add(
+            "cn=Carol Again,dc=ds,dc=test",
+            &[
+                value("objectClass", &["account", "posixAccount"]),
+                value("uid", &["ldcarol"]),
+                value("cn", &["Carol Again"]),
+                value("uidNumber", &["2980004"]),
+                value("gidNumber", &["2980513"]),
+                value("homeDirectory", &["/home/ldcarol"]),
+                value("loginShell", &["/bin/sh"]),
+            ],
+        )
+        .unwrap();
+    let settled = on_loop::refresh(&kept, Secrets::default()).unwrap();
+    assert_eq!(
+        (settled.domains[0].pass, settled.derived),
+        (Pass::ChangesAndPresence, true)
+    );
+    let carol = cache
+        .user_by_name("ldcarol", truenas_ds_cache::Case::Daemon)
+        .unwrap()
+        .unwrap();
+    assert_eq!(carol.uid, 2980004);
+
+    // RFC 4511 §4.5.3 and RFC 3296: a read that meets a continuation reference fails, since the entries that
+    // it stands for would be missed.
+    admin
+        .add(
+            "cn=elsewhere,dc=ds,dc=test",
+            &[
+                value("objectClass", &["referral", "extensibleObject"]),
+                value("cn", &["elsewhere"]),
+                value("ref", &["ldap://elsewhere.example.test/dc=ds,dc=test"]),
+            ],
+        )
+        .unwrap();
+    let referred_dir = tempfile::tempdir().unwrap();
+    let referred = settings(&referred_dir.path().join("cache"), 3600);
+    let err = on_loop::build(&referred, Secrets::default()).unwrap_err();
+    assert!(
+        matches!(&err, truenas_ds_cache::Error::Referred(uri) if uri.starts_with("ldap://elsewhere.example.test/")),
+        "{err}"
+    );
+    let manage_dsa_it = truenas_ldap::Control {
+        oid: "2.16.840.1.113730.3.4.2".into(),
+        critical: true,
+        value: None,
+    };
+    admin
+        .delete_with("cn=elsewhere,dc=ds,dc=test", &[manage_dsa_it])
+        .unwrap();
 }
 
 fn certificate_bind(directory: &Slapd) {

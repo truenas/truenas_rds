@@ -19,12 +19,13 @@
 //! and time of authentication. It gives the bytes that the server signature covers. The keyed checksum itself
 //! is the Kerberos library's, under the server's own key, as `truenas_gssapi`'s `source_pac` computes it.
 //!
-//! Decoding checks no signature, so a PAC is decoded only once it has been verified.
+//! Decoding checks no signature, so a PAC is decoded only once it has been verified. A member grants nothing on
+//! the SIDs until [`Pac::member_sids`] has dropped those that [MS-PAC] 4.1.2.2 filters at a member's boundary.
 //!
 //! ```
-//! # fn sids(pac: &[u8]) -> truenas_pac::Result<()> {
+//! # fn sids(pac: &[u8], local: &truenas_pac::Sid) -> truenas_pac::Result<()> {
 //! let pac = truenas_pac::Pac::decode(pac)?;
-//! for token in pac.sids().unwrap_or_default() {
+//! for token in pac.member_sids(local).unwrap_or_default() {
 //!     println!("{} {:?} {:?}", token.sid, token.origin, token.attributes);
 //! }
 //! # Ok(())
@@ -33,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+mod boundary;
 mod client;
 mod error;
 mod logon;
@@ -40,6 +42,7 @@ mod ndr;
 mod signed;
 mod upn;
 
+pub use boundary::member_keeps;
 pub use client::ClientInfo;
 pub use error::{Error, Result};
 pub use signed::{SignatureType, Signed};
@@ -133,8 +136,9 @@ impl Pac {
         Ok(pac)
     }
 
-    /// The SIDs of the client's token, from the logon information, or `None` where the PAC holds none, as
-    /// in a PAC that an MIT Kerberos KDC issues. They come in this order:
+    /// The SIDs of the client's token as the DC gave them, from the logon information, or `None` where the PAC
+    /// holds none, as in a PAC that an MIT Kerberos KDC issues. A member takes [`Pac::member_sids`] in their
+    /// place before it grants anything on them. They come in this order:
     /// 1. the user;
     /// 2. the primary group;
     /// 3. the groups of `GroupIds`, which usually hold the primary group again;
@@ -142,6 +146,18 @@ impl Pac {
     /// 5. the resource groups.
     pub fn sids(&self) -> Option<&[TokenSid]> {
         self.sids.as_deref()
+    }
+
+    /// The SIDs of [`Pac::sids`] that the member boundary of [MS-PAC] 4.1.2.2 keeps in the token of the member
+    /// whose own account domain is `local`, in the same order, as [`member_keeps`] decides.
+    pub fn member_sids(&self, local: &Sid) -> Option<Vec<TokenSid>> {
+        let sids = self.sids.as_deref()?;
+        Some(
+            sids.iter()
+                .filter(|token| member_keeps(&token.sid, local))
+                .cloned()
+                .collect(),
+        )
     }
 
     /// The client's UPN and DNS domain, where the PAC gives them.

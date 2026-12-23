@@ -73,12 +73,12 @@ pub(crate) fn verifies(
     found
 }
 
-struct Krb5 {
+pub(crate) struct Krb5 {
     raw: ffi::krb5_context,
 }
 
 impl Krb5 {
-    fn new() -> Result<Krb5> {
+    pub(crate) fn new() -> Result<Krb5> {
         let mut raw: ffi::krb5_context = std::ptr::null_mut();
         // SAFETY: `raw` is the out-parameter for a fresh context, which `Drop` frees.
         let code = unsafe { ffi::krb5_init_context(&mut raw) };
@@ -94,6 +94,29 @@ impl Krb5 {
         } else {
             Err(failure(what, code))
         }
+    }
+
+    /// The realm that krb5.conf maps `host` to, or the referral realm, which is empty, where it maps none.
+    pub(crate) fn host_realm(&self, host: &str) -> Result<String> {
+        let host = cstring(host, "a host")?;
+        let mut realms: *mut *mut c_char = std::ptr::null_mut();
+        // SAFETY: the host is NUL-terminated and lives through the call, and the list is an out-parameter
+        // that is freed below with the paired call.
+        let code = unsafe { ffi::krb5_get_host_realm(self.raw, host.as_ptr(), &mut realms) };
+        self.check(code, "the realm of a host")?;
+        // SAFETY: on success the list is non-null and NULL-terminated, and its first entry is a
+        // NUL-terminated string that lives until the free below.
+        let realm = unsafe {
+            let first = *realms;
+            if first.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(first).to_string_lossy().into_owned()
+            }
+        };
+        // SAFETY: the list came from `krb5_get_host_realm` on this context and is freed once.
+        unsafe { ffi::krb5_free_host_realm(self.raw, realms) };
+        Ok(realm)
     }
 
     fn principal(&self, name: &str) -> Result<Principal<'_>> {

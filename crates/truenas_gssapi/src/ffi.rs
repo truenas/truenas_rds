@@ -399,6 +399,12 @@ unsafe extern "C" {
         name: *mut *mut c_char,
     ) -> krb5_error_code;
     pub fn krb5_free_unparsed_name(context: krb5_context, name: *mut c_char);
+    pub fn krb5_get_host_realm(
+        context: krb5_context,
+        host: *const c_char,
+        realms: *mut *mut *mut c_char,
+    ) -> krb5_error_code;
+    pub fn krb5_free_host_realm(context: krb5_context, realms: *const *mut c_char) -> krb5_error_code;
     pub fn krb5_kt_default(context: krb5_context, keytab: *mut krb5_keytab) -> krb5_error_code;
     pub fn krb5_kt_resolve(
         context: krb5_context,

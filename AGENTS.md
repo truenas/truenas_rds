@@ -141,11 +141,16 @@ through callbacks. The `cache` feature, on by default, adds the cache of DCs.
 [`Pings`](crates/truenas_ad/src/locate.rs) is one round of pings. A driver supplies the time, the message id
 and the lookups, so neither reads a clock or a socket.
 [`client::Locator`](crates/truenas_ad/src/client/locator.rs) drives them on a loop. Together they find a
-domain controller as [MS-ADTS] 6.3.6 describes. It looks up `_ldap._tcp.dc._msdcs` and the domain, or the same
-under a site's `_sites`, through `truenas_dns` on the loop. The addresses of the targets that a reply gave
-none are looked up there too, all at once, and the targets keep the order of RFC 2782. It pings each target at
-the port its SRV record gives, a moment after the last, over a UDP socket of the loop's that is connected to
-that target, and takes the first logon response with the flags asked for. A reply from any other address is
+domain controller as [MS-ADTS] 6.3.6 describes. The records it looks up follow the flags needed, as
+[MS-NRPC] 3.5.4.3.1 has it: `_ldap._tcp.pdc._msdcs` where PDC is needed, which a site has none of,
+`_ldap._tcp.gc._msdcs` of the forest that the domain asked for names where GC is, `_kerberos._tcp.dc._msdcs`
+where KDC is, and `_ldap._tcp.dc._msdcs` otherwise, each of the domain or under a site's `_sites`, through
+`truenas_dns` on the loop. The addresses of the targets that a reply gave none are looked up there too, all at
+once, and the targets keep the order of RFC 2782. It pings each target, a moment after the last, at the port
+of an LDAP record, and at the LDAP ping's port 389 of [MS-ADTS] 3.1.1.3.1.11 for a GC's record or a KDC's,
+whose ports are their services', 3268 and 88. A test points the ping at a port of its own with
+`set_ping_port`. Each ping goes over a UDP socket of the loop's that is connected to its target, and the
+locator takes the first logon response with the flags asked for. A reply from any other address is
 not read, and a target that the kernel reports unreachable is given up on at once. A reply that names another
 domain as the DC's own is not taken, since [MS-ADTS] 6.3.3.2 has a DC answer for the domain that the ping
 names, and a name compares whatever its case and with or without a final dot. A round gives its sockets
@@ -194,7 +199,10 @@ account's lockout and the expiry of its password are the bits of
 groups are `tokenGroups`, 3.1.1.4.5.19. The DC works both out as it answers,
 and gives them only to a search of the entry itself. An attribute that an
 account's state rests on and that the DC does not give is an error, and so
-are the `tokenGroups` that a DC with no global catalog leaves out. A
+are the `tokenGroups` that a DC with no global catalog leaves out. A DC gives
+`tokenGroups` in ranges of MaxValRange values unless its dSHeuristics say
+otherwise, [MS-ADTS] 6.1.1.2.4.1.2, and `token_groups` reads the ranges after
+the first. A
 password that must be changed at the next logon is one set to zero or never
 set, except for an account that logs on with a smartcard, whose password
 never expires, or that is a trust account, as 3.1.1.4.5.17 exempts them. A
@@ -207,9 +215,13 @@ TRUST_DIRECTION_INBOUND, [MS-ADTS] 6.1.6.7.12, in which the trusted domain trust
 value: a version of 1, a count, and records of a length, flags, an eight-byte timestamp, a type and data,
 every number four bytes little-endian and nothing padded. A domain's record holds its SID, DNS name and
 NetBIOS name, each after its length, as the IDL of a reference implementation lays them out where the document
-leaves the widths open. A domain that an administrator or a conflict disabled is not enabled, and a value with
-bytes to spare is refused. `ForestMember` is a domain of this forest, the `crossRef` under `CN=Partitions` of
-the configuration naming context whose `systemFlags` hold FLAG_CR_NTDS_NC and FLAG_CR_NTDS_DOMAIN, and
+leaves the widths open. A top-level name's record and an exclusion's hold the name after its length. The
+forest routes a domain, which `enabled` says, only where an enabled top-level name holds its DNS name, no
+disabled top-level name and no enabled exclusion holds it, and neither its record nor the record of a domain
+above it is disabled for SIDs, as [MS-ADTS] 6.1.6.9.3.2 gives the flags of each record. `netbios_enabled` is
+also false where only the record's NetBIOS name is disabled. A value with bytes to spare is refused.
+`ForestMember` is a domain of this forest, the `crossRef` under `CN=Partitions` of the configuration naming
+context whose `systemFlags` hold FLAG_CR_NTDS_NC and FLAG_CR_NTDS_DOMAIN, and
 `client::Directory::forest_members` reads them.
 
 [`schema`](crates/truenas_ad/src/schema.rs) is the table of the attributes that the workspace reads, each
@@ -260,13 +272,20 @@ values written out by hand from [MS-ADTS] 3.1.1.2.2.2.
 - `ComputerAccount` reads an account back with `msDS-KeyVersionNumber`, the version of its keys, which the DC
   works out as it answers.
 
-`client::Directory` also creates, changes and deletes a computer's account: `join`, `rejoin`, `add_spns`,
-`remove_spns`, `reset_password`, `change_password`, `disable` and `leave`. `rejoin` takes over an account that
-exists, and it requires one that the caller or a principal it trusts made, since the creator of an account
-keeps the rights to change it and `rejoin` leaves its delegation and key credentials as they are. A password
-in a request is burned once the request is sent. `client::MachinePassword` is a password of 120 characters
-from OpenSSL's generator, with an upper-case letter, a lower-case letter, a digit and a symbol, and it is
-burned when it is dropped.
+`client::Directory` also creates, changes and deletes a computer's account: `join`, `rejoin`, `set_enctypes`,
+`add_spns`, `remove_spns`, `reset_password`, `change_password`, `disable` and `leave`. `join` adds the account
+with the six attributes alone that [MS-ADTS] 3.1.1.5.2.2 lets a requester give that creates it through its
+quota of machine accounts, and then sets the UPN and the operating system with a modify where they are given.
+A refused modify fails the join and leaves the account for the caller to keep or remove. `set_enctypes` sets
+the account's enctypes on a connection bound as the machine once it holds its keys, since a DC lets an account
+write its own enctypes and refuses them to the creator of an account that a quota made. A computer's DNS name
+may differ from its name, as `Computer::set_dns_host_name` gives it, and its SPNs and UPN follow it. `rejoin`
+takes over an account that exists, and it requires one that the caller or a principal it trusts made, since
+the creator of an account keeps the rights to change it. It takes the account as read, and of its
+`userAccountControl` it changes only the disabled bit and the bits of the account's type, so its delegation
+and key credentials stay as they are, [MS-ADTS] 2.2.16. `leave` deletes with the tree delete control of
+[MS-ADTS] 3.1.1.3.4.1.15, so an account that holds other entries goes with them. A password in a request is
+burned once the request is sent.
 
 [`tests/samba_ad.rs`](crates/truenas_ad/tests/samba_ad.rs) provisions a Samba AD
 domain controller as `truenas_ds_client`'s suite does, with a user in each
@@ -425,7 +444,8 @@ has expired and tries once more.
   response's MAC, and it is not offered.
 
 [`updater::update`](crates/truenas_dns/src/updater.rs), under the `update` feature, runs a signed update on
-the loop over one TCP connection to the server.
+the loop over one TCP connection to the server. The context is for the principal `DNS/<server>`, which
+`truenas_gssapi`'s `Name::service` gives without DNS canonicalizing the server's name.
 - The context is for `DNS@<server>` under Kerberos, with mutual authentication, integrity and replay
   detection. Its steps run on the loop's pool because a step may ask the KDC.
 - Each token goes to the server in a TKEY query under a key name of 32 random hexadecimal digits.
@@ -602,12 +622,20 @@ whole. Otherwise it reads what changed since the mark. In Active Directory that 
 numbers, on the same DC and under the same `invocationId`. In FreeIPA it is by `entryUSN` against the server's
 `lastusn`, and in a generic LDAP domain by `entryCSN`, from ten minutes before the last read began. Once
 `presence` seconds have passed, a refresh walks the keys of each domain's entries into a stage database and
-takes out of the mirror what the directory no longer holds. A refresh derives the cache again only where the
+takes out of the mirror what the directory no longer holds. An account deleted and made again under its name
+before that leaves the mirror two entries of one name, and the derivation refuses them as `Error::Shared`. A
+refresh that meets that without having checked for removals runs once more with the check, which takes out
+the deleted entry. A refresh derives the cache again only where the
 mirror changed, which an entry read again the same does not, and otherwise keeps the last and reports the last
 derivation's counts. In FreeIPA and generic LDAP domains, an entry put under its key with another DN leaves
 its old DN pointing to the new one, and a derivation follows a group's member DNs through them, since a server
 need not change a group whose member it renames. A whole read forgets them, and so does a DN that an entry has
 now. Active Directory's members are found by GUID and need neither.
+
+A read that meets a continuation reference fails as `Error::Referred`, since the entries that it stands for
+would be missed and the cache follows no reference. A read of Active Directory carries the domain scope
+control of [MS-ADTS] 3.1.1.3.4.1.4, so a DC sends no reference for the naming contexts below the domain's,
+which hold none of its accounts.
 
 A domain whose section sets `certificates = yes` lets a TLS server find the user of a client certificate
 ([`certificate`](crates/truenas_ds_cache/src/certificate.rs)). Its read adds each user's published
@@ -1046,6 +1074,9 @@ the ticket's issue. `Ccache::principal` reads the client that a cache's credenti
 KDC's password service, RFC 3244's change. The initial ticket for
 `kadmin/changepw` that RFC 3244 asks for comes from the old password or a
 key table, and is not stored. A host changes its own password this way.
+`change_password_at` and `change_password_keytab_at` take the KDC to ask,
+whose host is the password server too, so a change and the key version that
+the caller reads next come from one DC.
 `Ccache::set_password` is RFC 3244's set, with a ticket that the cache's
 ticket-granting ticket gets. The KDC decides who may set whose password. A
 refusal is `PasswordError::Refused` with the result code of RFC 3244 §2,
@@ -1097,18 +1128,17 @@ the mechglue takes it.
 credential of its own, so it is `Send`, moves to the thread that accepts,
 and can be kept for a second leg.
 
-[`InitiatorCred`](crates/truenas_gssapi/src/cred.rs) acquires the tickets of the
-default credential cache, or of one the store's `ccache` element names, and
-`set_negotiable` limits what SPNEGO offers under it.
-[`Initiator`](crates/truenas_gssapi/src/initiate.rs) is the initiating side as the
-same step loop, from an empty first token, toward a host based service such
-as `ldap@host`. It asks by default for mutual authentication, replay and
-sequence detection, confidentiality and integrity, which a SASL security
-layer needs. It can bind the context to a channel: bindings of application
-data alone, as RFC 5056 binds a context to TLS, which an acceptor holds an
-initiator to with `set_channel_bindings`. The mechanism completes a context
-whose initiator sent no bindings and reports it without `CHANNEL_BOUND`, so an
-acceptor that set bindings refuses a context without that flag as
+[`InitiatorCred`](crates/truenas_gssapi/src/cred.rs) acquires the tickets of the default credential cache, or
+of one the store's `ccache` element names, and `set_negotiable` limits what SPNEGO offers under it.
+[`Initiator`](crates/truenas_gssapi/src/initiate.rs) is the initiating side as the same step loop, from an
+empty first token, toward a service that [`Name::service`](crates/truenas_gssapi/src/name.rs) names as the
+principal `ldap/host@realm`. The host keeps the form it was given, in lower case, and is never canonicalized
+through DNS, [MS-KILE] 3.1.5.11, and the realm is the one that `domain_realm` maps the host to, or the
+referral realm. It asks by default for mutual authentication, replay and sequence detection, confidentiality
+and integrity, which a SASL security layer needs. It can bind the context to a channel: bindings of
+application data alone, as RFC 5056 binds a context to TLS, which an acceptor holds an initiator to with
+`set_channel_bindings`. The mechanism completes a context whose initiator sent no bindings and reports it
+without `CHANNEL_BOUND`, so an acceptor that set bindings refuses a context without that flag as
 `BAD_BINDINGS` and leaves it unestablished.
 
 [`Context`](crates/truenas_gssapi/src/context.rs) is the established context taken
@@ -1157,15 +1187,17 @@ verifies under a key of the accepting credential's key table and its client info
 client and time of authentication. The crate checks both itself and calls no PAC routine of the library, so
 every MIT release gives the same answer. `truenas_pac`'s `Signed::check` holds the layout, the signatures and
 the client information to [MS-PAC]. The client is the ticket's name without its realm and with nothing
-escaped, as `krb5_unparse_name_flags` gives it. `krb5_c_verify_checksum` from `libk5crypto` then verifies the
-server signature under each key of the table whose enctype the signature's type names. A signature of HMAC-MD5
-under a key of another enctype would verify, so the enctype must match. A ticket without a PAC and one whose
-PAC does not verify both give `None`. The PAC must also carry MIT's own mark that it authenticated the
-attribute, so a PAC passes only where both MIT's check and the crate's pass. Where MIT's mark is set wrongly,
-the crate's check still decides. `truenas_pac` decodes the bytes. A user of a directory is identified by the
-PAC, since `localname` gives the account that `auth_to_local` names, which for a directory user of the same
-name as a local account is that local account. An exported name in the composite form of RFC 6680 §7.8 is
-refused as `BAD_NAME`, since it carries its attributes and their authenticated flags as its bytes claim them.
+escaped, as `krb5_unparse_name_flags` gives it, which is the form that MIT's and Heimdal's acceptors compare
+too. The form `name@realm` of [MS-SFU] 3.2.5.1.1 is that of a referral TGT, and a service ticket does not
+carry it. `krb5_c_verify_checksum` from `libk5crypto` then verifies the server signature under each key of the
+table whose enctype the signature's type names. A signature of HMAC-MD5 under a key of another enctype would
+verify, so the enctype must match. A ticket without a PAC and one whose PAC does not verify both give `None`.
+The PAC must also carry MIT's own mark that it authenticated the attribute, so a PAC passes only where both
+MIT's check and the crate's pass. Where MIT's mark is set wrongly, the crate's check still decides.
+`truenas_pac` decodes the bytes. A user of a directory is identified by the PAC, since `localname` gives the
+account that `auth_to_local` names, which for a directory user of the same name as a local account is that
+local account. An exported name in the composite form of RFC 6680 §7.8 is refused as `BAD_NAME`, since it
+carries its attributes and their authenticated flags as its bytes claim them.
 
 [`Error`](crates/truenas_gssapi/src/error.rs) carries the raw major and minor status
 and renders both with `gss_display_status`, captured under the mechanism that
@@ -1466,14 +1498,16 @@ Its first step, which may ask the KDC for a ticket, runs on the loop's pool, and
 run on the loop's thread. `bind_gssapi` asks for a layer that seals without TLS and for none over it.
 
 [`search`](crates/truenas_ldap/src/client/ldap.rs) gives every entry or the server's error, so a search past
-the size limit is one, and [`pages`](crates/truenas_ldap/src/client/walk.rs) is the answer to it. `pages` runs
-a callback with each page in turn and the rest of the walk, a `Next`, and sends RFC 2696's control as
+the size limit is one, and [`pages`](crates/truenas_ldap/src/client/walk.rs) is the answer to it. A search
+gives its continuation references too, RFC 4511 §4.5.3, with the URIs of each, and follows none of them, so a
+consumer knows when what it read is not whole. `pages` runs a callback with what each page found, its entries
+and its references, in turn and the rest of the walk, a `Next`, and sends RFC 2696's control as
 critical, so a server without it refuses rather than answering unpaged. The walk asks for no further page
 until the callback hands the `Next` back through `more` or `stop`, which it may do in a later pass of the loop
 once it has dealt with the page, so a walk holds one page at a time and its consumer sets the pace. `stop`
 asks for a page of no entries, which releases the server's place, where the page was not the last. A page of
 no entries that hands back the cookie it was asked with ends the walk with an error, since the walk would not
-move on, and a last page that holds no entries is given to no callback.
+move on, and a last page that holds neither entries nor references is given to no callback.
 
 [`values`](crates/truenas_ldap/src/client/walk.rs) reads every value of one attribute of one entry, where
 the server gives them in parts as [MS-ADTS] 3.1.1.3.1.3.3 has it. Active Directory gives at most
@@ -1520,7 +1554,9 @@ its attributes and the field that it came from. A `UserId` of 0 makes the first 
 that disagrees with its array, a field that the flags say is empty, and a count past what remains are refused.
 The UPN and DNS information of 2.10 and the client information of 2.7 decode too. `Sid` is the SID of
 `truenas_rds_common`, which the crate re-exports. Decoding checks no signature, so a PAC is decoded only once
-it has been verified.
+it has been verified. `Pac::member_sids` gives the SIDs that the member boundary of [MS-PAC] 4.1.2.2 keeps in
+the token of a member whose own account domain is given: it drops each SID of the AlwaysFilter class and each
+SID of the member's domain, and keeps the rest. A member grants nothing on `Pac::sids` without it.
 
 [`Signed::check`](crates/truenas_pac/src/signed.rs) holds a PAC to what a server checks before it verifies the
 server signature of 2.8.4.

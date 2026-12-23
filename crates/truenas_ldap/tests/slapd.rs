@@ -445,7 +445,7 @@ impl Conn {
                 query,
                 size,
                 move |lp, page, next| {
-                    seen.borrow_mut().push(page);
+                    seen.borrow_mut().push(page.entries);
                     if first { next.stop(lp) } else { next.more(lp) }
                 },
                 done,

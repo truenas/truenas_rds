@@ -153,7 +153,7 @@ impl GssMechanism {
     }
 }
 
-/// An initiator for `ldap@host` under `mechanism`, from the credential cache `ccache` or the default one,
+/// An initiator for the principal `ldap/host` under `mechanism`, from the credential cache `ccache` or the default one,
 /// that asks for what `protection` needs. Under GSS-SPNEGO it offers Kerberos alone. `channel_bindings`, the
 /// application data of a TLS binding, apply to GSS-SPNEGO alone.
 pub fn initiator(
@@ -166,7 +166,7 @@ pub fn initiator(
     if mechanism == GssMechanism::Gssapi && channel_bindings.is_some() {
         return Err(Error::Refused("GSSAPI takes no channel bindings (RFC 4752 §5)"));
     }
-    let target = Name::import(format!("{SERVICE}@{host}"), &Oid::nt_hostbased_service())?;
+    let target = Name::service(SERVICE, host)?;
     let base = ContextFlags::MUTUAL | ContextFlags::REPLAY | ContextFlags::SEQUENCE;
     let (mech, flags) = match mechanism {
         GssMechanism::Gssapi => (Oid::krb5(), base | ContextFlags::INTEG | protection.flags()),

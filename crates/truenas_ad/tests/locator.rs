@@ -17,7 +17,8 @@ use truenas_ad::{DcFlags, Error, Netlogon};
 use truenas_dns::client::Resolver;
 use truenas_dns::message::{CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_SRV};
 use truenas_ldap::client::Loop;
-use truenas_testkit::event_loop::{new_loop, wait};
+use truenas_rds_common::event_loop::{ClientConfig, Options, config};
+use truenas_testkit::event_loop::{new_loop, new_loop_configured, wait};
 
 const DOMAIN: &str = "ad.test";
 const NETBIOS_DOMAIN: &str = "ADTEST";
@@ -269,6 +270,13 @@ fn ping(lp: &mut Loop, locator: &Locator, address: SocketAddr, domain: &str) -> 
     wait(lp, |lp, done| locator.ping(lp, address, domain, done))
 }
 
+fn small_loop() -> Option<Loop> {
+    new_loop_configured(ClientConfig {
+        udp_sockets: 2,
+        ..config(&Options::default())
+    })
+}
+
 /// [MS-ADTS] 6.3.6.1.
 fn domain_dcs(ports: &[SocketAddr]) -> HashMap<String, Vec<u16>> {
     HashMap::from([(
@@ -284,12 +292,29 @@ fn the_first_dc_answers() {
     let first = dc(Some(writable("dc1.ad.test", HERE, HERE)), count.clone());
     let second = dc(Some(writable("dc2.ad.test", HERE, HERE)), count.clone());
     let locator = locator(domain_dcs(&[first, second]));
-    let found = find(&mut lp, &locator, DOMAIN, None, DcFlags::KDC | DcFlags::WRITABLE).unwrap();
+    let found = find(&mut lp, &locator, DOMAIN, None, DcFlags::DS | DcFlags::WRITABLE).unwrap();
     assert_eq!(found.address, first);
     assert_eq!(found.netlogon.host, "dc1.ad.test");
     assert_eq!(found.netlogon.netbios_host, "dc1");
     assert_eq!(found.netlogon.netbios_domain, NETBIOS_DOMAIN);
     assert_eq!(found.netlogon.dc_site, HERE);
+    assert_eq!(*count.lock().unwrap(), 1);
+}
+
+/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 3.1.1.3.1.11: a GC is found through the GC's records of the forest, whose
+/// port is its service's, and pinged at the LDAP ping's port that the locator is set to.
+#[test]
+fn a_gc_is_pinged_at_the_ping_port() {
+    let Some(mut lp) = new_loop() else { return };
+    let count = Arc::new(Mutex::new(0));
+    let mut catalog = writable("gc1.ad.test", HERE, HERE);
+    catalog.flags = catalog.flags | DcFlags::GC;
+    let gc = dc(Some(catalog), count.clone());
+    let records = HashMap::from([("_ldap._tcp.gc._msdcs.ad.test".to_owned(), vec![3268])]);
+    let mut locator = locator(records);
+    locator.set_ping_port(gc.port());
+    let found = find(&mut lp, &locator, DOMAIN, None, DcFlags::GC).unwrap();
+    assert_eq!((found.address, found.netlogon.host.as_str()), (gc, "gc1.ad.test"));
     assert_eq!(*count.lock().unwrap(), 1);
 }
 
@@ -476,7 +501,7 @@ fn an_unreachable_dc_is_given_up_at_once() {
 
 #[test]
 fn rounds_give_back_their_sockets() {
-    let Some(mut lp) = new_loop() else { return };
+    let Some(mut lp) = small_loop() else { return };
     let count = Arc::new(Mutex::new(0));
     let address = dc(Some(writable("dc1.ad.test", HERE, HERE)), count.clone());
     let locator = locator(HashMap::new());
@@ -492,7 +517,7 @@ fn rounds_give_back_their_sockets() {
 
 #[test]
 fn a_ping_waits_for_a_socket() {
-    let Some(mut lp) = new_loop() else { return };
+    let Some(mut lp) = small_loop() else { return };
     let count = Arc::new(Mutex::new(0));
     let address = dc(Some(writable("dc1.ad.test", HERE, HERE)), count.clone());
     let sockets: Vec<_> = (0..lp.config().udp_sockets)
@@ -518,7 +543,7 @@ mod cached {
 
     use super::*;
 
-    const NEEDS: DcFlags = DcFlags::KDC;
+    const NEEDS: DcFlags = DcFlags::DS;
 
     fn open() -> (TempDir, DcCache) {
         let dir = tempfile::tempdir().unwrap();
@@ -571,7 +596,7 @@ mod cached {
 
     #[test]
     fn a_dc_that_was_never_pinged_is_not_forgotten() {
-        let Some(mut lp) = new_loop() else { return };
+        let Some(mut lp) = small_loop() else { return };
         let (_dir, dcs) = open();
         let live = dc(Some(writable("dc1.ad.test", HERE, HERE)), Arc::new(Mutex::new(0)));
         dcs.set_affinity(DOMAIN, live, SystemTime::now()).unwrap();

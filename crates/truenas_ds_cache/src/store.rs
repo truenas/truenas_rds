@@ -1007,7 +1007,7 @@ fn clear_all(env: &Env) -> Result<()> {
 }
 
 fn shared(domain: &str, name: &str, what: &str, other: &str) -> Error {
-    Error::Mapping {
+    Error::Shared {
         domain: domain.to_owned(),
         entry: name.to_owned(),
         reason: format!("its {what} is also that of {other}"),
@@ -1923,7 +1923,7 @@ mod tests {
             } else {
                 staging.add_users(&[first, second]).unwrap_err()
             };
-            let Error::Mapping { entry, reason, .. } = refused else {
+            let Error::Shared { entry, reason, .. } = refused else {
                 panic!("{refused}");
             };
             assert_eq!(
@@ -2146,7 +2146,7 @@ mod tests {
             } else {
                 staging.add_users(&[first, second]).unwrap_err()
             };
-            let Error::Mapping { entry, reason, .. } = refused else {
+            let Error::Shared { entry, reason, .. } = refused else {
                 panic!("{refused}");
             };
             assert_eq!(
@@ -2190,15 +2190,15 @@ mod tests {
         assert_eq!(cache.user_by_uid(1).unwrap(), None);
 
         let err = write(&path, &[user("d", 4, None), user("e", 4, None)], &[], &[]).unwrap_err();
-        assert!(matches!(err, Error::Mapping { .. }), "{err}");
+        assert!(matches!(err, Error::Shared { .. }), "{err}");
         let err = write(&path, &[], &[group("g", 5), group("g", 6)], &[]).unwrap_err();
-        assert!(matches!(err, Error::Mapping { .. }), "{err}");
+        assert!(matches!(err, Error::Shared { .. }), "{err}");
         let shared = [
             user("f", 7, Some("S-1-5-21-1-1007")),
             user("h", 8, Some("S-1-5-21-1-1007")),
         ];
         let err = write(&path, &shared, &[], &[]).unwrap_err();
-        assert!(matches!(err, Error::Mapping { .. }), "{err}");
+        assert!(matches!(err, Error::Shared { .. }), "{err}");
         assert_eq!(names(cache.users(&all).unwrap()), ["c"]);
     }
 

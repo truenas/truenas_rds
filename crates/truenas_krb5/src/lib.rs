@@ -83,7 +83,7 @@ pub use keytab::{Entries, KeySpec, Keytab, KeytabEntry, string_to_key};
 pub use password::{
     KRB5_KPASSWD_ACCESSDENIED, KRB5_KPASSWD_AUTHERROR, KRB5_KPASSWD_BAD_VERSION, KRB5_KPASSWD_HARDERROR,
     KRB5_KPASSWD_INITIAL_FLAG_NEEDED, KRB5_KPASSWD_MALFORMED, KRB5_KPASSWD_SOFTERROR, KRB5_KPASSWD_SUCCESS,
-    PasswordError, change_password, change_password_keytab,
+    PasswordError, change_password, change_password_at, change_password_keytab, change_password_keytab_at,
 };
 pub use principal::Principal;
 pub use types::{Address, AuthData, EncType, KeyInfo, PrincipalType, TicketFlags, TicketTimes};
