@@ -21,28 +21,23 @@ truenas_ad = { path = "../truenas_ad" }
 truenas_dns = { path = "../truenas_dns", features = ["cache"] }
 truenas_krb5 = { path = "../truenas_krb5" }
 truenas_ldap = { path = "../truenas_ldap" }
+truenas_rds_common = { path = "../truenas_rds_common" }
 
-# Pinned to commits on the main branches of truenas_ros_utils and truenas_ros, so that a change there
-# reaches the cache through a deliberate edit here.
 [dependencies.truenas_mdb]
-git = "https://github.com/truenas/truenas_ros_utils"
-rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+workspace = true
 
 [dependencies.truenas_nss]
-git = "https://github.com/truenas/truenas_ros_utils"
-rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+workspace = true
 
 [dependencies.truenas_xdr]
-git = "https://github.com/truenas/truenas_ros_utils"
-rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+workspace = true
 
 [dependencies.truenas_ros]
-git = "https://github.com/truenas/truenas_ros"
-rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
-default-features = false
+workspace = true
 features = ["configfile", "secrets", "net-client-async"]
 
 [dev-dependencies]
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
 # The fork suite forks and waits through libc.
 libc = "0.2"
 tempfile = "3"

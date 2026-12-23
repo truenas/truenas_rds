@@ -9,8 +9,8 @@ use std::path::Path;
 
 use openssl::sha::sha256;
 use serde::{Deserialize, Serialize};
-use truenas_ad::Sid;
 use truenas_mdb::{Db, Env, EnvOptions, MdbCode, ReadTxn};
+use truenas_rds_common::sid::Sid;
 use truenas_xdr::{Bounded, FixedOpaque, Strictness, VarOpaqueCow, VarOpaqueRef, XdrUnion};
 
 use crate::certificate::{self, Mapped, Mapping};
@@ -19,7 +19,7 @@ use crate::map::fold;
 use crate::mirror::Mirror;
 use crate::model::{Group, Identity, User, Uuid};
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 const LMDB_KEY_MAX: usize = 511;
 
@@ -371,6 +371,7 @@ pub(crate) struct Staging {
     flatten: usize,
     mirror: Mirror,
     changed: usize,
+    domain_sids: Vec<(Sid, String)>,
     _lock: File,
 }
 
@@ -439,6 +440,7 @@ impl Staging {
             flatten: FLATTEN_BATCH,
             mirror,
             changed: 0,
+            domain_sids: Vec::new(),
             _lock: lock,
         })
     }
@@ -450,6 +452,19 @@ impl Staging {
             }
             Ok(())
         })?;
+        self.domain_sids.clear();
+        Ok(())
+    }
+
+    pub(crate) fn claim_domain_sid(&mut self, domain: &str, sid: &Sid) -> Result<()> {
+        if let Some((_, other)) = self.domain_sids.iter().find(|(held, _)| held == sid) {
+            return Err(Error::Mapping {
+                domain: domain.to_owned(),
+                entry: "the naming context".to_owned(),
+                reason: format!("its SID {sid} is the SID of {other} too"),
+            });
+        }
+        self.domain_sids.push((sid.clone(), domain.to_owned()));
         Ok(())
     }
 
@@ -1248,14 +1263,19 @@ impl Cache {
     /// user's `altSecurityIdentities` names its issuer and serial number or its subject key identifier, or
     /// where it carries the SID of an Active Directory user. A certificate that does not allow digital
     /// signatures and client authentication is [`Error::Certificate`]. A certificate that maps to two users,
-    /// or whose SID is not that of the user that it otherwise maps to, maps to no one. The certificate's
-    /// chain is not checked, so it must have been checked against the domain's [trusted
-    /// CAs](Cache::trusted_cas) first.
+    /// whatever the mappings, maps to no one, and so does one that carries two SIDs, in its SAN URIs and the
+    /// SID extension that its CA writes, and one whose SID is not that of the user that it otherwise maps to.
+    /// The certificate's chain is not checked, so the server must check it against the [trusted
+    /// CAs](Cache::trusted_cas) of the domain of the user that it maps to.
     pub fn user_by_certificate(&self, der: &[u8]) -> Result<Option<Mapped>> {
         let presented = certificate::presented(der)?;
+        if presented.sids.len() > 1 {
+            return Ok(None);
+        }
         self.env.read(|txn| {
             let find = || -> Result<Option<Mapped>> {
                 let generation = self.live(txn)?;
+                let mut mapped: Option<(Vec<u8>, Mapped)> = None;
                 for key in &presented.keys {
                     let prefix = sha256(key);
                     let mut cursor = txn.cursor(&generation.certificates)?;
@@ -1274,17 +1294,24 @@ impl Cache {
                     let Some(held) = held else {
                         continue;
                     };
+                    if let Some((first, _)) = &mapped {
+                        if *first != held {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                     let Some(user) = txn.get(&generation.users, &held)?.map(decode_user).transpose()? else {
                         continue;
                     };
-                    let sid = user.identity.sid();
+                    let by = certificate::mapping_of(key);
+                    mapped = Some((held, Mapped { user, by }));
+                }
+                if let Some((_, mapped)) = mapped {
+                    let sid = mapped.user.identity.sid();
                     if !presented.sids.is_empty() && !sid.is_some_and(|sid| presented.sids.contains(sid)) {
                         return Ok(None);
                     }
-                    return Ok(Some(Mapped {
-                        user,
-                        by: certificate::mapping_of(key),
-                    }));
+                    return Ok(Some(mapped));
                 }
                 for sid in &presented.sids {
                     let Some(held) = txn.get(&generation.user_sids, sid.to_bytes())? else {
@@ -1722,8 +1749,8 @@ fn decode_group(bytes: &[u8]) -> Result<Group> {
 
 #[cfg(test)]
 mod tests {
-    use truenas_ad::Sid;
     use truenas_mdb::{Db, Env};
+    use truenas_rds_common::sid::Sid;
 
     use super::{
         Cache, Case, GROUPS_FOLDED, META, META_GENERATION, META_VERSION, Member, Naming, NamingKind, Page,

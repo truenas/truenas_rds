@@ -84,7 +84,7 @@ jobs:
     # checked alone, since a build of several unifies the features that their dependencies ask for.
     - name: clippy without the drivers
       run: |
-        for crate in truenas_dns truenas_ldap truenas_ad truenas_ipa; do
+        for crate in truenas_rds_common truenas_dns truenas_ldap truenas_ad truenas_ipa; do
           cargo clippy -p "$crate" --no-default-features --lib --tests --locked -- -D warnings
         done
 
@@ -161,7 +161,7 @@ jobs:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
-        TRUENAS_LDAP_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_IO_URING: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
 
   # Every suite runs again under memcheck. Valgrind runs one thread at a
@@ -235,7 +235,7 @@ jobs:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
-        TRUENAS_LDAP_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_IO_URING: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
 
   # `rust-version` in [workspace.package] is a promise to consumers. Build and
@@ -293,7 +293,7 @@ jobs:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
-        TRUENAS_LDAP_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_IO_URING: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
 
   # The live suites of truenas_ds_client, truenas_ad and truenas_ldap,

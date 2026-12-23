@@ -4,7 +4,7 @@
 use openssl::nid::Nid;
 use openssl::sha::sha256;
 use openssl::x509::{X509, X509ExtendedKeyUsage, X509KeyUsage};
-use truenas_ad::Sid;
+use truenas_rds_common::sid::Sid;
 
 use crate::error::{Error, Result};
 use crate::model::User;
@@ -99,16 +99,21 @@ pub(crate) fn presented(der: &[u8]) -> Result<Presented> {
     if let Some(ski) = certificate.subject_key_id() {
         keys.push([b"k".as_slice(), hex(ski.as_slice()).as_bytes()].concat());
     }
-    let mut sids = Vec::new();
+    let mut named = Vec::new();
     if let Some(names) = certificate.subject_alt_names() {
         for name in &names {
             if let Some(sid) = name.uri().and_then(|uri| uri.strip_prefix(SID_URI)) {
-                sids.extend(sid.parse::<Sid>().ok());
+                named.extend(sid.parse::<Sid>().ok());
             }
         }
     }
-    sids.extend(sid_extension(der));
-    sids.dedup();
+    named.extend(sid_extension(der));
+    let mut sids: Vec<Sid> = Vec::new();
+    for sid in named {
+        if !sids.contains(&sid) {
+            sids.push(sid);
+        }
+    }
     Ok(Presented { keys, sids })
 }
 
@@ -537,6 +542,35 @@ mod tests {
         let (_dir, unread) = store(&[("ad\\alice", alice)], &[], false);
         assert_eq!(unread.user_by_certificate(&sid_der).unwrap(), None);
         assert_eq!(unread.trusted_cas("ad.example").unwrap(), None);
+    }
+
+    /// [MS-WCCE] 2.2.2.7.7.4, whose extension is the SID that the CA writes for the requester, beside a SAN
+    /// URI of KB5014754 that names another.
+    #[test]
+    fn a_certificate_that_names_two_users_maps_to_no_one() {
+        let alice = "S-1-5-21-1-2-3-1104";
+        let bob = "S-1-5-21-1-2-3-1105";
+        let uri = |sid: &str| {
+            SubjectAlternativeName::new()
+                .uri(&format!("tag:microsoft.com,2022-09-14:sid:{sid}"))
+                .build(&X509Builder::new().unwrap().x509v3_context(None, None))
+                .unwrap()
+        };
+        let claimed = certificate(&[6], true, vec![sid_extension_of(bob), uri(alice)]);
+        let agreed = certificate(&[7], true, vec![sid_extension_of(alice), uri(alice)]);
+        let both = certificate(&[8], true, Vec::new());
+        let serial = alt_security("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>08").unwrap();
+        let mapped = vec![(0, published(&both)), (1, serial)];
+        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &mapped, true);
+        let by = |der: &[u8]| {
+            cache
+                .user_by_certificate(der)
+                .unwrap()
+                .map(|mapped| mapped.user.name)
+        };
+        assert_eq!(by(&claimed), None);
+        assert_eq!(by(&agreed), Some("ad\\alice".into()));
+        assert_eq!(by(&both), None);
     }
 
     #[test]

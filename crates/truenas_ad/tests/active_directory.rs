@@ -3,7 +3,7 @@
 
 //! The locator and the directory against a domain controller that the environment names.
 
-mod common;
+mod join;
 
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -11,13 +11,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use common::wait;
 use truenas_ad::client::{Directory, Locator};
 use truenas_ad::{Account, DcFlags, Group, Sid, control, schema};
 use truenas_dns::client::Resolver;
 use truenas_krb5::kinit_password;
 use truenas_ldap::Scope;
 use truenas_ldap::client::{Found, Ldap, Loop, Query, Url};
+use truenas_testkit::event_loop::wait;
 
 const TEST: &str = "active_directory";
 const CHILD: &str = "TRUENAS_AD_SUITE_CHILD";
@@ -27,6 +27,8 @@ const REQUIRE: &str = "TRUENAS_AD_REQUIRE_AD";
 const PASSED: &str = "passed";
 
 const ADMINISTRATOR: &str = "Administrator";
+
+const MEMBER_PREFIX: &str = "TN";
 
 const ROOT: u32 = 0;
 
@@ -118,15 +120,6 @@ impl Config {
     }
 }
 
-fn required() -> bool {
-    std::env::var_os(REQUIRE).is_some_and(|v| v == "1")
-}
-
-fn skip(why: &str) {
-    assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    truenas_testkit::ignored!(why);
-}
-
 const NAMESPACE: &str = r#"set -e
 mount --make-rprivate /
 mount --bind "$1/hosts" /etc/hosts
@@ -140,7 +133,8 @@ fn active_directory() {
         return;
     }
     let Some(config) = Config::from_env() else {
-        return skip(
+        return truenas_testkit::skip!(
+            REQUIRE,
             "no controller named by TRUENAS_DS_AD_SERVER and \
              TRUENAS_DS_AD_PASSWORD",
         );
@@ -158,7 +152,7 @@ fn active_directory() {
         }
         Some(address) => {
             if fs::metadata("/proc/self").unwrap().uid() != ROOT {
-                return skip("a controller named by its address needs root");
+                return truenas_testkit::skip!(REQUIRE, "a controller named by its address needs root");
             }
             fs::write(
                 t.join("hosts"),
@@ -191,7 +185,7 @@ fn active_directory() {
 fn child() {
     let config = Config::from_env().unwrap();
     let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-    let mut lp = common::new_loop().expect("a loop, which needs io_uring");
+    let mut lp = truenas_testkit::event_loop::new_loop().expect("a loop, which needs io_uring");
     let controller = truenas_testkit::check!("locate", || locate(&mut lp, &config));
     let ldap = truenas_testkit::check!("administrator_binds", || {
         administrator(&mut lp, &config).unwrap_or_else(|err| panic!("binding as the administrator: {err}"))
@@ -199,6 +193,17 @@ fn child() {
     let directory = Directory::new(ldap, &config.base);
     truenas_testkit::check!("read", || read(&mut lp, &config, &controller, &directory));
     truenas_testkit::check!("schema_table", || schema_table(&mut lp, ldap));
+    truenas_testkit::check!("join", || {
+        let dc = join::Dc {
+            server: &config.server,
+            domain: &config.domain,
+            realm: &config.realm,
+            base: &config.base,
+        };
+        join::sweep(&mut lp, &directory, MEMBER_PREFIX);
+        let member = format!("{MEMBER_PREFIX}{}", std::process::id());
+        join::join(&mut lp, &dc, &member, join::Rotation::ByAnAdministrator);
+    });
     fs::write(dir.join(PASSED), b"").unwrap();
 }
 

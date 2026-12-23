@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Logon, Ndr, client_info, logon, pac, sid, upn_dns};
-use truenas_pac::Pac;
+use truenas_pac::{Pac, Signed};
 
 fn corpus() -> Vec<Vec<u8>> {
     let full = logon(&Logon {
@@ -55,6 +55,35 @@ fn every_truncation_and_flip_ends() {
         }
     }
     assert!(decoded > 0 && refused > 0, "{decoded} decoded, {refused} refused");
+}
+
+#[test]
+fn every_truncation_and_flip_of_a_signed_pac_ends() {
+    let mut kdc = vec![0x10, 0, 0, 0];
+    kdc.extend([0x22; 12]);
+    kdc.extend([0x34, 0x12]);
+    let mut server = vec![0x10, 0, 0, 0];
+    server.extend([0x11; 12]);
+    let bytes = pac(&[
+        (0xA, client_info((7 + 11_644_473_600) * 10_000_000, "user")),
+        (0x6, server),
+        (0x7, kdc),
+    ]);
+    assert!(Signed::check(&bytes, "user", 7).is_ok());
+    let (mut checked, mut refused) = (0, 0);
+    let mut tally = |bytes: &[u8]| match Signed::check(bytes, "user", 7) {
+        Ok(_) => checked += 1,
+        Err(_) => refused += 1,
+    };
+    for end in 0..bytes.len() {
+        tally(&bytes[..end]);
+    }
+    for at in 0..bytes.len() {
+        let mut flipped = bytes.clone();
+        flipped[at] ^= 0xff;
+        tally(&flipped);
+    }
+    assert!(checked > 0 && refused > 0, "{checked} checked, {refused} refused");
 }
 
 #[test]

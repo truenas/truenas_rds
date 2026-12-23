@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use truenas_ad::extended_dn::{self, ExtendedDn};
 use truenas_ad::{Sid, schema};
 use truenas_ldap::client::{Entry, Ldap, Loop, Query};
 use truenas_ldap::filter::escape;
@@ -12,8 +13,8 @@ use truenas_ldap::{ResultCode, Scope};
 use truenas_xdr::{FixedOpaque, Strictness, VarOpaqueRef};
 
 use super::{
-    Callback, Fetched, Slot, certificate_keys, dn_key, each_batch, follow_renames, into_mirror, later,
-    mappings, mirrored, number, present, stream, text, texts,
+    Callback, Fetched, Slot, certificate_keys, each_batch, into_mirror, later, mappings, mirrored, number,
+    present, stream, text, texts,
 };
 use crate::config::{Ad, AdSchema, Domain, Idmap, Kind};
 use crate::error::{Error, Result};
@@ -203,7 +204,7 @@ impl Reading {
                         reason: "the naming context has no SID".to_owned(),
                     })
             });
-            match sid {
+            match sid.and_then(|sid| pinned(&self.domain, self.ad(), sid)) {
                 Ok(sid) => self.trusted_cas(lp, sid),
                 Err(error) => self.fail(lp, error),
             }
@@ -335,8 +336,10 @@ impl Reading {
         }
         let base = self.ad().base.clone();
         let filter = changed("(objectClass=group)", self.since);
+        let controls = [extended_dn::control()];
         let query = Query {
             attributes: &attributes,
+            controls: &controls,
             ..Query::new(&base, Scope::Subtree, &filter)
         };
         let Reading {
@@ -614,10 +617,22 @@ pub(super) fn derive(
     context: &[u8],
 ) -> Result<()> {
     let context = decode_context(domain, context)?;
+    staging.claim_domain_sid(&domain.name, &context.domain_sid)?;
     let names = context.names.as_ref();
     each_batch(mirror, &domain.name, Class::Account, |entries| {
         let keys = if domain.certificates {
-            certificate_keys(&entries, "userCertificate", Some("altSecurityIdentities"))
+            certificate_keys(
+                &entries,
+                "userCertificate",
+                Some("altSecurityIdentities"),
+                |entry| {
+                    schema::OBJECT_GUID
+                        .first(entry)
+                        .ok()
+                        .flatten()
+                        .map(|guid| guid_key(&guid))
+                },
+            )
         } else {
             Default::default()
         };
@@ -630,10 +645,24 @@ pub(super) fn derive(
         staging.add_certificates(&mapped)
     })?;
     staging.index_users()?;
-    each_batch(mirror, &domain.name, Class::Group, |mut entries| {
-        follow_renames(mirror, &domain.name, &mut entries, "member")?;
+    each_batch(mirror, &domain.name, Class::Group, |entries| {
         staging.add_groups(&groups(domain, ad, names, &context.domain_sid, entries)?)
     })
+}
+
+fn guid_key(guid: &[u8; 16]) -> String {
+    guid.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn pinned(domain: &Domain, ad: &Ad, sid: Sid) -> Result<Sid> {
+    match &ad.sid {
+        Some(trusted) if *trusted != sid => Err(Error::Mapping {
+            domain: domain.name.clone(),
+            entry: ad.base.clone(),
+            reason: format!("its SID {sid} is not {trusted}, the SID that the trust gives the domain"),
+        }),
+        _ => Ok(sid),
+    }
 }
 
 fn missing(domain: &Domain, what: String) -> Error {
@@ -763,12 +792,19 @@ fn groups(
             None => range.low.checked_add(group.rid),
         };
         let gid = gid.filter(|gid| range.contains(*gid));
-        let members = texts(&group.entry, "member")
-            .iter()
-            .map(|member| Member::Dn(dn_key(member)))
-            .collect();
+        let mut members = Vec::new();
+        for value in texts(&group.entry, "member") {
+            let Some(member) = ExtendedDn::parse(&value) else {
+                return Err(Error::Mapping {
+                    domain: domain.name.clone(),
+                    entry: group.entry.dn.clone(),
+                    reason: format!("its member {value:?} is not an extended DN"),
+                });
+            };
+            members.push(Member::Dn(guid_key(&member.guid)));
+        }
         staged.push(Staged {
-            dn: dn_key(&group.entry.dn),
+            dn: guid_key(&group.guid),
             group: gid.map(|gid| Group {
                 domain: domain.name.clone(),
                 name: winbind_name(&ad.netbios_name, &group.account, ad.default_domain),
@@ -811,7 +847,7 @@ fn accounts(
             .filter(|uid| uid.trim() != "0")
             .and_then(|_| number(&account.entry, "primaryGroupID"));
         found.push(Account {
-            dn: dn_key(&account.entry.dn),
+            dn: guid_key(&account.guid),
             name: winbind_name(&ad.netbios_name, &account.account, ad.default_domain),
             user: user(domain, ad, names, &account, primaries)?,
             member: true,
@@ -910,10 +946,10 @@ fn security_group(group: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Mark, changed, continues, decode_mark, encode_mark, kept_groups};
-    use truenas_ad::Sid;
     use truenas_ldap::client::{Attribute, Entry};
+    use truenas_rds_common::sid::Sid;
 
-    use super::{Attributes, Primaries, primaries_filter, security_group};
+    use super::{Attributes, Primaries, pinned, primaries_filter, security_group};
     use crate::config::{Ad, Config, Domain, Kind};
     use crate::error::{Error, Result};
     use crate::model::{Group, User};
@@ -1036,16 +1072,21 @@ mod tests {
             principal(1103, "Carol", &[]),
             principal(1104, "NAS$", &[("objectClass", "computer")]),
         ];
-        let foreign = "CN=S-1-5-21-9-9-9-1101,CN=ForeignSecurityPrincipals,DC=ad,DC=example";
+        let foreign: Sid = "S-1-5-21-9-9-9-1101".parse().unwrap();
+        let foreign = format!(
+            "<GUID={}>;<SID={}>;CN={foreign},CN=ForeignSecurityPrincipals,DC=ad,DC=example",
+            hex(&[0x99; 16]),
+            hex(&foreign.to_bytes())
+        );
         let ops_members = [
-            &dn("alice"),
-            &dn("Leads").to_uppercase(),
-            &dn("List"),
-            &dn("NAS$"),
+            member(1101, "alice"),
+            member(1202, "Leads").to_uppercase(),
+            member(1203, "List"),
+            member(1104, "NAS$"),
             foreign,
         ];
-        let leads_members = [dn("Bob"), dn("Ops")];
-        let list_members = [dn("Carol")];
+        let leads_members = [member(1102, "Bob"), member(1201, "Ops")];
+        let list_members = [member(1103, "Carol")];
         let groups = vec![
             principal(513, "Domain Users", &[security]),
             with_members(principal(1201, "Ops", &[security]), &ops_members),
@@ -1086,7 +1127,7 @@ mod tests {
         ];
         let groups = vec![
             principal(513, "Domain Users", &[security]),
-            with_members(principal(1201, "Ops", &[security]), &[dn("Dave")]),
+            with_members(principal(1201, "Ops", &[security]), &[member(5000, "Dave")]),
         ];
         let sid = DOMAIN.parse().unwrap();
         let found = entries(&domain, &ad, None, &sid, accounts, groups).unwrap();
@@ -1130,6 +1171,75 @@ mod tests {
             values: members.iter().map(|dn| dn.as_ref().as_bytes().to_vec()).collect(),
         });
         entry
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// [MS-ADTS] 3.1.1.3.4.1.5, the extended DN of the principal that `principal` makes of `rid`.
+    fn member(rid: u32, account: &str) -> String {
+        let sid: Sid = format!("{DOMAIN}-{rid}").parse().unwrap();
+        format!(
+            "<GUID={}>;<SID={}>;{}",
+            hex(&rid.to_le_bytes().repeat(4)),
+            hex(&sid.to_bytes()),
+            dn(account)
+        )
+    }
+
+    /// [MS-ADTS] 3.1.1.3.4.1.5, whose extended DN names a member by its GUID, which a rename or a move
+    /// keeps, while its DN may be another entry's by the time the group is read again.
+    #[test]
+    fn a_member_is_its_guid_whatever_its_dn() {
+        let (domain, ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let security = ("groupType", "-2147483646");
+        let mut moved = principal(1101, "Alice", &[]);
+        moved.dn = dn("Alice Moved");
+        let mut reused = principal(1102, "Mallory", &[]);
+        reused.dn = dn("Alice");
+        let groups = vec![
+            principal(513, "Domain Users", &[security]),
+            with_members(principal(1201, "Ops", &[security]), &[member(1101, "Alice")]),
+        ];
+        let sid = DOMAIN.parse().unwrap();
+        let found = entries(&domain, &ad, None, &sid, vec![moved, reused], groups).unwrap();
+        let ops = found.groups.iter().find(|group| group.name == "AD\\ops").unwrap();
+        assert_eq!(ops.members, ["AD\\alice"]);
+    }
+
+    #[test]
+    fn a_member_without_its_guid_is_refused() {
+        let (domain, ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let security = ("groupType", "-2147483646");
+        let groups = vec![with_members(principal(1201, "Ops", &[security]), &[dn("Alice")])];
+        let sid = DOMAIN.parse().unwrap();
+        let (entry, reason) = refused(entries(&domain, &ad, None, &sid, Vec::new(), groups));
+        assert_eq!(entry, dn("Ops"));
+        assert!(reason.contains("extended DN"), "{reason}");
+    }
+
+    #[test]
+    fn a_domain_sid_is_the_one_that_its_trust_gives_and_one_domain_s_alone() {
+        let (domain, mut ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let sid: Sid = DOMAIN.parse().unwrap();
+        let builtin: Sid = "S-1-5-32".parse().unwrap();
+        assert_eq!(pinned(&domain, &ad, builtin.clone()).unwrap(), builtin);
+        ad.sid = Some(sid.clone());
+        assert_eq!(pinned(&domain, &ad, sid.clone()).unwrap(), sid);
+        assert!(matches!(
+            pinned(&domain, &ad, builtin),
+            Err(Error::Mapping { .. })
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut staging = Staging::begin(dir.path()).unwrap();
+        staging.claim_domain_sid("ad.example", &sid).unwrap();
+        assert!(matches!(
+            staging.claim_domain_sid("brook.example", &sid),
+            Err(Error::Mapping { .. })
+        ));
+        staging.prepare().unwrap();
+        staging.claim_domain_sid("brook.example", &sid).unwrap();
     }
 
     fn refused(found: Result<Entries>) -> (String, String) {

@@ -3,12 +3,12 @@
 //! [MS-ADTS] 6.3 and [MS-DTYP] 2.4.2.
 
 use std::net::Ipv4Addr;
-use std::str::FromStr;
+use truenas_testkit::xorshift;
 
 use truenas_ad::ping::{
     self, LOGON_SAM_LOGON_RESPONSE_EX, NT_VERSION_5EX, NT_VERSION_5EX_WITH_IP, NT_VERSION_WITH_CLOSEST_SITE,
 };
-use truenas_ad::{DcFlags, Error, Netlogon, Ping, Sid};
+use truenas_ad::{DcFlags, Error, Netlogon, Ping};
 
 const ID_AT: usize = 6;
 
@@ -36,9 +36,6 @@ const LONG_FORM: u8 = 0x80;
 /// RFC 4511 §4.1.9.
 const SUCCESS: u8 = 0;
 const OPERATIONS_ERROR: u8 = 1;
-
-/// [MS-DTYP] 2.4.2.2.
-const LONGEST_SID: usize = 1 + 1 + 6 + 15 * 4;
 
 const SEED: u32 = 0x9e37_79b9;
 const ROUNDS: usize = 3000;
@@ -335,66 +332,6 @@ fn the_value_in_a_reply() {
     ));
 }
 
-/// [MS-DTYP] 2.4.2.2 and 2.4.2.1.
-#[test]
-fn sids() {
-    let bytes = [
-        1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0x50, 0x04, 0, 0,
-    ];
-    let sid = Sid::from_bytes(&bytes).unwrap();
-    assert_eq!(sid.to_string(), "S-1-5-21-1-2-3-1104");
-    assert_eq!(sid.to_bytes(), bytes);
-    assert_eq!(sid.rid(), Some(1104));
-    assert_eq!(sid.domain().unwrap().to_string(), "S-1-5-21-1-2-3");
-    assert_eq!(Sid::from_str("S-1-5-21-1-2-3-1104").unwrap(), sid);
-
-    // The authority 00 01 00 00 00 00 is 2^32.
-    let wide = Sid::from_bytes(&[1, 1, 0, 1, 0, 0, 0, 0, 7, 0, 0, 0]).unwrap();
-    assert_eq!(wide.to_string(), "S-1-0x000100000000-7");
-    assert_eq!(Sid::from_str("S-1-0x000100000000-7").unwrap(), wide);
-
-    for bad in [
-        &[2, 0, 0, 0, 0, 0, 0, 5][..],
-        &[1, 16, 0, 0, 0, 0, 0, 5],
-        &[1, 1, 0, 0, 0, 0, 0, 5, 1, 0, 0],
-        &[1],
-    ] {
-        assert!(
-            matches!(Sid::from_bytes(bad), Err(Error::Malformed(_))),
-            "{bad:?}"
-        );
-    }
-    for bad in ["S-2-5", "S-1-x", "S-1-5-4294967296", "S-1-0x1000000000000"] {
-        assert!(Sid::from_str(bad).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn changed_sids() {
-    let mut longest = vec![1, 15, 0, 0, 0, 0, 0, 5];
-    for subauthority in 1..=15u32 {
-        longest.extend_from_slice(&subauthority.to_le_bytes());
-    }
-    assert_eq!(longest.len(), LONGEST_SID);
-    for end in 0..longest.len() {
-        assert!(Sid::from_bytes(&longest[..end]).is_err(), "cut at {end}");
-    }
-    let mut decoded = 0;
-    for at in 0..longest.len() {
-        let mut bytes = longest.clone();
-        for value in 0..=u8::MAX {
-            bytes[at] = value;
-            if let Ok(sid) = Sid::from_bytes(&bytes) {
-                assert_eq!(sid.to_bytes(), bytes);
-                assert_eq!(Sid::from_str(&sid.to_string()).unwrap(), sid);
-                decoded += 1;
-            }
-        }
-    }
-    let values = usize::from(u8::MAX) + 1;
-    assert_eq!(decoded, (LONGEST_SID - 2) * values + 2);
-}
-
 #[test]
 fn nothing_panics() {
     let reply = netlogon_bytes(&[]);
@@ -432,11 +369,4 @@ fn nothing_panics() {
             let _ = Netlogon::decode(&value, NT_VERSION_5EX);
         }
     }
-}
-
-fn xorshift(state: &mut u32) -> u32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 17;
-    *state ^= *state << 5;
-    *state
 }

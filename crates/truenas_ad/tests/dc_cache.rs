@@ -65,12 +65,11 @@ fn open() -> (TempDir, Cache, DcCache) {
 fn the_layout_of_an_answer_of_the_locator() {
     let (_dir, cache, dcs) = open();
     assert!(dcs.store_located(DOMAIN, &dc(address(1)), at(T)).unwrap());
-    let mut expected = vec![1, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
+    let mut expected = vec![2, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
     expected.extend(reply());
     let table = cache.table(LOCATED_TABLE).unwrap();
-    for key in [&b"dns:ad.test"[..], b"netbios:ADTEST"] {
-        assert_eq!(table.get(key, at(T)).unwrap(), Some(expected.clone()), "{key:?}");
-    }
+    assert_eq!(table.get(b"dns:ad.test", at(T)).unwrap(), Some(expected));
+    assert_eq!(table.get(b"netbios:ADTEST", at(T)).unwrap(), None);
 }
 
 /// The layout in the module doc of `cache`.
@@ -84,7 +83,7 @@ fn the_layout_of_an_affinity() {
         2,
     ));
     dcs.set_affinity(DOMAIN, v6, at(T)).unwrap();
-    let mut expected = vec![1, 6, 0xfe, 0x80];
+    let mut expected = vec![2, 6, 0xfe, 0x80];
     expected.extend_from_slice(&[0; 13]);
     expected.extend_from_slice(&[1, 0x01, 0x85, 0, 0, 0, 2]);
     let table = cache.table(AFFINITY_TABLE).unwrap();
@@ -92,16 +91,22 @@ fn the_layout_of_an_affinity() {
     assert_eq!(dcs.first(DOMAIN, at(T)).unwrap(), [v6]);
 }
 
+/// [MS-ADTS] 6.3.3.2, where a DC answers for the domain that the ping names.
 #[test]
-fn an_answer_is_found_under_either_name() {
+fn an_answer_is_kept_only_for_the_domain_that_it_names() {
     let (_dir, _cache, dcs) = open();
     assert_eq!(LOCATED, Duration::from_secs(15 * 60));
-    dcs.store_located("alias.test", &dc(address(1)), at(T)).unwrap();
-    for name in ["alias.test", "AD.Test.", "adtest", "ADTEST"] {
+    assert!(!dcs.store_located("other.test", &dc(address(1)), at(T)).unwrap());
+    for name in ["other.test", DOMAIN, "ADTEST"] {
+        assert_eq!(dcs.located(name, at(T)).unwrap(), None, "{name}");
+    }
+    assert_eq!(dcs.first("other.test", at(T)).unwrap(), []);
+    assert!(dcs.store_located("AD.Test.", &dc(address(1)), at(T)).unwrap());
+    for name in [DOMAIN, "AD.TEST", "ad.test."] {
         let found = dcs.located(name, at(T + 899)).unwrap();
         assert_eq!(found, Some(dc(address(1))), "{name}");
     }
-    assert_eq!(dcs.located("other.test", at(T)).unwrap(), None);
+    assert_eq!(dcs.located("ADTEST", at(T)).unwrap(), None);
     assert_eq!(dcs.located(DOMAIN, at(T + 900)).unwrap(), None);
 }
 
@@ -148,7 +153,7 @@ fn a_dc_that_did_not_answer_is_forgotten() {
     dcs.set_affinity(DOMAIN, address(2), at(T)).unwrap();
     dcs.forget(DOMAIN, address(1), at(T)).unwrap();
     assert_eq!(dcs.first(DOMAIN, at(T)).unwrap(), [address(2)]);
-    assert_eq!(dcs.located("ADTEST", at(T)).unwrap(), None);
+    assert_eq!(dcs.located(DOMAIN, at(T)).unwrap(), None);
     dcs.forget(DOMAIN, address(9), at(T)).unwrap();
     assert_eq!(dcs.first(DOMAIN, at(T)).unwrap(), [address(2)]);
 }
@@ -159,14 +164,16 @@ fn an_entry_of_another_layout_does_not_count() {
     let located = cache.table(LOCATED_TABLE).unwrap();
     let affinity = cache.table(AFFINITY_TABLE).unwrap();
     let lifetime = Duration::from_secs(60);
-    let mut answer = vec![2, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
-    answer.extend(reply());
-    located.put(b"dns:ad.test", &answer, at(T), lifetime).unwrap();
-    assert_eq!(dcs.located(DOMAIN, at(T)).unwrap(), None);
+    for version in [1, 3] {
+        let mut answer = vec![version, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
+        answer.extend(reply());
+        located.put(b"dns:ad.test", &answer, at(T), lifetime).unwrap();
+        assert_eq!(dcs.located(DOMAIN, at(T)).unwrap(), None, "{version}");
+    }
     for bytes in [
-        &[1, 4, 192, 0, 2, 2, 0x01, 0x85, 0][..],
-        &[1, 5, 192, 0, 2, 2, 0x01, 0x85],
-        &[2, 4, 192, 0, 2, 2, 0x01, 0x85],
+        &[2, 4, 192, 0, 2, 2, 0x01, 0x85, 0][..],
+        &[2, 5, 192, 0, 2, 2, 0x01, 0x85],
+        &[1, 4, 192, 0, 2, 2, 0x01, 0x85],
     ] {
         affinity.put(b"used:ad.test", bytes, at(T), lifetime).unwrap();
         assert_eq!(dcs.first(DOMAIN, at(T)).unwrap(), [], "{bytes:?}");
@@ -174,7 +181,7 @@ fn an_entry_of_another_layout_does_not_count() {
     affinity
         .put(
             b"used:ad.test",
-            &[1, 4, 192, 0, 2, 2, 0x01, 0x85],
+            &[2, 4, 192, 0, 2, 2, 0x01, 0x85],
             at(T),
             lifetime,
         )

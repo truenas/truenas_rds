@@ -86,6 +86,22 @@ fn krb5_principal_canonicalizes_and_exports() {
     });
 }
 
+/// RFC 6680 §7.8, an exported name in the composite form, which carries the name's attributes with their
+/// authenticated flags.
+#[test]
+fn a_composite_export_name_is_refused() {
+    hermetic("a_composite_export_name_is_refused", || {
+        let name = Name::import("user@EXAMPLE.TEST", &Oid::nt_krb5_principal()).unwrap();
+        let mut composite = name.canonicalize(&Oid::krb5()).unwrap().export().unwrap();
+        // TOK_ID 04 02.
+        composite[1] = 0x02;
+        // The length of the attributes, then a count of none.
+        composite.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0]);
+        let err = Name::import(&composite, &Oid::nt_export_name()).unwrap_err();
+        assert_eq!(err.routine(), Some(RoutineError::BAD_NAME), "{err}");
+    });
+}
+
 #[test]
 fn localname_maps_the_default_realm_and_refuses_a_foreign_one() {
     hermetic(

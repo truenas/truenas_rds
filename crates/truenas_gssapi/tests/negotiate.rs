@@ -5,19 +5,17 @@
 
 #![allow(unsafe_code)]
 
-use std::io::Write;
 use std::os::raw::c_int;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 use truenas_gssapi::{
     Acceptor, AcceptorCred, Context, ContextFlags, Initiator, InitiatorCred, Name, Oid, OwningAcceptor,
     RoutineError, Step, Supplementary,
 };
+use truenas_testkit::kdc::{Realm, Tools};
 
 const CHILD: &str = "TRUENAS_GSSAPI_KDC_CHILD";
 const REQUIRE: &str = "TRUENAS_GSSAPI_REQUIRE_KDC";
-const REALM: &str = "EXAMPLE.TEST";
 const HOST: &str = "nas.example.test";
 const NO_PAC: &str = "nopac.example.test";
 const USER_PW: &str = "the user password";
@@ -36,9 +34,18 @@ fn negotiate_end_to_end() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let realm = Realm::build(&tools, dir.path());
-    let _kdc = realm.start_kdc(&tools);
-    realm.await_ready(&tools);
+    let realm = Realm::build(&tools, dir.path(), None);
+    let svc_keytab = realm.dir.join("svc.keytab");
+    for query in [
+        format!("addprinc -pw \"{USER_PW}\" user"),
+        format!("addprinc -randkey HTTP/{HOST}"),
+        format!("ktadd -k {} HTTP/{HOST}", svc_keytab.display()),
+        format!("addprinc -randkey +no_auth_data_required HTTP/{NO_PAC}"),
+        format!("ktadd -k {} HTTP/{NO_PAC}", svc_keytab.display()),
+    ] {
+        realm.kadmin(&query);
+    }
+    let _kdc = realm.start_kdc();
 
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -50,7 +57,7 @@ fn negotiate_end_to_end() {
         .env(CHILD, "1")
         .env("KRB5_CONFIG", &realm.krb5_conf)
         .env("KRB5CCNAME", format!("FILE:{}", realm.dir.join("cc").display()))
-        .env("TRUENAS_GSSAPI_TEST_KT", &realm.svc_keytab)
+        .env("TRUENAS_GSSAPI_TEST_KT", &svc_keytab)
         .env_remove("KRB5_KTNAME")
         .status()
         .unwrap();
@@ -118,6 +125,33 @@ fn child() {
 
     truenas_testkit::check!("initiators", || initiator_exchanges(&kt));
     truenas_testkit::check!("pac", || pac_of_the_ticket(&kt));
+    truenas_testkit::check!("impersonation", || impersonation(&kt));
+}
+
+/// [MS-SFU] 1.3.1 and 3.2.5.1.2, the service's ticket to itself in the user's name, which names the user and
+/// carries the user's PAC.
+fn impersonation(keytab: &str) {
+    let principal = format!("HTTP/{HOST}");
+    let _service = truenas_krb5::kinit_keytab(
+        &principal,
+        Some(&format!("FILE:{keytab}")),
+        Some("MEMORY:impersonator"),
+    )
+    .expect("the service's own ticket");
+    let own = InitiatorCred::from_ccache("MEMORY:impersonator").unwrap();
+    let user = Name::import("user@EXAMPLE.TEST", &Oid::nt_krb5_principal()).unwrap();
+    let acting = own.impersonate(&user).unwrap();
+    let cred = AcceptorCred::from_keytab(&format!("FILE:{keytab}"), None).expect("acquire acceptor cred");
+    let mut initiator = Initiator::new(service(), &Oid::krb5()).with_credential(acting);
+    let mut acceptor = Acceptor::new(&cred);
+    exchange(&mut initiator, &mut acceptor).expect("exchange");
+    let display = acceptor.source_name().unwrap().display().unwrap();
+    assert_eq!(display, "user@EXAMPLE.TEST");
+    let pac = acceptor.source_pac().unwrap().expect("a PAC in the ticket");
+    assert_eq!(
+        truenas_pac::Pac::decode(&pac).unwrap().client().unwrap().name,
+        "user"
+    );
 }
 
 fn pac_of_the_ticket(keytab: &str) {
@@ -232,6 +266,13 @@ fn initiator_exchanges(keytab: &str) {
     acceptor.set_channel_bindings(bound);
     exchange(&mut initiator, &mut acceptor).expect("matching bindings");
     assert!(acceptor.is_established());
+    assert!(acceptor.flags().contains(ContextFlags::CHANNEL_BOUND));
+    let mut initiator = Initiator::new(service(), &Oid::krb5());
+    let mut acceptor = Acceptor::new(&cred);
+    acceptor.set_channel_bindings(bound);
+    let err = exchange(&mut initiator, &mut acceptor).unwrap_err();
+    assert_eq!(err.routine(), Some(RoutineError::BAD_BINDINGS), "{err}");
+    assert!(!acceptor.is_established() && acceptor.source_name().is_none());
     let mut initiator = Initiator::new(service(), &Oid::krb5()).with_channel_bindings(bound);
     let mut acceptor = Acceptor::new(&cred);
     acceptor.set_channel_bindings(b"tls-server-end-point:\x09");
@@ -795,179 +836,5 @@ impl RawInitiator {
                 gss::gss_release_cred(&mut minor, &mut self.cred);
             }
         }
-    }
-}
-
-struct Tools {
-    kdb5_util: PathBuf,
-    kadmin_local: PathBuf,
-    krb5kdc: PathBuf,
-    kinit: PathBuf,
-}
-
-impl Tools {
-    fn find() -> Option<Tools> {
-        fn locate(name: &str) -> Option<PathBuf> {
-            let dirs = std::env::var("PATH").unwrap_or_default();
-            for dir in dirs
-                .split(':')
-                .chain(["/usr/sbin", "/sbin"])
-                .filter(|d| !d.is_empty())
-            {
-                let candidate = Path::new(dir).join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            None
-        }
-        Some(Tools {
-            kdb5_util: locate("kdb5_util")?,
-            kadmin_local: locate("kadmin.local")?,
-            krb5kdc: locate("krb5kdc")?,
-            kinit: locate("kinit")?,
-        })
-    }
-}
-
-struct Realm {
-    dir: PathBuf,
-    krb5_conf: PathBuf,
-    kdc_conf: PathBuf,
-    svc_keytab: PathBuf,
-}
-
-impl Realm {
-    fn build(tools: &Tools, dir: &Path) -> Realm {
-        let port = {
-            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            sock.local_addr().unwrap().port()
-        };
-        let krb5_conf = dir.join("krb5.conf");
-        std::fs::write(
-            &krb5_conf,
-            format!(
-                "[libdefaults]\n\
-                 \x20   default_realm = {REALM}\n\
-                 \x20   dns_lookup_realm = false\n\
-                 \x20   dns_lookup_kdc = false\n\
-                 \x20   rdns = false\n\
-                 \x20   udp_preference_limit = 1\n\
-                 [realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       kdc = 127.0.0.1:{port}\n\
-                 \x20   }}\n\
-                 [domain_realm]\n\
-                 \x20   .example.test = {REALM}\n\
-                 \x20   {HOST} = {REALM}\n"
-            ),
-        )
-        .unwrap();
-        let kdc_conf = dir.join("kdc.conf");
-        std::fs::write(
-            &kdc_conf,
-            format!(
-                "[realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       database_name = {dir}/principal\n\
-                 \x20       key_stash_file = {dir}/stash\n\
-                 \x20       acl_file = {dir}/kadm5.acl\n\
-                 \x20       kdc_ports = {port}\n\
-                 \x20       kdc_tcp_ports = {port}\n\
-                 \x20   }}\n\
-                 [logging]\n\
-                 \x20   kdc = FILE:{dir}/kdc.log\n",
-                dir = dir.display()
-            ),
-        )
-        .unwrap();
-        std::fs::write(dir.join("kadm5.acl"), "*/admin@EXAMPLE.TEST *\n").unwrap();
-
-        let realm = Realm {
-            dir: dir.to_path_buf(),
-            krb5_conf,
-            kdc_conf,
-            svc_keytab: dir.join("svc.keytab"),
-        };
-        realm.run(
-            &tools.kdb5_util,
-            &["-r", REALM, "create", "-s", "-P", "master key password"],
-        );
-        for query in [
-            format!("addprinc -pw \"{USER_PW}\" user"),
-            format!("addprinc -randkey HTTP/{HOST}"),
-            format!("ktadd -k {} HTTP/{HOST}", realm.svc_keytab.display()),
-            format!("addprinc -randkey +no_auth_data_required HTTP/{NO_PAC}"),
-            format!("ktadd -k {} HTTP/{NO_PAC}", realm.svc_keytab.display()),
-        ] {
-            realm.run(&tools.kadmin_local, &["-r", REALM, "-q", &query]);
-        }
-        realm
-    }
-
-    fn run(&self, tool: &Path, args: &[&str]) {
-        let output = Command::new(tool)
-            .args(args)
-            .env("KRB5_CONFIG", &self.krb5_conf)
-            .env("KRB5_KDC_PROFILE", &self.kdc_conf)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{} {:?} failed:\n{}{}",
-            tool.display(),
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
-    fn start_kdc(&self, tools: &Tools) -> KdcGuard {
-        let child = Command::new(&tools.krb5kdc)
-            .args(["-r", REALM, "-n"])
-            .env("KRB5_CONFIG", &self.krb5_conf)
-            .env("KRB5_KDC_PROFILE", &self.kdc_conf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        KdcGuard { child }
-    }
-
-    fn await_ready(&self, tools: &Tools) {
-        let scratch = self.dir.join("cc-ready");
-        for attempt in 0.. {
-            let mut child = Command::new(&tools.kinit)
-                .args(["-c", &format!("FILE:{}", scratch.display()), "user"])
-                .env("KRB5_CONFIG", &self.krb5_conf)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(USER_PW.as_bytes()).unwrap();
-            if child.wait().unwrap().success() {
-                return;
-            }
-            assert!(attempt < 100, "KDC never became ready; log:\n{}", self.kdc_log());
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    fn kdc_log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("kdc.log")).unwrap_or_default()
-    }
-}
-
-struct KdcGuard {
-    child: Child,
-}
-
-impl Drop for KdcGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

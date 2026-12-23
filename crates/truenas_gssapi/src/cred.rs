@@ -8,6 +8,7 @@ use crate::error::{Result, check};
 use crate::ffi;
 use crate::name::Name;
 use crate::oid::Oid;
+use crate::pac::Keytab;
 use crate::util::cstring;
 
 /// The identity from a key table that tokens are accepted against.
@@ -17,6 +18,7 @@ use crate::util::cstring;
 /// offers.
 pub struct AcceptorCred {
     raw: ffi::gss_cred_id_t,
+    keytab: Keytab,
 }
 
 // SAFETY: an acquired credential is read-only, so it may move between threads.
@@ -28,23 +30,31 @@ impl AcceptorCred {
     /// acceptor principal (`None` accepts for any principal the table
     /// holds keys for).
     pub fn acquire(principal: Option<&Name>) -> Result<AcceptorCred> {
-        acquire_with(principal, ffi::GSS_C_ACCEPT, None).map(|raw| AcceptorCred { raw })
+        acquire_with(principal, ffi::GSS_C_ACCEPT, None).map(|raw| AcceptorCred {
+            raw,
+            keytab: Keytab::Default,
+        })
     }
 
     /// Acquire from an explicit key table, by the same name syntax
     /// `krb5.conf` uses (`FILE:/path`, or a bare path), optionally for
     /// one acceptor principal.
     pub fn from_keytab(keytab: &str, principal: Option<&Name>) -> Result<AcceptorCred> {
+        let named = Keytab::Named(cstring(keytab, "keytab name")?);
         acquire_with(
             principal,
             ffi::GSS_C_ACCEPT,
             Some((c"keytab", keytab, "keytab name")),
         )
-        .map(|raw| AcceptorCred { raw })
+        .map(|raw| AcceptorCred { raw, keytab: named })
     }
 
     pub(crate) fn raw(&self) -> ffi::gss_cred_id_t {
         self.raw
+    }
+
+    pub(crate) fn keytab(&self) -> &Keytab {
+        &self.keytab
     }
 }
 
@@ -78,6 +88,34 @@ impl InitiatorCred {
             Some((c"ccache", ccache, "credential cache name")),
         )
         .map(|raw| InitiatorCred { raw })
+    }
+
+    /// A credential that acts as `user` through this one, by Kerberos
+    /// S4U2self and S4U2proxy ([MS-SFU] 1.3), which the library makes as the
+    /// credential is used. A target's ticket names `user`, and the KDC
+    /// decides whether this credential's principal may delegate to it.
+    pub fn impersonate(&self, user: &Name) -> Result<InitiatorCred> {
+        let mut raw: ffi::gss_cred_id_t = std::ptr::null_mut();
+        let mut minor: ffi::OM_uint32 = 0;
+        // SAFETY: a live credential and a live name that the library only
+        // reads, a null mechanism set that asks for every mechanism, and
+        // optional outputs left null. The returned value owns the out
+        // credential.
+        let major = unsafe {
+            ffi::gss_acquire_cred_impersonate_name(
+                &mut minor,
+                self.raw,
+                user.raw(),
+                ffi::GSS_C_INDEFINITE,
+                std::ptr::null_mut(),
+                ffi::GSS_C_INITIATE,
+                &mut raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        check(major, minor, None)?;
+        Ok(InitiatorCred { raw })
     }
 
     /// Offer SPNEGO no mechanism but `mechs`, in their order, as

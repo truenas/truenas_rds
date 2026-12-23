@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: MIT
 
+use crate::Sid;
 use crate::error::Result;
 use crate::ndr::Reader;
-use crate::sid::Sid;
 use crate::{GroupAttributes, Origin, TokenSid};
 
 const EXTRA_SIDS: u32 = 0x20;
@@ -208,5 +208,8 @@ fn rpc_sid(r: &mut Reader<'_>) -> Result<Sid> {
     for _ in 0..count {
         subs.push(r.u32()?);
     }
-    Ok(Sid::from_parts(authority, subs))
+    let mut wide = [0; 8];
+    wide[2..].copy_from_slice(&authority);
+    Ok(Sid::new(u64::from_be_bytes(wide), &subs)
+        .expect("an authority of six bytes and at most 15 sub-authorities"))
 }

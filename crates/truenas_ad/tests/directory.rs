@@ -335,7 +335,7 @@ fn forest_trust_information_refused() {
     let short_sid = domain_record(0, &DOMAIN_SID[..23], b"a.test", b"A");
     malformed(
         &[&[1, 0, 0, 0, 1, 0, 0, 0][..], &short_sid].concat(),
-        "a SID of the wrong length",
+        "a SID whose length is not that of its sub-authorities",
     );
 }
 

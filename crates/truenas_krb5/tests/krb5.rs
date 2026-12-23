@@ -301,6 +301,7 @@ fn lifetimes_the_library_cannot_take() {
         ] {
             let options = InitOptions {
                 lifetime: Some(lifetime),
+                ..InitOptions::default()
             };
             let err = kinit_password_with("user", "pw", Some("MEMORY:x"), &options).unwrap_err();
             assert_eq!(err.code(), libc::EINVAL, "{lifetime:?}: {err}");
@@ -564,4 +565,69 @@ mod raw {
             krb5_free_context(ctx);
         }
     }
+}
+
+#[test]
+fn rotation_keeps_the_previous_version() {
+    hermetic("rotation_keeps_the_previous_version", || {
+        let dir = tempfile::tempdir().unwrap();
+        let kt = Keytab::open(&format!("FILE:{}", dir.path().join("rotated.keytab").display())).unwrap();
+        let salt = b"EXAMPLE.TESThostnas1.example.test";
+        let principals = ["NAS1$@EXAMPLE.TEST", "host/nas1.example.test@EXAMPLE.TEST"];
+        let enctypes = [
+            EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+            EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96,
+        ];
+        let salted = |password: &'static str| KeySpec::Salted {
+            password,
+            salt,
+            iterations: None,
+        };
+        kt.rotate(&principals, &enctypes, 2, salted("two")).unwrap();
+        kt.add_entry("other@EXAMPLE.TEST", enctypes[0], 1, KeySpec::Password("x"))
+            .unwrap();
+        kt.rotate(&principals, &enctypes, 3, salted("three")).unwrap();
+        kt.rotate(&principals, &enctypes, 4, salted("four")).unwrap();
+        kt.rotate(&principals, &enctypes, 4, salted("four again"))
+            .unwrap();
+        let mut held: Vec<(String, u32, i32, Vec<u8>)> = kt
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = format!(
+                    "{}@{}",
+                    entry.principal.components.join("/"),
+                    entry.principal.realm
+                );
+                (name, entry.vno, entry.key.enctype, entry.key.contents.clone())
+            })
+            .collect();
+        held.sort();
+        let key = |enctype: EncType, password: &str| {
+            string_to_key(enctype, password, salt, None)
+                .unwrap()
+                .contents
+                .clone()
+        };
+        let mut expected = vec![(
+            "other@EXAMPLE.TEST".to_owned(),
+            1,
+            enctypes[0].raw(),
+            held.iter()
+                .find(|row| row.0 == "other@EXAMPLE.TEST")
+                .unwrap()
+                .3
+                .clone(),
+        )];
+        for principal in principals {
+            for (vno, password) in [(3, "three"), (4, "four again")] {
+                for enctype in enctypes {
+                    expected.push((principal.to_owned(), vno, enctype.raw(), key(enctype, password)));
+                }
+            }
+        }
+        expected.sort();
+        assert_eq!(held, expected);
+    });
 }

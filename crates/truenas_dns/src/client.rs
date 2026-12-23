@@ -28,7 +28,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use truenas_ros::Errno;
-use truenas_ros::net::client::{ClientLoop, Message, SockId, TimerId};
-use truenas_ros::net::{CloseReason, ConnId, ConnectOpts, Framing, ServerAddr};
+use truenas_ros::net::client::{Message, SockId, TimerId};
+use truenas_ros::net::{CloseReason, ConnId, ConnectOpts, Framing};
 
 use crate::answer::{Answer, HostAnswers, Target, answer};
 #[cfg(feature = "cache")]
@@ -51,29 +51,14 @@ use crate::message::{RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
 use crate::resolution::{Next, Resolution};
 use crate::walk::{Config, Reply, Step, Walk};
 
-/// The framer of one of a [`Loop`]'s connections.
-pub type Framer = Box<dyn FnMut(&[u8]) -> Framing>;
-
-/// The framer of a [`Loop`]'s client, which asks the connection's own.
-pub type Frames = fn(&[u8], &mut Framer) -> Framing;
-
-/// A loop of `truenas_ros`'s io_uring client whose connections each bring their own framer.
-pub type Loop = ClientLoop<Framer, Frames>;
-
-/// The framer of a [`Loop`]'s client, which asks the connection's own.
-pub fn frames(buf: &[u8], framer: &mut Framer) -> Framing {
-    framer(buf)
-}
+pub use truenas_rds_common::event_loop::{Framer, Frames, Loop, frames};
+use truenas_rds_common::event_loop::{later, random, tcp};
 
 type Callback<T> = Box<dyn FnOnce(&mut Loop, Result<T>)>;
 
 const RETRY: Duration = Duration::from_millis(5);
 
 const IDLE: Duration = Duration::from_secs(5);
-
-const RANDOM_CHUNK: usize = 4096;
-
-const URANDOM: &str = "/dev/urandom";
 
 const IF_INET6: &str = "/proc/net/if_inet6";
 
@@ -239,7 +224,7 @@ impl Resolver {
     ) {
         self.resolve(lp, name, TYPE_SRV, move |lp, answer| {
             let targets = match answer {
-                Ok(answer) => answer.targets(&mut |bound| Ok(u32::from_le_bytes(random(lp)?) % bound)),
+                Ok(answer) => answer.targets(&mut |bound| Ok(u32::from_le_bytes(random::<4>(lp)?) % bound)),
                 Err(Error::NxDomain { .. } | Error::NoAnswer { .. }) => Ok(Vec::new()),
                 Err(err) => Err(err),
             };
@@ -296,9 +281,9 @@ impl Resolver {
     }
 
     fn walk(&self, lp: &mut Loop, name: &str, qtype: u16, done: Callback<Reply>) {
-        let id = match random(lp) {
-            Ok(bytes) => u16::from_le_bytes([bytes[0], bytes[1]]),
-            Err(err) => return later(lp, done, Err(err)),
+        let id = match random::<2>(lp) {
+            Ok(bytes) => u16::from_le_bytes(bytes),
+            Err(err) => return later(lp, done, Err(err.into())),
         };
         let rotated;
         let config = if self.settings.rotate && !self.settings.config.nameservers.is_empty() {
@@ -524,7 +509,6 @@ type Query = Rc<RefCell<Running>>;
 
 #[derive(Default)]
 struct State {
-    random: Vec<u8>,
     rotation: usize,
     reserved: usize,
     admitting: VecDeque<Query>,
@@ -557,28 +541,6 @@ fn state(lp: &mut Loop) -> &mut State {
 
 fn budget(lp: &Loop) -> usize {
     (lp.config().udp_sockets as usize / 2).max(1)
-}
-
-fn later<T: 'static>(lp: &mut Loop, done: Callback<T>, outcome: Result<T>) {
-    lp.timer(Duration::ZERO, move |lp| done(lp, outcome));
-}
-
-fn random(lp: &mut Loop) -> Result<[u8; 4]> {
-    let held = state(lp);
-    if held.random.len() < 4 {
-        let mut chunk = vec![0; RANDOM_CHUNK];
-        fs::File::open(URANDOM)?.read_exact(&mut chunk)?;
-        held.random = chunk;
-    }
-    let at = held.random.len() - 4;
-    let bytes = [
-        held.random[at],
-        held.random[at + 1],
-        held.random[at + 2],
-        held.random[at + 3],
-    ];
-    held.random.truncate(at);
-    Ok(bytes)
 }
 
 fn hosts(lp: &mut Loop, path: &Path) -> io::Result<Rc<Hosts>> {
@@ -778,10 +740,7 @@ fn ask_tcp(lp: &mut Loop, query: &Query, at: usize) -> io::Result<()> {
         flush(lp, server);
         return Ok(());
     }
-    let addr = match server {
-        SocketAddr::V4(v4) => ServerAddr::Tcp(v4),
-        SocketAddr::V6(v6) => ServerAddr::Tcp6(v6),
-    };
+    let addr = tcp(server);
     let framer: Framer = Box::new(tcp_frame);
     let conn = lp.connect(addr, ConnectOpts::default(), framer, move |lp, result| {
         link_up(lp, server, result)
@@ -1035,7 +994,7 @@ fn fail_tcp(lp: &mut Loop, query: &Query, at: usize, err: io::Error) {
     drive(lp, query);
 }
 
-fn tcp_frame(buf: &[u8]) -> Framing {
+pub(crate) fn tcp_frame(buf: &[u8]) -> Framing {
     match buf {
         [] => Framing::Need(2),
         [_] => Framing::NeedInMessage(1),

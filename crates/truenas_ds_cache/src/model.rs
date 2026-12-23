@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use truenas_ad::Sid;
+use truenas_rds_common::sid::Sid;
 
 use crate::error::Error;
 

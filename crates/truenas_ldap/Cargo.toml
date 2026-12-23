@@ -20,24 +20,22 @@ client = [
   "dep:truenas_ktls",
   "dep:truenas_dns",
   "truenas_dns/client",
+  "dep:truenas_rds_common",
 ]
 
 [dependencies]
 truenas_gssapi = { path = "../truenas_gssapi" }
 # The resolver that a connect looks its host up through, on the loop.
 truenas_dns = { path = "../truenas_dns", default-features = false, optional = true }
+# The loop that the client runs on.
+truenas_rds_common = { path = "../truenas_rds_common", optional = true }
 
-# Pinned to commits of truenas_ros and truenas_ros_utils, so that a change there reaches this crate through a
-# deliberate edit here.
 [dependencies.truenas_ros]
-git = "https://github.com/truenas/truenas_ros"
-rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
-default-features = false
+workspace = true
 features = ["secrets"]
 
 [dependencies.truenas_ktls]
-git = "https://github.com/truenas/truenas_ros_utils"
-rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+workspace = true
 optional = true
 
 [dev-dependencies]
@@ -47,7 +45,7 @@ truenas_krb5 = { path = "../truenas_krb5" }
 # The userspace TLS server that the client suite's TLS cases run against.
 openssl = "0.10"
 # Names each step of the live suites in the log.
-truenas_testkit = { path = "../truenas_testkit" }
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
 
 [lints]
 workspace = true

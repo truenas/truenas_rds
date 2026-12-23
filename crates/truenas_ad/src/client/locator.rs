@@ -3,8 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::rc::Rc;
 #[cfg(feature = "cache")]
@@ -13,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use truenas_dns::client::Resolver;
 use truenas_ldap::client::Loop;
+use truenas_rds_common::event_loop::{later, random};
 use truenas_ros::net::client::{SockId, TimerId};
 
 #[cfg(feature = "cache")]
@@ -20,8 +20,6 @@ use crate::cache::DcCache;
 use crate::error::{Error, Result};
 use crate::locate::{Action, DomainController, Next, Pings, STAGGER, Search, TIMEOUT};
 use crate::ping::{DcFlags, MAX_MESSAGE_ID, Netlogon};
-
-const URANDOM: &str = "/dev/urandom";
 
 const RETRY: Duration = Duration::from_millis(5);
 
@@ -247,7 +245,7 @@ impl Locator {
             return later(lp, answer, Ok(Outcome::default()));
         }
         let pings =
-            random_id().and_then(|id| Pings::new(domain, addresses, id, needs, self.stagger, self.timeout));
+            random_id(lp).and_then(|id| Pings::new(domain, addresses, id, needs, self.stagger, self.timeout));
         match pings {
             Ok(pings) => {
                 let round = Rc::new(RefCell::new(Round {
@@ -475,10 +473,6 @@ fn end(lp: &mut Loop, round: &Rc<RefCell<Round>>) {
     }
 }
 
-fn later(lp: &mut Loop, answer: Answer, outcome: Result<Outcome>) {
-    lp.timer(Duration::ZERO, move |lp| answer(lp, outcome));
-}
-
 type Resolved = Box<dyn FnOnce(&mut Loop, Result<Vec<SocketAddr>>)>;
 
 fn addresses(lp: &mut Loop, resolver: Resolver, name: &str, done: Resolved) {
@@ -544,8 +538,6 @@ struct Gathering {
     done: Option<Resolved>,
 }
 
-fn random_id() -> Result<u32> {
-    let mut bytes = [0; size_of::<u32>()];
-    fs::File::open(URANDOM)?.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes) % MAX_MESSAGE_ID + 1)
+fn random_id(lp: &mut Loop) -> Result<u32> {
+    Ok(u32::from_le_bytes(random::<4>(lp)?) % MAX_MESSAGE_ID + 1)
 }

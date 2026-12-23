@@ -23,6 +23,7 @@ use truenas_ros::errno::Errno;
 use truenas_ros::secrets::{SecretMem, scrub_vec};
 
 use crate::error::{Error, Result};
+use truenas_rds_common::sid::Sid;
 
 const CACHE: &str = "cache";
 const DOMAIN: &str = "domain ";
@@ -136,6 +137,9 @@ pub struct Ad {
     /// `template homedir`, from `homedir`. It is `/var/empty`, the default, or a share's path followed by
     /// `/%D/%U`, which are the two that TrueNAS writes.
     pub homedir: String,
+    /// The SID that the domain's naming context must have, which a trusted domain takes from the joined
+    /// domain's record of its trust. A domain that the file configures has none.
+    pub sid: Option<Sid>,
 }
 
 /// An AD domain's idmap backend, as `idmap config DOMAIN : backend`, with its range.
@@ -449,6 +453,7 @@ fn parse_ad(section: &Section<'_>, name: &str) -> Result<Ad> {
         trusted_domains: section.flag("trusted_domains", false)?,
         idmap,
         homedir,
+        sid: None,
     })
 }
 

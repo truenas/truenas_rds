@@ -4,10 +4,14 @@
 
 use crate::error::{Error, Result};
 use crate::ffi;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::FromRawFd;
 
 pub(crate) struct Context {
     raw: ffi::krb5_context,
+    config: Option<File>,
 }
 
 // SAFETY: a context may move between threads, since libkrb5 forbids only
@@ -24,7 +28,62 @@ impl Context {
         if code != 0 {
             return Err(error_with(std::ptr::null_mut(), code));
         }
-        Ok(Context { raw })
+        Ok(Context { raw, config: None })
+    }
+
+    pub(crate) fn with_kdc(realm: &str, kdc: &str) -> Result<Context> {
+        let plain = |text: &str, also: &[u8]| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || also.contains(&byte))
+        };
+        if !plain(realm, b".-_") || !plain(kdc, b".-_:[]") {
+            return Err(Error::new(
+                libc::EINVAL,
+                "a realm or a KDC that a configuration file cannot hold".into(),
+            ));
+        }
+        let mut ctx = Context::new()?;
+        let text = profile(realm, kdc);
+        // SAFETY: the name is NUL-terminated and the flags are valid, and a failure is checked below.
+        let fd = unsafe { libc::memfd_create(c"krb5.conf".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(Error::new(
+                err.raw_os_error().unwrap_or(libc::EIO),
+                format!("memfd_create: {err}").into(),
+            ));
+        }
+        // SAFETY: the descriptor was just made, and nothing else owns it.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(text.as_bytes()).map_err(|err| {
+            Error::new(
+                err.raw_os_error().unwrap_or(libc::EIO),
+                format!("the configuration: {err}").into(),
+            )
+        })?;
+        let mut defaults: *mut *mut c_char = std::ptr::null_mut();
+        // SAFETY: the out-parameter is valid, and the list is freed below with the paired call.
+        ctx.check(unsafe { ffi::krb5_get_default_config_files(&mut defaults) })?;
+        let mut names = vec![CString::new(format!("/proc/self/fd/{fd}")).expect("a path without NUL")];
+        // SAFETY: the list is NULL-terminated, and each name is a NUL-terminated string that lives until the
+        // free that follows the copies.
+        unsafe {
+            let mut at = defaults;
+            while !(*at).is_null() {
+                names.push(CStr::from_ptr(*at).to_owned());
+                at = at.add(1);
+            }
+            ffi::krb5_free_config_files(defaults);
+        }
+        let mut pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        pointers.push(std::ptr::null());
+        // SAFETY: the context is valid, and the list is NULL-terminated with names that live through the
+        // call.
+        ctx.check(unsafe { ffi::krb5_set_config_files(ctx.raw, pointers.as_mut_ptr()) })?;
+        ctx.config = Some(file);
+        Ok(ctx)
     }
 
     pub(crate) fn raw(&self) -> ffi::krb5_context {
@@ -46,6 +105,24 @@ impl Drop for Context {
         // once. No handle made from it outlives its owner, because every owning
         // type frees its handle before this field.
         unsafe { ffi::krb5_free_context(self.raw) };
+    }
+}
+
+fn profile(realm: &str, kdc: &str) -> String {
+    let host = host_of(kdc);
+    format!(
+        "[realms]\n\t{realm} = {{\n\t\tkdc = {kdc}\n\t\tkpasswd_server = {host}\n\
+         \t\tadmin_server = {host}\n\t}}*\n"
+    )
+}
+
+fn host_of(kdc: &str) -> &str {
+    match kdc.strip_prefix('[') {
+        Some(rest) => rest.find(']').map_or(kdc, |end| &kdc[..end + 2]),
+        None => match kdc.split_once(':') {
+            Some((host, port)) if !port.contains(':') => host,
+            _ => kdc,
+        },
     }
 }
 
@@ -100,5 +177,30 @@ pub(crate) fn scrub(bytes: &mut [u8]) {
     for b in bytes {
         // SAFETY: `b` is a valid, aligned, exclusive reference.
         unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile;
+
+    #[test]
+    fn the_password_and_admin_servers_are_the_kdc_host_at_their_own_ports() {
+        assert_eq!(
+            profile("EXAMPLE.TEST", "kdc.example.test:88"),
+            "[realms]\n\tEXAMPLE.TEST = {\n\t\tkdc = kdc.example.test:88\n\
+             \t\tkpasswd_server = kdc.example.test\n\t\tadmin_server = kdc.example.test\n\t}*\n"
+        );
+        for (kdc, host) in [
+            ("kdc.example.test", "kdc.example.test"),
+            ("[2001:db8::1]:88", "[2001:db8::1]"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            let text = profile("EXAMPLE.TEST", kdc);
+            assert!(text.contains(&format!("\t\tkdc = {kdc}\n")), "{text}");
+            assert!(text.contains(&format!("\t\tkpasswd_server = {host}\n")), "{text}");
+            assert!(text.contains(&format!("\t\tadmin_server = {host}\n")), "{text}");
+        }
     }
 }

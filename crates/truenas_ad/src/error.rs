@@ -54,6 +54,12 @@ impl error::Error for Error {
     }
 }
 
+impl From<truenas_rds_common::sid::Error> for Error {
+    fn from(err: truenas_rds_common::sid::Error) -> Error {
+        Error::Malformed(err.what())
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Error {
         Error::Io(err)

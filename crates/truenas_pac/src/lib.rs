@@ -13,8 +13,13 @@
 //! The other buffers, the signatures and claims among them, are passed by, as 2.4 says of a type that a
 //! reader does not understand.
 //!
-//! Decoding checks no signature. A PAC is decoded only after the library that accepted its ticket verified
-//! it, as `truenas_gssapi`'s `Name::pac` gives it.
+//! [`Signed::check`] holds a PAC to what a server checks before it verifies the server signature (2.8.4). It
+//! requires one server signature, one KDC signature and one client information, signatures of the types and
+//! lengths of 2.8, no two buffers that overlap, and a client information (2.7) that names the ticket's client
+//! and time of authentication. It gives the bytes that the server signature covers. The keyed checksum itself
+//! is the Kerberos library's, under the server's own key, as `truenas_gssapi`'s `source_pac` computes it.
+//!
+//! Decoding checks no signature, so a PAC is decoded only once it has been verified.
 //!
 //! ```
 //! # fn sids(pac: &[u8]) -> truenas_pac::Result<()> {
@@ -32,12 +37,13 @@ mod client;
 mod error;
 mod logon;
 mod ndr;
-mod sid;
+mod signed;
 mod upn;
 
 pub use client::ClientInfo;
 pub use error::{Error, Result};
-pub use sid::Sid;
+pub use signed::{SignatureType, Signed};
+pub use truenas_rds_common::sid::Sid;
 pub use upn::UpnDnsInfo;
 
 const LOGON_INFO: u32 = 0x1;
@@ -101,56 +107,26 @@ impl Pac {
     /// type, size and offset, all little-endian. Each offset is a multiple of eight that lies past the array,
     /// and each buffer lies within the PAC. A buffer of a type that this crate reads may appear once.
     pub fn decode(bytes: &[u8]) -> Result<Pac> {
-        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
-        if bytes.len() < 8 {
-            return Err(Error::new("a PAC shorter than its header", 0));
-        }
-        if word(4) != 0 {
-            return Err(Error::new("a PAC whose version is not 0", 4));
-        }
-        let count = word(0) as usize;
-        let end = count
-            .checked_mul(16)
-            .and_then(|size| size.checked_add(8))
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| Error::new("a PAC whose buffers overrun it", 0))?;
         let mut pac = Pac {
             sids: None,
             upn_dns: None,
             client: None,
         };
-        for at in (8..end).step_by(16) {
-            let kind = word(at);
-            let size = u64::from(word(at + 4));
-            let offset = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("eight bytes"));
-            if offset % 8 != 0 {
-                return Err(Error::new(
-                    "a buffer whose offset is not a multiple of eight",
-                    at + 8,
-                ));
-            }
-            if offset < end as u64 {
-                return Err(Error::new("a buffer that lies within the PAC's header", at + 8));
-            }
-            let start = usize::try_from(offset).ok();
-            let span = start
-                .zip(usize::try_from(size).ok())
-                .and_then(|(start, size)| bytes.get(start..start.checked_add(size)?))
-                .ok_or_else(|| Error::new("a buffer that overruns the PAC", at + 8))?;
-            let base = start.expect("an offset within the PAC");
-            match kind {
+        for buffer in buffers(bytes)? {
+            let span = buffer.span(bytes);
+            match buffer.kind {
                 LOGON_INFO if pac.sids.is_some() => {
-                    return Err(Error::new("a second logon information", at));
+                    return Err(Error::new("a second logon information", buffer.at));
                 }
-                LOGON_INFO => pac.sids = Some(logon::decode(span, base)?),
+                LOGON_INFO => pac.sids = Some(logon::decode(span, buffer.start)?),
                 CLIENT_INFO if pac.client.is_some() => {
-                    return Err(Error::new("a second client information", at));
+                    return Err(Error::new("a second client information", buffer.at));
                 }
-                CLIENT_INFO => pac.client = Some(client::decode(span, base)?),
+                CLIENT_INFO => pac.client = Some(client::decode(span, buffer.start)?),
                 UPN_DNS_INFO if pac.upn_dns.is_some() => {
-                    return Err(Error::new("a second UPN and DNS information", at));
+                    return Err(Error::new("a second UPN and DNS information", buffer.at));
                 }
-                UPN_DNS_INFO => pac.upn_dns = Some(upn::decode(span, base)?),
+                UPN_DNS_INFO => pac.upn_dns = Some(upn::decode(span, buffer.start)?),
                 _ => {}
             }
         }
@@ -177,6 +153,62 @@ impl Pac {
     pub fn client(&self) -> Option<&ClientInfo> {
         self.client.as_ref()
     }
+}
+
+struct Buffer {
+    kind: u32,
+    at: usize,
+    start: usize,
+    size: usize,
+}
+
+impl Buffer {
+    fn span<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.start..self.start + self.size]
+    }
+}
+
+fn buffers(bytes: &[u8]) -> Result<Vec<Buffer>> {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    if bytes.len() < 8 {
+        return Err(Error::new("a PAC shorter than its header", 0));
+    }
+    if word(4) != 0 {
+        return Err(Error::new("a PAC whose version is not 0", 4));
+    }
+    let count = word(0) as usize;
+    let end = count
+        .checked_mul(16)
+        .and_then(|size| size.checked_add(8))
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| Error::new("a PAC whose buffers overrun it", 0))?;
+    (8..end)
+        .step_by(16)
+        .map(|at| {
+            let size = u64::from(word(at + 4));
+            let offset = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("eight bytes"));
+            if offset % 8 != 0 {
+                return Err(Error::new(
+                    "a buffer whose offset is not a multiple of eight",
+                    at + 8,
+                ));
+            }
+            if offset < end as u64 {
+                return Err(Error::new("a buffer that lies within the PAC's header", at + 8));
+            }
+            usize::try_from(offset)
+                .ok()
+                .zip(usize::try_from(size).ok())
+                .filter(|(start, size)| start.checked_add(*size).is_some_and(|end| end <= bytes.len()))
+                .map(|(start, size)| Buffer {
+                    kind: word(at),
+                    at,
+                    start,
+                    size,
+                })
+                .ok_or_else(|| Error::new("a buffer that overruns the PAC", at + 8))
+        })
+        .collect()
 }
 
 fn utf16(bytes: &[u8]) -> Option<String> {

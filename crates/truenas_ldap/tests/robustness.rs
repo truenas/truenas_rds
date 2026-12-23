@@ -9,17 +9,11 @@ use truenas_ldap::extended::{PagedResults, password_modify_result};
 use truenas_ldap::message::*;
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
 use truenas_ldap::{Connection, Dn, Filter};
+use truenas_testkit::xorshift;
 
 const SEED: u32 = 0x2545_f491;
 const ROUNDS: usize = 3000;
 const CHANGES: usize = 4;
-
-fn xorshift(state: &mut u32) -> u32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 17;
-    *state ^= *state << 5;
-    *state
-}
 
 fn b(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)

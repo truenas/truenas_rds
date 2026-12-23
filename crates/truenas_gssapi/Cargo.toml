@@ -14,14 +14,13 @@ rust-version.workspace = true
 
 [dependencies]
 bitflags = "2.6"
+truenas_pac = { path = "../truenas_pac" }
 
 [dev-dependencies]
 tempfile = "3"
 # Builds the key tables the acceptor suites accept against, and acquires
 # the client tickets the live loop initiates with.
 truenas_krb5 = { path = "../truenas_krb5" }
-# Decodes the PAC of the live loop's tickets.
-truenas_pac = { path = "../truenas_pac" }
 # Names each step of the live suites in the log.
 truenas_testkit = { path = "../truenas_testkit" }
 

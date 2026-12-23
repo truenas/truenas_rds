@@ -12,6 +12,30 @@ authors = ["iXsystems, Inc., dba TrueNAS <dev@truenas.com>"]
 repository = "https://github.com/truenas/truenas_rds"
 rust-version = "1.100.1"
 
+# Each git dependency is pinned once here, so that a loop of truenas_ros's client is one type across the
+# workspace and a process holds one copy of each binding of truenas_ros_utils. A change there reaches the
+# workspace through a deliberate edit here.
+[workspace.dependencies.truenas_ros]
+git = "https://github.com/truenas/truenas_ros"
+rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+default-features = false
+
+[workspace.dependencies.truenas_ktls]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+
+[workspace.dependencies.truenas_mdb]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+
+[workspace.dependencies.truenas_nss]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+
+[workspace.dependencies.truenas_xdr]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+
 # Lint policy shared by every member, each of which opts in with
 # `lints.workspace = true`. `unsafe_code` is `deny` and not `forbid`, so that
 # the FFI bindings `truenas_krb5` and `truenas_gssapi` can lift it per module with

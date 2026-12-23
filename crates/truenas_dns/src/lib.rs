@@ -3,8 +3,9 @@
 //! DNS lookups, and the SRV records that locate a service.
 //!
 //! [`message`] encodes a query and decodes a reply as RFC 1035 defines them, without I/O. It reads the
-//! address records and the SRV records of RFC 2782 and keeps any other record as bytes. A query carries the
-//! OPT record of RFC 6891, which offers a UDP payload of 1232 bytes.
+//! address, CNAME, PTR and SOA records and the SRV records of RFC 2782, and keeps any other record as bytes.
+//! A query carries the OPT record of RFC 6891, which offers a UDP payload of 1232 bytes. [`name`] says
+//! whether a name goes into a query, an SRV name or a URI with nothing to escape.
 //!
 //! [`Walk`] is one name's walk over the nameservers, and [`Resolution`] is one lookup over the names that it
 //! asks in turn, both without I/O. [`dnssec`] holds what a lookup asks of DNSSEC.
@@ -13,6 +14,10 @@
 //! io_uring client through callbacks. It gives the records of a name as an [`Answer`], the targets of a
 //! service in the order of RFC 2782, and the addresses of a host as [`HostAnswers`], from the hosts file that
 //! [`Hosts`] reads and then from DNS under the search list of [`ResolvConf`].
+//!
+//! [`update`] builds the dynamic updates of RFC 2136, and the TKEY and TSIG records of RFC 2930 and RFC 8945
+//! that sign them with GSS-TSIG of RFC 3645, without I/O. Under the `update` feature, `updater::update` runs
+//! a signed update on the loop over one TCP connection, with a context of `truenas_gssapi`.
 //!
 //! Under the `cache` feature, `cache::Cache` keeps what lookups found in an LMDB environment that the
 //! processes of a host share. A resolver that is given one reads the addresses of a host there before it asks
@@ -51,7 +56,11 @@ pub mod dnssec;
 mod error;
 pub mod hosts;
 pub mod message;
+pub mod name;
 pub mod resolution;
+pub mod update;
+#[cfg(feature = "update")]
+pub mod updater;
 pub mod walk;
 
 pub use answer::{Answer, HostAnswers, MAX_CHAIN, Target};
@@ -59,6 +68,6 @@ pub use conf::{RESOLV_CONF, ResolvConf, nameservers};
 pub use dnssec::{Dnssec, Security};
 pub use error::{Error, Failure, Result, ServerError};
 pub use hosts::Hosts;
-pub use message::{Data, PORT, Question, Record, Response, Srv};
+pub use message::{Data, PORT, Question, Record, Response, Soa, Srv};
 pub use resolution::{Next, Resolution};
 pub use walk::{Config, Reply, Step, Walk};

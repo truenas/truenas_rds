@@ -15,28 +15,27 @@ rust-version.workspace = true
 [features]
 default = ["client"]
 # The resolver that runs on a loop of `truenas_ros`'s io_uring client.
-client = ["dep:truenas_ros"]
+client = ["dep:truenas_ros", "dep:truenas_rds_common"]
 # The cache of lookups that the processes of a host share, in an LMDB environment of `truenas_mdb`.
 cache = ["dep:truenas_mdb"]
+# Dynamic updates on the loop, signed with GSS-TSIG under a context of `truenas_gssapi`.
+update = ["client", "dep:truenas_gssapi"]
 
 [dependencies]
+truenas_gssapi = { path = "../truenas_gssapi", optional = true }
+truenas_rds_common = { path = "../truenas_rds_common", optional = true }
 
-# Pinned to the commit of truenas_ros_utils that truenas_ds_cache takes, so that a process holds one copy of
-# the binding.
 [dependencies.truenas_mdb]
-git = "https://github.com/truenas/truenas_ros_utils"
-rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+workspace = true
 optional = true
 
-# Pinned to the commit of truenas_ros that truenas_ldap takes, so that the loop is one type.
 [dependencies.truenas_ros]
-git = "https://github.com/truenas/truenas_ros"
-rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
-default-features = false
+workspace = true
 features = ["net-client-async", "net-client-udp"]
 optional = true
 
 [dev-dependencies]
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
 libc = "0.2"
 tempfile = "3"
 

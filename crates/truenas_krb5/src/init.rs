@@ -2,21 +2,32 @@
 // SPDX-License-Identifier: MIT
 #![allow(unsafe_code)]
 
+use std::os::raw::c_int;
 use std::time::Duration;
 
 use crate::ccache::Ccache;
 use crate::context::{Context, SecretCString, cstring};
 use crate::error::{Error, Result};
 use crate::ffi;
-use crate::principal::RawPrincipal;
+use crate::principal::{Principal, RawPrincipal};
 
 /// Settings to ask the KDC for when acquiring initial credentials. A field
 /// left at `None` takes its value from `krb5.conf`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitOptions {
     /// How long the ticket should last, in whole seconds of at least one.
     /// The KDC grants no more than the principal's and the realm's limits.
     pub lifetime: Option<Duration>,
+    /// The KDC to ask, as `host` or `host:port`, in place of the KDCs that
+    /// `krb5.conf` and DNS give for the principal's realm. Its host is the
+    /// realm's password and admin server too, at their own ports, for the
+    /// cache that the call returns.
+    pub kdc: Option<String>,
+    /// Whether the ticket-granting ticket is forwardable, RFC 4120 §2.6.
+    /// A service needs a forwardable one for the constrained delegation of
+    /// [MS-SFU], and the KDC grants one only where the principal and the
+    /// realm allow it.
+    pub forwardable: Option<bool>,
 }
 
 /// Acquire initial credentials for `principal` with a key from a key table, and
@@ -119,7 +130,10 @@ fn kinit(
             }
         },
     };
-    let ctx = Context::new()?;
+    let ctx = match &options.kdc {
+        None => Context::new()?,
+        Some(kdc) => Context::with_kdc(&Principal::parse(principal)?.realm, kdc)?,
+    };
     let client = RawPrincipal::parse(&ctx, principal)?;
 
     let mut cc: ffi::krb5_ccache = std::ptr::null_mut();
@@ -134,7 +148,14 @@ fn kinit(
     };
     ctx.check(code)?;
     let cache = Ccache::from_parts(ctx, cc);
-    let result = acquire_into(cache.context(), &client, cc, lifetime, acquire);
+    let result = acquire_into(
+        cache.context(),
+        &client,
+        cc,
+        lifetime,
+        options.forwardable,
+        acquire,
+    );
     drop(client);
     result.map(|()| cache)
 }
@@ -144,6 +165,7 @@ fn acquire_into(
     client: &RawPrincipal,
     cc: ffi::krb5_ccache,
     lifetime: Option<ffi::krb5_deltat>,
+    forwardable: Option<bool>,
     acquire: impl FnOnce(
         &Context,
         &RawPrincipal,
@@ -159,6 +181,10 @@ fn acquire_into(
     if let Some(seconds) = lifetime {
         // SAFETY: `opt` was just allocated and this call only writes it.
         unsafe { ffi::krb5_get_init_creds_opt_set_tkt_life(opt, seconds) };
+    }
+    if let Some(forwardable) = forwardable {
+        // SAFETY: `opt` was just allocated and this call only writes it.
+        unsafe { ffi::krb5_get_init_creds_opt_set_forwardable(opt, c_int::from(forwardable)) };
     }
 
     // SAFETY: options and cache are live on this context. With an out ccache

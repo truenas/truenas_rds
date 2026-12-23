@@ -180,7 +180,7 @@ fn every_reader_survives_changed_groups_and_sids() {
     assert_eq!((read.name.as_bytes(), read.gid), (GROUP, 1000));
     assert_eq!(read.members, ["alice", "bob"]);
     let (read, kind) = Reply::parse(&sid).unwrap().sid().unwrap().unwrap();
-    assert_eq!(read.as_str().as_bytes(), SID);
+    assert_eq!(read.to_string().as_bytes(), SID);
     assert_eq!(kind, SidType::User);
 
     let mut rng = Rng(0x94d0_49bb_1331_11eb);

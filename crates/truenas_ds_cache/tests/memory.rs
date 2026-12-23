@@ -10,10 +10,10 @@ use std::net::{TcpListener, TcpStream};
 use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use truenas_testkit::under_memcheck;
 
 use truenas_ds_cache::config::{Config, Secrets};
 use truenas_ds_cache::{Cache, Case, Report};
-use truenas_ldap::client::{self, Options};
 use truenas_ldap::extended::PagedResults;
 use truenas_ldap::{LdapResult, Message, Op, PartialAttribute, ResultCode, SearchResultEntry};
 
@@ -153,36 +153,13 @@ fn anonymous() -> u64 {
     kib << 10
 }
 
-fn under_memcheck() -> bool {
-    std::fs::read_to_string("/proc/self/maps").is_ok_and(|maps| maps.contains("vgpreload"))
-}
-
 #[test]
 fn a_build_holds_no_whole_directory() {
     if under_memcheck() {
         return;
     }
-    let mut lp = match client::new_loop(&Options::default()) {
-        Ok(lp) => lp,
-        Err(truenas_ldap::Error::Io(err))
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    truenas_ros::libc::ENOSYS
-                        | truenas_ros::libc::EPERM
-                        | truenas_ros::libc::EACCES
-                        | truenas_ros::libc::ENOMEM
-                )
-            ) =>
-        {
-            assert!(
-                std::env::var_os("TRUENAS_LDAP_REQUIRE_IO_URING").is_none_or(|gate| gate != "1"),
-                "io_uring is unavailable: {err}"
-            );
-            eprintln!("skipped: io_uring is unavailable: {err}");
-            return;
-        }
-        Err(err) => panic!("the loop: {err}"),
+    let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+        return;
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

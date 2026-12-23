@@ -6,22 +6,35 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use truenas_ds_cache::Report;
 use truenas_ds_cache::config::{Config, Secrets};
 use truenas_ldap::client::{
-    self, Attribute, Entry, Extended, Found, Ldap, Loop, Modification, Options, Query, Resolver, Url,
+    Attribute, Entry, Extended, Found, Ldap, Loop, Modification, Query, Resolver, Url,
 };
 use truenas_ldap::{ModifyDnRequest, Protection, ResultCode};
 
 thread_local! {
-    static LOOP: RefCell<Loop> = RefCell::new(client::new_loop(&Options::default()).expect("a loop, which needs io_uring"));
+    static LOOP: RefCell<Loop> =
+        RefCell::new(truenas_testkit::event_loop::new_loop().expect("a loop, which needs io_uring"));
 }
 
 pub fn build(config: &Config, secrets: Secrets) -> truenas_ds_cache::Result<Report> {
     let secrets = Rc::new(secrets);
     sync(|lp, done| truenas_ds_cache::build(lp, config, secrets, done))
+}
+
+pub fn dns_update(request: truenas_dns::updater::Update) -> truenas_dns::Result<()> {
+    sync(|lp, done| truenas_dns::updater::update(lp, request, done))
+}
+
+pub fn dns_resolve(
+    server: std::net::SocketAddr,
+    name: &str,
+    rtype: u16,
+) -> truenas_dns::Result<truenas_dns::Answer> {
+    let resolver = truenas_dns::client::Resolver::new(vec![server]);
+    sync(|lp, done| resolver.resolve(lp, name, rtype, done))
 }
 
 pub fn refresh(config: &Config, secrets: Secrets) -> truenas_ds_cache::Result<Report> {
@@ -30,21 +43,7 @@ pub fn refresh(config: &Config, secrets: Secrets) -> truenas_ds_cache::Result<Re
 }
 
 fn sync<T: 'static>(start: impl FnOnce(&mut Loop, Box<dyn FnOnce(&mut Loop, T)>)) -> T {
-    LOOP.with(|lp| {
-        let mut lp = lp.borrow_mut();
-        let slot: Rc<RefCell<Option<T>>> = Rc::default();
-        let put = Rc::clone(&slot);
-        start(&mut lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
-        assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut wait = Duration::ZERO;
-        while slot.borrow().is_none() {
-            assert!(Instant::now() < deadline, "no answer within two minutes");
-            lp.turn(Some(wait)).unwrap();
-            wait = Duration::from_millis(100);
-        }
-        slot.take().unwrap()
-    })
+    LOOP.with(|lp| truenas_testkit::event_loop::wait(&mut lp.borrow_mut(), start))
 }
 
 #[derive(Clone, Copy, Debug)]

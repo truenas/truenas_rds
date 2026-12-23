@@ -3,7 +3,7 @@
 [package]
 name = "truenas_testkit"
 version = "0.1.0"
-description = "Named checks for the live test suites, printed as libtest prints its tests"
+description = "Named checks for the live test suites, and the helpers that the test suites share"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -11,9 +11,25 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Loops of `truenas_rds_common` for the tests of the clients.
+event_loop = ["dep:truenas_rds_common", "dep:libc"]
+# What the live suites share, with certificates from the `openssl` crate.
+live = ["dep:openssl"]
+
+[dependencies]
+tempfile = "3"
+openssl = { version = "0.10", optional = true }
+truenas_rds_common = { path = "../truenas_rds_common", optional = true }
+libc = { version = "0.2", optional = true }
+
 [lints]
 workspace = true
 
 [[test]]
 name = "lines"
 path = "tests/lines.rs"
+
+[[test]]
+name = "live"
+required-features = ["live"]

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+[package]
+name = "truenas_rds_common"
+version = "0.1.0"
+description = "The io_uring client loop that the clients of one reactor thread share, and its constructor"
+categories = ["network-programming", "asynchronous"]
+keywords = ["io-uring", "event-loop", "truenas"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["event_loop"]
+# The loop of `truenas_ros`'s io_uring client.
+event_loop = ["dep:truenas_ros"]
+
+[dependencies.truenas_ros]
+workspace = true
+features = ["net-client-async"]
+optional = true
+
+[dev-dependencies]
+libc = "0.2"
+
+[[test]]
+name = "event_loop"
+required-features = ["event_loop"]
+
+[lints]
+workspace = true

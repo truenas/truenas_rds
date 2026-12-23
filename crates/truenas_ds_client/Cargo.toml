@@ -13,6 +13,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false }
 # A connect whose wait the send timeout bounds, which std cannot set before it connects.
 rustix = { version = "1", features = ["net"] }
 
@@ -32,9 +33,9 @@ truenas_ldap = { path = "../truenas_ldap" }
 openssl = "0.10"
 # The Active Directory suite reads what a build kept of the DCs that it used.
 truenas_ad = { path = "../truenas_ad" }
-truenas_dns = { path = "../truenas_dns", features = ["cache"] }
+truenas_dns = { path = "../truenas_dns", features = ["cache", "update"] }
 # Names each step of the live suites in the log.
-truenas_testkit = { path = "../truenas_testkit" }
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop", "live"] }
 
 [lints]
 workspace = true

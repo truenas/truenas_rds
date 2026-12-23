@@ -76,7 +76,7 @@ fn sids_and_guids() {
     assert!(Guid::decode(&[0; 17]).is_err());
 }
 
-/// [MS-ADA1] and [MS-ADA3].
+/// [MS-ADA1], [MS-ADA2] and [MS-ADA3].
 #[test]
 fn the_table() {
     let mut names = HashSet::new();
@@ -85,10 +85,17 @@ fn the_table() {
     }
     for row in [
         ("accountExpires", "2.5.5.16"),
+        ("dNSHostName", "2.5.5.12"),
         ("dnsRoot", "2.5.5.12"),
         ("msDS-TrustForestTrustInfo", "2.5.5.10"),
         ("nETBIOSName", "2.5.5.12"),
         ("groupType", "2.5.5.9"),
+        ("msDS-KeyVersionNumber", "2.5.5.9"),
+        ("msDS-SupportedEncryptionTypes", "2.5.5.9"),
+        ("operatingSystem", "2.5.5.12"),
+        ("operatingSystemVersion", "2.5.5.12"),
+        ("servicePrincipalName", "2.5.5.12"),
+        ("unicodePwd", "2.5.5.10"),
         ("objectGUID", "2.5.5.10"),
         ("objectSid", "2.5.5.17"),
         ("pwdLastSet", "2.5.5.16"),

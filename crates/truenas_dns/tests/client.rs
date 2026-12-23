@@ -14,8 +14,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
+use truenas_testkit::event_loop::{Answer, new_loop_configured, wait};
 
-use truenas_dns::client::{self, Frames, Loop, Resolver};
+use truenas_dns::client::{Loop, Resolver};
 use truenas_dns::message::{RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
 use truenas_dns::{Data, Dnssec, Error, Failure, Target};
 use truenas_ros::net::ClientConfig;
@@ -71,43 +72,6 @@ fn config(match_replies: bool) -> ClientConfig {
         match_replies,
         ..ClientConfig::default()
     }
-}
-
-fn new_loop(config: ClientConfig) -> Option<Loop> {
-    match Loop::new(config, client::frames as Frames) {
-        Ok(lp) => Some(lp),
-        Err(err) => {
-            let err = std::io::Error::from(err);
-            assert!(
-                matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOMEM)
-                ),
-                "the loop: {err}"
-            );
-            assert!(
-                std::env::var_os("TRUENAS_LDAP_REQUIRE_IO_URING").is_none_or(|gate| gate != "1"),
-                "io_uring is unavailable: {err}"
-            );
-            eprintln!("skipped: io_uring is unavailable: {err}");
-            None
-        }
-    }
-}
-
-type Answer<T> = Box<dyn FnOnce(&mut Loop, T)>;
-
-fn wait<T: 'static>(lp: &mut Loop, start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
-    let slot: Rc<RefCell<Option<T>>> = Rc::default();
-    let put = Rc::clone(&slot);
-    start(lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
-    assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-    let deadline = Instant::now() + LIMIT;
-    while slot.borrow().is_none() {
-        assert!(Instant::now() < deadline, "no answer in time");
-        lp.turn(Some(Duration::from_millis(50))).unwrap();
-    }
-    slot.take().unwrap()
 }
 
 fn wait_all<T: 'static>(
@@ -325,7 +289,7 @@ fn scratch(case: &str) -> PathBuf {
 /// RFC 2782.
 #[test]
 fn answers_over_ipv4_and_ipv6() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     for ip in LOOPBACKS {
@@ -339,7 +303,7 @@ fn answers_over_ipv4_and_ipv6() {
 
 #[test]
 fn a_silent_nameserver_costs_one_stagger() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let stagger = Duration::from_millis(300);
@@ -356,7 +320,7 @@ fn a_silent_nameserver_costs_one_stagger() {
 /// RFC 1035 §7.3.
 #[test]
 fn a_lost_datagram_is_sent_again_on_the_same_socket() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let sources = Arc::new(Mutex::new(Vec::new()));
@@ -385,7 +349,7 @@ fn a_lost_datagram_is_sent_again_on_the_same_socket() {
 
 #[test]
 fn a_failing_nameserver_gives_way_at_once() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let failing = udp(LOOPBACKS[0], |query| {
@@ -416,7 +380,7 @@ fn a_failing_nameserver_gives_way_at_once() {
 
 #[test]
 fn every_nameserver_failing() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let failing = udp(LOOPBACKS[0], |query| {
@@ -457,7 +421,7 @@ fn every_nameserver_failing() {
 #[test]
 fn a_truncated_reply_is_asked_again_over_tcp() {
     for match_replies in [false, true] {
-        let Some(mut lp) = new_loop(config(match_replies)) else {
+        let Some(mut lp) = new_loop_configured(config(match_replies)) else {
             return;
         };
         for ip in LOOPBACKS {
@@ -474,7 +438,7 @@ fn a_truncated_reply_is_asked_again_over_tcp() {
 fn queries_for_a_nameserver_share_one_connection() {
     const QUERIES: usize = 8;
     for match_replies in [false, true] {
-        let Some(mut lp) = new_loop(config(match_replies)) else {
+        let Some(mut lp) = new_loop_configured(config(match_replies)) else {
             return;
         };
         let connections = Arc::new(AtomicUsize::new(0));
@@ -507,7 +471,7 @@ fn queries_for_a_nameserver_share_one_connection() {
 /// RFC 7766 §7.
 #[test]
 fn pipelined_replies_may_come_out_of_order() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let server = truncating_with(LOOPBACKS[0], |mut stream| {
@@ -534,7 +498,7 @@ fn pipelined_replies_may_come_out_of_order() {
 /// RFC 7766 §6.2.4.
 #[test]
 fn a_connection_that_closes_before_replying_is_opened_again_once() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let connections = Arc::new(AtomicUsize::new(0));
@@ -571,7 +535,7 @@ fn a_connection_that_closes_before_replying_is_opened_again_once() {
 
 #[test]
 fn a_slow_reply_over_tcp_ends_at_the_timeout() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let server = truncating_with(LOOPBACKS[1], |mut stream| {
@@ -591,7 +555,7 @@ fn a_slow_reply_over_tcp_ends_at_the_timeout() {
 /// RFC 7766 §6.2.3.
 #[test]
 fn an_idle_connection_closes() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let (closed, close) = mpsc::channel();
@@ -619,7 +583,7 @@ fn an_idle_connection_closes() {
 
 #[test]
 fn a_connect_that_completes_after_the_end_is_closed() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let (socket, listener) = both(LOOPBACKS[0]);
@@ -666,7 +630,7 @@ fn a_connect_that_completes_after_the_end_is_closed() {
 
 #[test]
 fn a_fallback_waits_for_a_connection() {
-    let Some(mut lp) = new_loop(ClientConfig {
+    let Some(mut lp) = new_loop_configured(ClientConfig {
         pool_size: 1,
         ..config(false)
     }) else {
@@ -691,7 +655,7 @@ fn a_fallback_waits_for_a_connection() {
 #[test]
 fn queries_past_the_budget_wait_to_start() {
     const QUERIES: usize = 24;
-    let Some(mut lp) = new_loop(ClientConfig {
+    let Some(mut lp) = new_loop_configured(ClientConfig {
         udp_sockets: 2,
         ..config(false)
     }) else {
@@ -713,7 +677,7 @@ fn queries_past_the_budget_wait_to_start() {
 #[test]
 fn a_dead_first_nameserver_does_not_stall_the_loop() {
     const QUERIES: usize = 6;
-    let Some(mut lp) = new_loop(ClientConfig {
+    let Some(mut lp) = new_loop_configured(ClientConfig {
         udp_sockets: 4,
         ..config(false)
     }) else {
@@ -736,7 +700,7 @@ fn a_dead_first_nameserver_does_not_stall_the_loop() {
 
 #[test]
 fn a_query_waits_for_a_socket_that_another_holds() {
-    let Some(mut lp) = new_loop(ClientConfig {
+    let Some(mut lp) = new_loop_configured(ClientConfig {
         udp_sockets: 4,
         ..config(false)
     }) else {
@@ -762,7 +726,7 @@ fn a_query_waits_for_a_socket_that_another_holds() {
 
 #[test]
 fn an_address_stands_for_itself() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let resolver = Resolver::new(Vec::new());
@@ -778,7 +742,7 @@ fn an_address_stands_for_itself() {
 
 #[test]
 fn the_hosts_file_comes_first() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let dir = scratch("hosts");
@@ -828,7 +792,7 @@ fn zone_server(zone: Vec<(&'static str, u16, Vec<u8>)>) -> (SocketAddr, Asked) {
 
 #[test]
 fn the_search_list_is_asked_in_turn() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let v6: Ipv6Addr = "2001:db8::7".parse().unwrap();
@@ -860,7 +824,7 @@ fn the_search_list_is_asked_in_turn() {
 
 #[test]
 fn the_search_stops_at_a_name_that_exists() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let (server, asked) = zone_server(vec![
@@ -885,7 +849,7 @@ fn the_search_stops_at_a_name_that_exists() {
 
 #[test]
 fn a_host_without_addresses() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let (missing, _) = zone_server(Vec::new());
@@ -910,7 +874,7 @@ fn a_host_without_addresses() {
 /// RFC 3225 §3 and RFC 6840 §5.7 and RFC 4035 §4.9.3.
 #[test]
 fn dnssec_bits_on_the_wire() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -946,7 +910,7 @@ fn dnssec_bits_on_the_wire() {
 /// resolv.conf(5).
 #[test]
 fn queries_take_the_nameservers_in_turn() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let first = udp(LOOPBACKS[0], |query| vec![numbered(query)]);
@@ -968,7 +932,7 @@ fn queries_take_the_nameservers_in_turn() {
 /// RFC 6891 §6.2.2.
 #[test]
 fn a_nameserver_without_edns_answers_a_plain_query() {
-    let Some(mut lp) = new_loop(config(false)) else {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
         return;
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1035,7 +999,7 @@ mod cached {
 
     #[test]
     fn a_host_is_read_from_the_cache() {
-        let Some(mut lp) = new_loop(config(false)) else {
+        let Some(mut lp) = new_loop_configured(config(false)) else {
             return;
         };
         let dir = scratch("cache-read");
@@ -1062,7 +1026,7 @@ mod cached {
 
     #[test]
     fn a_lookup_where_a_family_failed_is_not_kept() {
-        let Some(mut lp) = new_loop(config(false)) else {
+        let Some(mut lp) = new_loop_configured(config(false)) else {
             return;
         };
         let dir = scratch("cache-failed");
@@ -1093,7 +1057,7 @@ mod cached {
 
     #[test]
     fn a_later_name_in_the_cache_does_not_hide_an_earlier_one() {
-        let Some(mut lp) = new_loop(config(false)) else {
+        let Some(mut lp) = new_loop_configured(config(false)) else {
             return;
         };
         let dir = scratch("cache-search");
@@ -1113,7 +1077,7 @@ mod cached {
 
     #[test]
     fn the_hosts_file_comes_before_the_cache() {
-        let Some(mut lp) = new_loop(config(false)) else {
+        let Some(mut lp) = new_loop_configured(config(false)) else {
             return;
         };
         let dir = scratch("cache-hosts");

@@ -25,11 +25,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use truenas_ktls::Connector;
 use truenas_ldap::client::{
-    self, Attribute, Entry, Ldap, Loop, Modification, Next, Options, Query, Range, Resolver, Url,
+    self, Attribute, Entry, Ldap, Loop, Modification, Next, Query, Range, Resolver, Url,
 };
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
-use truenas_ldap::{Error, MESSAGE_MAX, ResultCode, Scope};
+use truenas_ldap::{Control, Error, MESSAGE_MAX, ResultCode, Scope};
 use truenas_ros::net::CloseReason;
+use truenas_testkit::event_loop::{new_loop, turn_until, wait};
+use truenas_testkit::under_memcheck;
 
 fn hex(s: &str) -> Vec<u8> {
     s.split_whitespace()
@@ -56,64 +58,17 @@ fn until_closed(stream: &mut impl Read) {
     while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
 }
 
-fn under_memcheck() -> bool {
-    std::fs::read_to_string("/proc/self/maps").is_ok_and(|maps| maps.contains("vgpreload"))
-}
-
 fn required(gate: &str) -> bool {
     std::env::var_os(gate).is_some_and(|v| v == "1")
 }
 
-fn new_loop() -> Option<Loop> {
-    match client::new_loop(&Options::default()) {
-        Ok(lp) => Some(lp),
-        Err(Error::Io(err))
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    truenas_ros::libc::ENOSYS
-                        | truenas_ros::libc::EPERM
-                        | truenas_ros::libc::EACCES
-                        | truenas_ros::libc::ENOMEM
-                )
-            ) =>
-        {
-            assert!(
-                !required("TRUENAS_LDAP_REQUIRE_IO_URING"),
-                "io_uring is unavailable: {err}"
-            );
-            None
-        }
-        Err(err) => panic!("the loop: {err}"),
-    }
-}
-
-type Answer<T> = Box<dyn FnOnce(&mut Loop, T)>;
-
-fn run<T: 'static>(lp: &mut Loop, start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
-    let slot: Rc<RefCell<Option<T>>> = Rc::default();
-    let put = Rc::clone(&slot);
-    start(lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
-    assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-    turn_until(lp, || slot.borrow().is_some());
-    slot.take().unwrap()
-}
-
-fn turn_until(lp: &mut Loop, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "nothing happened within the timeout");
-        lp.turn(Some(Duration::from_millis(50))).unwrap();
-    }
-}
-
 fn finish(lp: &mut Loop, server: JoinHandle<()>) {
-    turn_until(lp, || server.is_finished());
+    turn_until(lp, SOON, || server.is_finished());
     server.join().unwrap();
 }
 
 fn connect(lp: &mut Loop, url: &Url, connector: Option<&Connector>) -> Ldap {
-    let up: truenas_ldap::Result<Ldap> = run(lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(lp, |lp, done| {
         Ldap::connect(lp, &resolver(), url, connector, done);
     });
     up.unwrap()
@@ -144,6 +99,8 @@ fn serve(listener: TcpListener, server: impl FnOnce(TcpStream) + Send + 'static)
         server(stream);
     })
 }
+
+const SOON: Duration = Duration::from_secs(10);
 
 const BIND_1: &str = "30 1a 02 01 01 60 15 02 01 03 04 08 63 6e 3d 61 64 6d 69 6e 80 06 73 65 63 72 65 74";
 const BIND_1_DONE: &str = "30 0c 02 01 01 61 07 0a 01 00 04 00 04 00";
@@ -182,7 +139,7 @@ fn operations_meet_their_own_responses() {
         until_closed(&mut s);
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
-    let bound: truenas_ldap::Result<()> = run(&mut lp, |lp, done| {
+    let bound: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| {
         ldap.bind_simple(lp, "cn=admin", b"secret", done)
     });
     bound.unwrap();
@@ -195,11 +152,11 @@ fn operations_meet_their_own_responses() {
             order.borrow_mut().push(id);
         });
     }
-    turn_until(&mut lp, || order.borrow().len() == 2);
+    turn_until(&mut lp, SOON, || order.borrow().len() == 2);
     assert_eq!(*order.borrow(), [3, 2]);
 
     let root = Query::new("", Scope::Base, "(objectClass=*)");
-    let found: truenas_ldap::Result<_> = run(&mut lp, |lp, done| ldap.search(lp, &root, done));
+    let found: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| ldap.search(lp, &root, done));
     let found = found.unwrap();
     assert_eq!(found.entries.len(), 1);
     assert_eq!(found.entries[0].dn, "cn=a");
@@ -207,7 +164,7 @@ fn operations_meet_their_own_responses() {
 
     ldap.unbind(&mut lp);
     assert!(!ldap.is_open(&lp));
-    let late: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let late: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     assert!(matches!(late, Err(Error::State(_))), "{late:?}");
     finish(&mut lp, server);
 }
@@ -232,11 +189,11 @@ fn an_operation_before_the_connection_is_up_fails() {
             *put.borrow_mut() = Some(outcome);
         },
     );
-    let early: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let early: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     assert!(matches!(early, Err(Error::State(_))), "{early:?}");
-    turn_until(&mut lp, || up.borrow().is_some());
+    turn_until(&mut lp, SOON, || up.borrow().is_some());
     assert_eq!(up.take().unwrap().unwrap(), ldap);
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -257,7 +214,7 @@ fn rfc4511_4_4_1_a_notice_of_disconnection_closes_the_connection() {
         until_closed(&mut s);
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
-    let err: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let err: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     let err = err.unwrap_err();
     assert_eq!(err.code(), Some(ResultCode::UNAVAILABLE), "{err}");
     assert!(!ldap.is_open(&lp));
@@ -293,14 +250,14 @@ fn ldapi_runs_over_a_unix_socket() {
         .collect();
     let url: Url = format!("ldapi://{encoded}").parse().unwrap();
     let ldap = connect(&mut lp, &url, None);
-    let gss: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.bind_gssapi(lp, None, done));
+    let gss: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.bind_gssapi(lp, None, done));
     assert!(matches!(gss, Err(Error::Refused(_))), "{gss:?}");
     let connector = Connector::builder().unwrap().build();
-    let tls: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
+    let tls: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
     assert!(matches!(tls, Err(Error::Refused(_))), "{tls:?}");
-    let bound: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.bind_anonymous(lp, done));
+    let bound: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.bind_anonymous(lp, done));
     bound.unwrap();
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -311,7 +268,7 @@ fn a_refused_connect_is_reported() {
     let Some(mut lp) = new_loop() else { return };
     let (listener, addr) = listen();
     drop(listener);
-    let up: truenas_ldap::Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &resolver(), &url(addr, "ldap"), None, done);
     });
     match up {
@@ -369,7 +326,7 @@ fn layer_bind(lp: &mut Loop, ldap: Ldap) {
             (vec![0xa1], Step::Complete { token: vec![] }),
         ]),
     });
-    let bound: truenas_ldap::Result<client::Done> = run(lp, |lp, done| {
+    let bound: truenas_ldap::Result<client::Done> = wait(lp, |lp, done| {
         ldap.run(
             lp,
             |c| c.bind_gss(GssMechanism::Spnego, initiator, Protection::Integrity, ""),
@@ -404,7 +361,7 @@ fn rfc4422_3_7_a_layer_frames_what_follows_the_bind() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     layer_bind(&mut lp, ldap);
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -458,9 +415,9 @@ fn a_failed_first_gss_step_sends_nothing() {
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let dir = tempfile::tempdir().unwrap();
     let ccache = format!("FILE:{}", dir.path().join("none").display());
-    let bound: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.bind_gssapi(lp, Some(&ccache), done));
+    let bound: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.bind_gssapi(lp, Some(&ccache), done));
     assert!(matches!(bound, Err(Error::Gss(_))), "{bound:?}");
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -480,11 +437,11 @@ fn rfc4511_4_14_2_a_refused_start_tls_leaves_the_connection_as_it_was() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let connector = Connector::builder().unwrap().accept_any_certificate().build();
-    let tls: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
+    let tls: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
     let err = tls.unwrap_err();
     assert_eq!(err.code(), Some(ResultCode::UNAVAILABLE), "{err}");
     assert!(!ldap.is_tls(&lp));
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -655,7 +612,7 @@ fn ldaps_connects_under_kernel_tls() {
     let mut binding = b"tls-server-end-point:".to_vec();
     binding.extend(openssl::sha::sha256(&pki.cert.to_der().unwrap()));
     assert_eq!(ldap.channel_binding(&lp), Some(binding));
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -676,7 +633,7 @@ fn ldaps_refuses_a_server_it_does_not_trust() {
         }
     });
     let connector = Connector::builder().unwrap().build();
-    let up: truenas_ldap::Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &resolver(), &url(addr, "ldaps"), Some(&connector), done);
     });
     match up {
@@ -707,10 +664,10 @@ fn rfc4513_3_1_start_tls_moves_the_connection_under_kernel_tls() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let connector = pki.connector(dir.path());
-    let tls: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
+    let tls: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.start_tls(lp, &connector, done));
     tls.unwrap();
     assert!(ldap.is_tls(&lp));
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -824,20 +781,20 @@ fn a_refusal_keeps_the_connection_and_a_lost_one_stays_lost() {
         listener
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
-    let refused: truenas_ldap::Result<()> = run(&mut lp, |lp, done| {
+    let refused: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| {
         ldap.bind_simple(lp, "cn=admin", b"secret", done)
     });
     let err = refused.unwrap_err();
     assert_eq!(err.code(), Some(ResultCode::INVALID_CREDENTIALS), "{err}");
-    let bound: truenas_ldap::Result<()> = run(&mut lp, |lp, done| {
+    let bound: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| {
         ldap.bind_simple(lp, "cn=admin", b"secret", done)
     });
     bound.unwrap();
     let query = Query::new("dc=gone", Scope::Base, "(objectClass=*)");
-    let missing: truenas_ldap::Result<_> = run(&mut lp, |lp, done| ldap.search(lp, &query, done));
+    let missing: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| ldap.search(lp, &query, done));
     let err = missing.unwrap_err();
     assert_eq!(err.code(), Some(ResultCode::NO_SUCH_OBJECT), "{err}");
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     let lost: Rc<RefCell<Vec<Error>>> = Rc::default();
     for _ in 0..2 {
@@ -846,11 +803,11 @@ fn a_refusal_keeps_the_connection_and_a_lost_one_stays_lost() {
             lost.borrow_mut().push(found.unwrap_err())
         });
     }
-    turn_until(&mut lp, || lost.borrow().len() == 2);
+    turn_until(&mut lp, SOON, || lost.borrow().len() == 2);
     for err in lost.borrow().iter() {
         assert!(matches!(err, Error::Closed(_) | Error::Io(_)), "{err}");
     }
-    let late: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let late: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     assert!(matches!(late, Err(Error::State(_))), "{late:?}");
     let listener = server.join().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -881,7 +838,7 @@ fn a_wait_past_the_timeout_ends_the_connection() {
             timed_out.borrow_mut().push(outcome)
         });
     }
-    turn_until(&mut lp, || timed_out.borrow().len() == 2);
+    turn_until(&mut lp, SOON, || timed_out.borrow().len() == 2);
     for outcome in timed_out.take() {
         match outcome {
             Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::TimedOut),
@@ -893,7 +850,7 @@ fn a_wait_past_the_timeout_ends_the_connection() {
         waited >= Duration::from_millis(200) && waited < Duration::from_secs(10),
         "{waited:?}"
     );
-    let late: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let late: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     assert!(matches!(late, Err(Error::State(_))), "{late:?}");
 }
 
@@ -934,7 +891,7 @@ fn rfc2696_pages_follow_the_cookie() {
     let walk = |lp: &mut Loop, stop: bool| -> truenas_ldap::Result<()> {
         pages.borrow_mut().clear();
         let seen = Rc::clone(&pages);
-        run(lp, |lp, done| {
+        wait(lp, |lp, done| {
             ldap.pages(
                 lp,
                 &query,
@@ -958,7 +915,7 @@ fn rfc2696_pages_follow_the_cookie() {
     assert!(pages.borrow().is_empty(), "{:?}", pages.borrow());
     walk(&mut lp, true).unwrap();
     assert_eq!(*pages.borrow(), [vec!["cn=e"]]);
-    let none: truenas_ldap::Result<()> = run(&mut lp, |lp, done| {
+    let none: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| {
         ldap.pages(lp, &query, 0, |lp, _, next| next.more(lp), done);
     });
     assert!(matches!(none, Err(Error::Refused(_))), "{none:?}");
@@ -1005,10 +962,10 @@ fn a_walk_waits_for_its_page_to_be_handed_back() {
         },
         move |_, walked| *end.borrow_mut() = Some(walked),
     );
-    turn_until(&mut lp, || held.borrow().is_some());
-    turn_until(&mut lp, || heard.try_recv().is_ok());
+    turn_until(&mut lp, SOON, || held.borrow().is_some());
+    turn_until(&mut lp, SOON, || heard.try_recv().is_ok());
     held.take().unwrap().more(&mut lp);
-    turn_until(&mut lp, || held.borrow().is_some());
+    turn_until(&mut lp, SOON, || held.borrow().is_some());
     assert_eq!(*seen.borrow(), [vec!["cn=a"], vec!["cn=b"]]);
     for _ in 0..5 {
         lp.turn(Some(Duration::from_millis(20))).unwrap();
@@ -1051,7 +1008,7 @@ fn a_message_past_16_mib_is_taken() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let query = Query::new("dc=x", Scope::Base, "(objectClass=*)");
-    let found = run(&mut lp, |lp, done| ldap.search(lp, &query, done)).unwrap();
+    let found = wait(&mut lp, |lp, done| ldap.search(lp, &query, done)).unwrap();
     let values = &found.entries[0].get("member").unwrap().values;
     assert_eq!(values.len(), 1);
     assert_eq!(values[0].len(), 17 << 20);
@@ -1071,7 +1028,7 @@ fn a_message_past_the_bound_is_refused() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let query = Query::new("dc=x", Scope::Base, "(objectClass=*)");
-    let err = run(&mut lp, |lp, done| ldap.search(lp, &query, done)).unwrap_err();
+    let err = wait(&mut lp, |lp, done| ldap.search(lp, &query, done)).unwrap_err();
     assert!(matches!(err, Error::Closed(CloseReason::TooLarge)), "{err}");
     finish(&mut lp, server);
 }
@@ -1096,7 +1053,7 @@ fn parts(parts: Vec<Part>) -> (Url, JoinHandle<()>) {
 
 fn members(lp: &mut Loop, ldap: Ldap) -> truenas_ldap::Result<Vec<String>> {
     let values: truenas_ldap::Result<Vec<Vec<u8>>> =
-        run(lp, |lp, done| ldap.values(lp, "dc=x", "member", done));
+        wait(lp, |lp, done| ldap.values(lp, "dc=x", "member", done));
     values.map(strings)
 }
 
@@ -1142,7 +1099,7 @@ fn ms_adts_a_whole_attribute_is_asked_for_once() {
         attributes: &["member"],
         ..Query::new("dc=x", Scope::Base, "(objectClass=*)")
     };
-    let found: truenas_ldap::Result<_> = run(&mut lp, |lp, done| ldap.search(lp, &query, done));
+    let found: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| ldap.search(lp, &query, done));
     let found = found.unwrap();
     let range = Range {
         low: 0,
@@ -1172,10 +1129,11 @@ fn ms_adts_the_rest_follows_the_part_of_a_search() {
         attributes: &["member"],
         ..Query::new("dc=x", Scope::Base, "(objectClass=*)")
     };
-    let found: truenas_ldap::Result<_> = run(&mut lp, |lp, done| ldap.search(lp, &query, done));
+    let found: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| ldap.search(lp, &query, done));
     let entry = found.unwrap().entries.remove(0);
-    let rest: truenas_ldap::Result<Vec<Vec<u8>>> =
-        run(&mut lp, |lp, done| ldap.rest_of_values(lp, entry, "member", done));
+    let rest: truenas_ldap::Result<Vec<Vec<u8>>> = wait(&mut lp, |lp, done| {
+        ldap.rest_of_values(lp, entry, "member", &[], done)
+    });
     assert_eq!(strings(rest.unwrap()), ["a", "b", "c"]);
     let whole = Entry {
         dn: "dc=x".into(),
@@ -1184,9 +1142,53 @@ fn ms_adts_the_rest_follows_the_part_of_a_search() {
             values: vec![b"d".to_vec()],
         }],
     };
-    let given: truenas_ldap::Result<Vec<Vec<u8>>> =
-        run(&mut lp, |lp, done| ldap.rest_of_values(lp, whole, "member", done));
+    let given: truenas_ldap::Result<Vec<Vec<u8>>> = wait(&mut lp, |lp, done| {
+        ldap.rest_of_values(lp, whole, "member", &[], done)
+    });
     assert_eq!(strings(given.unwrap()), ["d"]);
+    ldap.close(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// [MS-ADTS] 3.1.1.3.1.3.3, with the control of RFC 4511 §4.1.11 written out by hand.
+#[test]
+fn ms_adts_the_rest_is_asked_for_with_the_controls_given() {
+    let Some(mut lp) = new_loop() else { return };
+    let oid = "1.2.840.113556.1.4.529";
+    // Control: controlType, then criticality TRUE.
+    let control = tlv(0x30, &[tlv(0x04, oid.as_bytes()), tlv(0x01, &[0xff])].concat());
+    let (listener, addr) = listen();
+    let server = serve(listener, move |mut s| {
+        let asked = search_of("dc=x", 0, &["member;range=2-*"]);
+        expect_bytes(&mut s, &message(1, &asked, &[control]));
+        let part = entry_of("dc=x", &[("member;range=2-*", vec!["c"])]);
+        s.write_all(&message(1, &part, &[])).unwrap();
+        s.write_all(&message(1, &ldap_result(0x65, 0), &[])).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let entry = Entry {
+        dn: "dc=x".into(),
+        attributes: vec![
+            Attribute {
+                name: "member".into(),
+                values: Vec::new(),
+            },
+            Attribute {
+                name: "member;range=0-1".into(),
+                values: vec![b"a".to_vec(), b"b".to_vec()],
+            },
+        ],
+    };
+    let controls = [Control {
+        oid: oid.into(),
+        critical: true,
+        value: None,
+    }];
+    let rest: truenas_ldap::Result<Vec<Vec<u8>>> = wait(&mut lp, |lp, done| {
+        ldap.rest_of_values(lp, entry, "member", &controls, done)
+    });
+    assert_eq!(strings(rest.unwrap()), ["a", "b", "c"]);
     ldap.close(&mut lp);
     finish(&mut lp, server);
 }
@@ -1209,7 +1211,7 @@ fn ms_adts_values_in_steps_follow_a_short_part() {
         ),
     ]);
     let ldap = connect(&mut lp, &url, None);
-    let values: truenas_ldap::Result<Vec<Vec<u8>>> = run(&mut lp, |lp, done| {
+    let values: truenas_ldap::Result<Vec<Vec<u8>>> = wait(&mut lp, |lp, done| {
         ldap.values_in_steps(lp, "dc=x", "member", 2, done)
     });
     assert_eq!(strings(values.unwrap()), ["a", "b", "c", "d"]);
@@ -1260,18 +1262,18 @@ fn range_arguments_are_refused() {
     });
     let ldap = connect(&mut lp, &url(addr, "ldap"), None);
     let refused: [truenas_ldap::Result<Vec<Vec<u8>>>; 3] = [
-        run(&mut lp, |lp, done| {
+        wait(&mut lp, |lp, done| {
             ldap.values_in_steps(lp, "dc=x", "member", 0, done)
         }),
-        run(&mut lp, |lp, done| {
+        wait(&mut lp, |lp, done| {
             ldap.values(lp, "dc=x", "member;range=0-*", done)
         }),
-        run(&mut lp, |lp, done| ldap.values(lp, "dc=x", "", done)),
+        wait(&mut lp, |lp, done| ldap.values(lp, "dc=x", "", done)),
     ];
     for result in refused {
         assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
     }
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -1323,29 +1325,29 @@ fn rfc4511_updates_and_extended_operations() {
         values: values.iter().map(|value| value.as_bytes().to_vec()).collect(),
     };
     let cn = [attribute("cn", &["x"])];
-    let added: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.add(lp, "cn=x", &cn, done));
+    let added: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.add(lp, "cn=x", &cn, done));
     added.unwrap();
     let changes = [
         Modification::Add(attribute("description", &["a"])),
         Modification::Delete(attribute("description", &[])),
         Modification::Replace(attribute("description", &["b"])),
     ];
-    let changed: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.modify(lp, "cn=x", &changes, done));
+    let changed: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.modify(lp, "cn=x", &changes, done));
     changed.unwrap();
-    let deleted: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
     deleted.unwrap();
-    let answer: truenas_ldap::Result<_> = run(&mut lp, |lp, done| {
+    let answer: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| {
         ldap.extended(lp, "1.3.6.1.4.1.4203.1.11.3", None, done)
     });
     let answer = answer.unwrap();
     assert_eq!(answer.oid, None);
     assert_eq!(answer.value.as_deref(), Some(&b"dn:cn=x"[..]));
-    let refused: truenas_ldap::Result<_> = run(&mut lp, |lp, done| {
+    let refused: truenas_ldap::Result<_> = wait(&mut lp, |lp, done| {
         ldap.extended(lp, "1.3.6.1.4.1.4203.1.11.1", Some(&[0x30, 0x00]), done);
     });
     let err = refused.unwrap_err();
     assert_eq!(err.code(), Some(ResultCode::UNWILLING_TO_PERFORM), "{err}");
-    let identity: truenas_ldap::Result<String> = run(&mut lp, |lp, done| ldap.whoami(lp, done));
+    let identity: truenas_ldap::Result<String> = wait(&mut lp, |lp, done| ldap.whoami(lp, done));
     assert_eq!(identity.unwrap(), "u:alice");
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -1410,7 +1412,7 @@ fn a_client_certificate_is_presented() {
         .unwrap()
         .build();
     let ldap = connect(&mut lp, &url(addr, "ldaps"), Some(&connector));
-    let bound: truenas_ldap::Result<()> = run(&mut lp, |lp, done| ldap.bind_external(lp, done));
+    let bound: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.bind_external(lp, done));
     bound.unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
@@ -1446,7 +1448,7 @@ fn connections_on_one_loop_keep_apart() {
             found.borrow_mut().push((ldap, dns(answer.unwrap().entries)));
         });
     }
-    turn_until(&mut lp, || found.borrow().len() == 2);
+    turn_until(&mut lp, SOON, || found.borrow().len() == 2);
     let mut found = found.take();
     found.sort_by_key(|(ldap, _)| *ldap == b);
     assert_eq!(
@@ -1501,7 +1503,7 @@ fn a_host_name_comes_from_the_callers_resolver() {
     let named: Url = format!("ldap://directory.example.test:{}", addr.port())
         .parse()
         .unwrap();
-    let up: truenas_ldap::Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &resolver, &named, None, done);
     });
     let ldap = up.unwrap();
@@ -1509,7 +1511,7 @@ fn a_host_name_comes_from_the_callers_resolver() {
     let missing: Url = format!("ldap://missing.example.test:{}", addr.port())
         .parse()
         .unwrap();
-    let up: truenas_ldap::Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &resolver, &missing, None, done);
     });
     assert!(matches!(up, Err(Error::Resolve(_))), "{up:?}");
@@ -1519,7 +1521,7 @@ fn a_host_name_comes_from_the_callers_resolver() {
 fn a_connect_closed_before_it_ends_fails() {
     let Some(mut lp) = new_loop() else { return };
     let (_listener, addr) = listen();
-    let up: truenas_ldap::Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: truenas_ldap::Result<Ldap> = wait(&mut lp, |lp, done| {
         let ldap = Ldap::connect(lp, &resolver(), &url(addr, "ldap"), None, done);
         ldap.close(lp);
     });

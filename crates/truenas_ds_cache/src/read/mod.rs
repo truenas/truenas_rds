@@ -17,11 +17,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use truenas_ad::cache::DcCache;
 use truenas_ad::client::{Directory, Locator};
-use truenas_ad::{DcFlags, ForestMember, TRUST_TYPE_UPLEVEL, Trust};
+use truenas_ad::extended_dn::{self, ExtendedDn};
+use truenas_ad::{DcFlags, ForestMember, Sid, TRUST_TYPE_UPLEVEL, Trust};
 use truenas_dns::Target;
 use truenas_dns::cache::Cache;
 use truenas_dns::client::Resolver;
 use truenas_krb5::Ccache;
+use truenas_ldap::Control;
 use truenas_ldap::client::{Attribute, Connector, Entry, Ldap, Loop, Next, Query, Url};
 use truenas_ros::net::client::JoinError;
 
@@ -111,17 +113,17 @@ pub(crate) fn trusted_domains(
     let Kind::Ad(ad) = &joined.kind else {
         return (Vec::new(), Vec::new());
     };
-    let mut reachable: Vec<(&str, &str)> = found
+    let mut reachable: Vec<(&str, &str, Option<&Sid>)> = found
         .members
         .iter()
         .filter(|member| !member.netbios_name.eq_ignore_ascii_case(&ad.netbios_name))
-        .map(|member| (member.dns_name.as_str(), member.netbios_name.as_str()))
+        .map(|member| (member.dns_name.as_str(), member.netbios_name.as_str(), None))
         .collect();
     for trust in found.trusts.iter().filter(|trust| trust.trusts_us()) {
         if trust.kind == TRUST_TYPE_UPLEVEL
             && let Some(netbios) = &trust.netbios_name
         {
-            reachable.push((&trust.dns_name, netbios));
+            reachable.push((&trust.dns_name, netbios, trust.sid.as_ref()));
         }
         if trust.is_forest() {
             reachable.extend(
@@ -129,16 +131,22 @@ pub(crate) fn trusted_domains(
                     .forest
                     .iter()
                     .filter(|domain| domain.enabled())
-                    .map(|domain| (domain.dns_name.as_str(), domain.netbios_name.as_str())),
+                    .map(|domain| {
+                        (
+                            domain.dns_name.as_str(),
+                            domain.netbios_name.as_str(),
+                            Some(&domain.sid),
+                        )
+                    }),
             );
         }
     }
     let mut read = Vec::new();
     let mut passed_over = Vec::new();
     for trusted in trusted {
-        let Some((dns_name, netbios)) = reachable
+        let Some((dns_name, netbios, sid)) = reachable
             .iter()
-            .find(|(_, netbios)| netbios.eq_ignore_ascii_case(&trusted.netbios_name))
+            .find(|(_, netbios, _)| netbios.eq_ignore_ascii_case(&trusted.netbios_name))
         else {
             passed_over.push(trusted.netbios_name.clone());
             continue;
@@ -161,6 +169,7 @@ pub(crate) fn trusted_domains(
                 trusted_domains: false,
                 idmap: trusted.idmap.clone(),
                 homedir: ad.homedir.clone(),
+                sid: sid.cloned(),
             }),
             name,
         });
@@ -595,6 +604,7 @@ pub(crate) fn certificate_keys(
     entries: &[Entry],
     certificate: &str,
     alt_security: Option<&str>,
+    key: impl Fn(&Entry) -> Option<String>,
 ) -> std::collections::HashMap<String, Vec<Vec<u8>>> {
     let mut keys = std::collections::HashMap::new();
     for entry in entries {
@@ -618,8 +628,10 @@ pub(crate) fn certificate_keys(
                     .filter_map(|value| crate::certificate::alt_security(value)),
             );
         }
-        if !held.is_empty() {
-            keys.insert(dn_key(&entry.dn), held);
+        if !held.is_empty()
+            && let Some(key) = key(entry)
+        {
+            keys.insert(key, held);
         }
     }
     keys
@@ -701,9 +713,7 @@ fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-pub(crate) fn later<T: 'static>(lp: &mut Loop, done: Callback<T>, outcome: Result<T>) {
-    lp.timer(Duration::ZERO, move |lp| done(lp, outcome));
-}
+pub(crate) use truenas_rds_common::event_loop::later;
 
 pub(crate) fn joined(join: JoinError, what: &'static str) -> Error {
     match join {
@@ -779,21 +789,11 @@ fn with_ticket(
     );
 }
 
-fn host_name(host: &str) -> bool {
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-}
-
 fn named<'s>(domain: &Domain, servers: &'s [String]) -> Result<Vec<&'s String>> {
     let mut last = Error::Locate(format!("no servers of {}", domain.name));
     let mut named = Vec::new();
     for server in servers {
-        if host_name(server) {
+        if truenas_dns::name::is_plain_name(server) {
             named.push(server);
         } else {
             last = Error::Locate(format!(
@@ -1202,6 +1202,11 @@ fn stream_with<R: Weighed + Send + 'static>(
     }));
     let make = Rc::new(RefCell::new(make));
     let ending = Rc::clone(&walk);
+    let controls: Rc<[Control<'static>]> = query.controls.iter().cloned().map(Control::into_owned).collect();
+    let extended = query
+        .controls
+        .iter()
+        .any(|control| control.oid == extended_dn::OID);
     ldap.pages(
         lp,
         query,
@@ -1211,12 +1216,20 @@ fn stream_with<R: Weighed + Send + 'static>(
                 return next.stop(lp);
             }
             entries.retain(keep);
+            if extended {
+                for entry in &mut entries {
+                    if let Some(plain) = ExtendedDn::parse(&entry.dn) {
+                        entry.dn = plain.dn.to_owned();
+                    }
+                }
+            }
             let (walk, make) = (Rc::clone(&walk), Rc::clone(&make));
             whole_values(
                 lp,
                 ldap,
                 entries,
                 ranged.clone(),
+                Rc::clone(&controls),
                 Box::new(move |lp, entries| {
                     let records = entries.and_then(|entries| (make.borrow_mut())(entries));
                     let records = match records {
@@ -1333,13 +1346,14 @@ fn whole_values(
     ldap: Ldap,
     entries: Vec<Entry>,
     attribute: Option<Rc<str>>,
+    controls: Rc<[Control<'static>]>,
     done: Callback<Vec<Entry>>,
 ) {
     let Some(attribute) = attribute else {
         return done(lp, Ok(entries));
     };
     let next = entries.iter().position(|entry| entry.range(&attribute).is_some());
-    rest_from(lp, ldap, entries, next, attribute, done);
+    rest_from(lp, ldap, entries, next, attribute, controls, done);
 }
 
 fn rest_from(
@@ -1348,6 +1362,7 @@ fn rest_from(
     mut entries: Vec<Entry>,
     at: Option<usize>,
     attribute: Rc<str>,
+    controls: Rc<[Control<'static>]>,
     done: Callback<Vec<Entry>>,
 ) {
     let Some(at) = at else {
@@ -1364,7 +1379,8 @@ fn rest_from(
             .collect(),
     };
     let name = Rc::clone(&attribute);
-    ldap.rest_of_values(lp, part, &attribute, move |lp, values| match values {
+    let asked = Rc::clone(&controls);
+    ldap.rest_of_values(lp, part, &attribute, &asked, move |lp, values| match values {
         Ok(values) => {
             let entry = &mut entries[at];
             entry.attributes.retain(|given| !of(&given.name, &name));
@@ -1376,7 +1392,7 @@ fn rest_from(
                 .iter()
                 .position(|entry| entry.range(&name).is_some())
                 .map(|after| at + 1 + after);
-            rest_from(lp, ldap, entries, next, name, done);
+            rest_from(lp, ldap, entries, next, name, controls, done);
         }
         Err(err) => done(lp, Err(Error::Ldap(err))),
     });
@@ -1423,7 +1439,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use truenas_ldap::client::{self, Entry, Ldap, Options, Query, Resolver, Url};
+    use truenas_ldap::client::{Entry, Ldap, Query, Resolver, Url};
     use truenas_ldap::extended::PagedResults;
     use truenas_ldap::{LdapResult, Message, Op, PartialAttribute, ResultCode, Scope, SearchResultEntry};
 
@@ -1435,12 +1451,13 @@ mod tests {
         ForestDomain, ForestMember, TRUST_ATTRIBUTE_FOREST_TRANSITIVE, TRUST_TYPE_UPLEVEL, Trust,
     };
 
-    use super::{Limits, Trusts, host_name, named, stream_with, text, trusted_domains};
+    use super::{Limits, Trusts, named, stream_with, text, texts, trusted_domains};
     use crate::config::Config;
     use crate::config::Kind;
     use crate::error::Error;
     use crate::model::{Identity, User};
     use crate::store::{Cache, Page, Staging};
+    use truenas_ad::extended_dn;
 
     #[test]
     fn servers_are_dns_names() {
@@ -1462,8 +1479,6 @@ mod tests {
             };
             assert!(reason.contains("is not a DNS name"), "{reason}");
         }
-        assert!(host_name("dc_1.ad-1.example"));
-        assert!(host_name(&"a".repeat(63)));
     }
 
     const PAGES: usize = 12;
@@ -1504,16 +1519,8 @@ mod tests {
 
     #[test]
     fn batches_wait_for_the_one_being_put() {
-        let mut lp = match client::new_loop(&Options::default()) {
-            Ok(lp) => lp,
-            Err(err) => {
-                assert!(
-                    std::env::var_os("TRUENAS_LDAP_REQUIRE_IO_URING").is_none_or(|gate| gate != "1"),
-                    "io_uring is unavailable: {err}"
-                );
-                eprintln!("skipped: io_uring is unavailable: {err}");
-                return;
-            }
+        let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+            return;
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1646,6 +1653,150 @@ mod tests {
         assert_eq!(cache.users(&all).unwrap().len(), PAGES * 3);
     }
 
+    fn put_nothing(_: &mut Staging, _: Vec<(String, User)>) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    /// [MS-ADTS] 3.1.1.3.4.1.5 and 3.1.1.3.1.3.3, an extended DN on the entry of a search that gives a part of
+    /// an attribute.
+    #[test]
+    fn an_extended_dn_is_read_as_its_dn_and_the_rest_with_the_controls_of_its_search() {
+        let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+            return;
+        };
+        let extended = "<GUID=b3d4bfbd3c45ee4298e27b4a698a61b8>;CN=Ops,DC=x";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let asked = [
+                (
+                    "dc=x",
+                    "member",
+                    vec![("member", vec![]), ("member;range=0-0", vec!["a"])],
+                ),
+                (
+                    "CN=Ops,DC=x",
+                    "member;range=1-*",
+                    vec![("member;range=1-*", vec!["b"])],
+                ),
+            ];
+            for (base, attribute, attributes) in asked {
+                let bytes = receive(&mut stream).unwrap();
+                let message = Message::decode(&bytes).unwrap();
+                let Op::SearchRequest(request) = &message.op else {
+                    panic!("{message:?}");
+                };
+                assert_eq!(
+                    (request.base.as_ref(), &request.attributes[..]),
+                    (base, &[Cow::Borrowed(attribute)][..])
+                );
+                assert!(
+                    message
+                        .controls
+                        .iter()
+                        .any(|control| control.oid == extended_dn::OID),
+                    "{message:?}"
+                );
+                let entry = SearchResultEntry {
+                    dn: Cow::Borrowed(extended),
+                    attributes: attributes
+                        .into_iter()
+                        .map(|(name, values)| PartialAttribute {
+                            name: Cow::Borrowed(name),
+                            values: values
+                                .into_iter()
+                                .map(|value| Cow::Borrowed(value.as_bytes()))
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                let controls = match PagedResults::find(&message.controls) {
+                    Some(_) => vec![
+                        PagedResults {
+                            size: 0,
+                            cookie: Cow::Borrowed(&b""[..]),
+                        }
+                        .control(false),
+                    ],
+                    None => Vec::new(),
+                };
+                let mut out = Message {
+                    id: message.id,
+                    op: Op::SearchResultEntry(entry),
+                    controls: Vec::new(),
+                }
+                .encode();
+                out.extend(
+                    Message {
+                        id: message.id,
+                        op: Op::SearchResultDone(LdapResult::new(ResultCode::SUCCESS)),
+                        controls,
+                    }
+                    .encode(),
+                );
+                stream.write_all(&out).unwrap();
+            }
+            while receive(&mut stream).is_some() {}
+        });
+        let url: Url = format!("ldap://127.0.0.1:{port}").parse().unwrap();
+        let up: Rc<RefCell<Option<Ldap>>> = Rc::default();
+        let put_up = Rc::clone(&up);
+        Ldap::connect(&mut lp, &Resolver::new(Vec::new()), &url, None, move |_, ldap| {
+            *put_up.borrow_mut() = Some(ldap.unwrap())
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while up.borrow().is_none() {
+            assert!(Instant::now() < deadline, "no connection");
+            lp.turn(Some(Duration::from_millis(20))).unwrap();
+        }
+        let ldap = up.take().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let slot = Rc::new(RefCell::new(Some(Staging::begin(dir.path()).unwrap())));
+        let seen: Rc<RefCell<Vec<Entry>>> = Rc::default();
+        let into = Rc::clone(&seen);
+        let make = move |entries: Vec<Entry>| {
+            into.borrow_mut().extend(entries);
+            Ok(Vec::new())
+        };
+        let controls = [extended_dn::control()];
+        let query = Query {
+            attributes: &["member"],
+            controls: &controls,
+            ..Query::new("dc=x", Scope::Subtree, "(objectClass=group)")
+        };
+        let ended: Rc<RefCell<Option<crate::error::Result<()>>>> = Rc::default();
+        let end = Rc::clone(&ended);
+        stream_with(
+            &mut lp,
+            ldap,
+            &query,
+            |_| true,
+            Some(Rc::from("member")),
+            &slot,
+            make,
+            put_nothing,
+            Box::new(move |_, walked| *end.borrow_mut() = Some(walked)),
+            Limits { records: 1, bytes: 1 },
+        );
+        while ended.borrow().is_none() {
+            assert!(Instant::now() < deadline, "the walk did not end");
+            lp.turn(Some(Duration::from_millis(20))).unwrap();
+        }
+        ended.take().unwrap().unwrap();
+        ldap.unbind(&mut lp);
+        while !server.is_finished() {
+            assert!(Instant::now() < deadline, "the unbind did not go out");
+            lp.turn(Some(Duration::from_millis(20))).unwrap();
+        }
+        server.join().unwrap();
+        let seen = seen.take();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].dn, "CN=Ops,DC=x");
+        assert_eq!(texts(&seen[0], "member"), ["a", "b"]);
+    }
+
     fn trust(
         dns_name: &str,
         netbios: &str,
@@ -1700,9 +1851,11 @@ mod tests {
              [trusted GONE]\nidmap = rid\nrange = 600-699\n\
              [trusted NOPE]\nidmap = rid\nrange = 700-799\nenumerate = no\n",
         );
+        let mut brook = trust("Brook.Example", "brook", 3, 0, Vec::new());
+        brook.sid = Some("S-1-5-21-4-5-6".parse().unwrap());
         let found = Trusts {
             trusts: vec![
-                trust("Brook.Example", "brook", 3, 0, Vec::new()),
+                brook,
                 trust("oneway.example", "ONEWAY", 2, 0, Vec::new()),
                 trust(
                     "forest.example",
@@ -1739,6 +1892,21 @@ mod tests {
         assert!(!brook.default_domain && !brook.trusted_domains && brook.servers.is_empty());
         assert_eq!(read[0].credentials, config.domains[0].credentials);
         assert!(read[0].enumerate);
+        let sids: Vec<Option<String>> = read
+            .iter()
+            .map(|domain| match &domain.kind {
+                Kind::Ad(ad) => ad.sid.as_ref().map(ToString::to_string),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            sids,
+            [
+                Some("S-1-5-21-4-5-6".to_owned()),
+                None,
+                Some("S-1-5-21-7-8-9".to_owned())
+            ]
+        );
     }
 
     #[test]
@@ -1761,16 +1929,8 @@ mod tests {
 
     #[test]
     fn the_dc_that_a_bind_used_is_kept() {
-        let mut lp = match client::new_loop(&Options::default()) {
-            Ok(lp) => lp,
-            Err(err) => {
-                assert!(
-                    std::env::var_os("TRUENAS_LDAP_REQUIRE_IO_URING").is_none_or(|gate| gate != "1"),
-                    "io_uring is unavailable: {err}"
-                );
-                eprintln!("skipped: io_uring is unavailable: {err}");
-                return;
-            }
+        let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+            return;
         };
         let dir = tempfile::tempdir().unwrap();
         let dcs = DcCache::new(&truenas_dns::cache::Cache::open(dir.path()).unwrap()).unwrap();

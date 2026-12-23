@@ -3,14 +3,16 @@
 //! [`DcCache`]: the domain controllers that the locator found and that clients used, in two tables of a
 //! `truenas_dns` cache, which the processes of a host share.
 //!
-//! The locator's answer for a domain is kept under the domain's DNS name and under its NetBIOS name, so that
-//! either finds it. It is the DC's address, then the NETLOGON_NT_VERSION options and the reply of [MS-ADTS]
+//! The locator's answer for a domain is kept under the DNS name that was searched, and only where the reply
+//! names that domain as the DC's own, since a name that a reply claims for itself is no proof that the DC
+//! serves it. It is the DC's address, then the NETLOGON_NT_VERSION options and the reply of [MS-ADTS]
 //! 6.3.1.9 that [`Netlogon::encode`] writes. A DC that a client used, and the DC that joined this host to a
-//! domain, are kept under the domain's DNS name as their addresses. Every entry starts with its version.
+//! domain, are kept under the domain's DNS name as their addresses. Every entry starts with its version, and
+//! an entry of another version is not read.
 //!
 //! An entry's key is its kind and then a name. The locator's answer is kept under `dns:` and the DNS name in
-//! lower case, and under `netbios:` and the NetBIOS name in upper case. The DC that a client last used is
-//! kept under `used:` and the DNS name in lower case, and the DC of a join under `join:` and the same name.
+//! lower case. The DC that a client last used is kept under `used:` and the DNS name in lower case, and the DC
+//! of a join under `join:` and the same name.
 //!
 //! An address is its tag and then its bytes in network order: 4 and four bytes, or 6 and sixteen bytes, then
 //! the port in two bytes, and for IPv6 the scope in four bytes. Every number is big-endian.
@@ -21,7 +23,7 @@ use std::time::{Duration, SystemTime};
 use truenas_dns::cache::{Cache, Table};
 
 use crate::error::Result;
-use crate::locate::DomainController;
+use crate::locate::{DomainController, same_domain};
 use crate::ping::Netlogon;
 
 /// How long the locator's answer for a domain is kept, unless [`DcCache::set_located_lifetime`] says
@@ -42,13 +44,12 @@ pub const LOCATED_TABLE: &str = "ad.located";
 /// The table of the DCs that clients used and that joined this host to a domain.
 pub const AFFINITY_TABLE: &str = "ad.affinity";
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 const V4: u8 = 4;
 const V6: u8 = 6;
 
 const DNS: &str = "dns:";
-const NETBIOS: &str = "netbios:";
 const JOIN: &str = "join:";
 const USED: &str = "used:";
 
@@ -89,25 +90,21 @@ impl DcCache {
         self.join_lifetime = lifetime;
     }
 
-    /// The DC that the locator last found for the domain `name`, its DNS name or its NetBIOS name, where the
-    /// entry counts at `now`. A name matches whatever its case.
+    /// The DC that the locator last found for the domain whose DNS name is `name`, where the entry counts at
+    /// `now`. A name matches whatever its case and with or without a final dot.
     pub fn located(&self, name: &str, now: SystemTime) -> Result<Option<DomainController>> {
-        for key in [dns_key(DNS, name), netbios_key(name)] {
-            if let Some(found) = self
-                .located
-                .get(&key, now)?
-                .and_then(|payload| read_located(&payload))
-            {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .located
+            .get(&dns_key(DNS, name), now)?
+            .and_then(|payload| read_located(&payload)))
     }
 
-    /// Keep `found`, the DC that the locator found for `domain` at `now`, under `domain`, under the DNS name
-    /// that the DC gives the domain where that is another, and under the domain's NetBIOS name. A reply that
-    /// cannot be encoded is not kept. Whether it was kept.
+    /// Keep `found`, the DC that the locator found for `domain` at `now`, under `domain`. A reply that names
+    /// another domain as the DC's own and a reply that cannot be encoded are not kept. Whether it was kept.
     pub fn store_located(&self, domain: &str, found: &DomainController, now: SystemTime) -> Result<bool> {
+        if !same_domain(&found.netlogon.domain, domain) {
+            return Ok(false);
+        }
         let Ok((netlogon, asked)) = found.netlogon.encode() else {
             return Ok(false);
         };
@@ -115,16 +112,9 @@ impl DcCache {
         write_address(&mut payload, found.address);
         payload.extend_from_slice(&asked.to_be_bytes());
         payload.extend_from_slice(&netlogon);
-        let mut keys = vec![dns_key(DNS, domain), dns_key(DNS, &found.netlogon.domain)];
-        keys.dedup();
-        if !found.netlogon.netbios_domain.is_empty() {
-            keys.push(netbios_key(&found.netlogon.netbios_domain));
-        }
-        let mut kept = false;
-        for key in keys {
-            kept |= self.located.put(&key, &payload, now, self.located_lifetime)?;
-        }
-        Ok(kept)
+        Ok(self
+            .located
+            .put(&dns_key(DNS, domain), &payload, now, self.located_lifetime)?)
     }
 
     /// Keep `address`, a DC of `domain` that a client used at `now`, as the DC to try first.
@@ -163,8 +153,7 @@ impl DcCache {
         Ok(first)
     }
 
-    /// Remove the entries of `domain` that name the DC at `address`, which did not answer. The locator's
-    /// answer goes under each of the domain's names.
+    /// Remove the entries of `domain` that name the DC at `address`, which did not answer.
     pub fn forget(&self, domain: &str, address: SocketAddr, now: SystemTime) -> Result<()> {
         for key in [dns_key(JOIN, domain), dns_key(USED, domain)] {
             let payload = self.affinity.get(&key, now)?;
@@ -172,19 +161,13 @@ impl DcCache {
                 self.affinity.remove(&key)?;
             }
         }
-        let located = self.located.get(&dns_key(DNS, domain), now)?;
-        if let Some(found) = located.and_then(|payload| read_located(&payload))
-            && found.address == address
+        let key = dns_key(DNS, domain);
+        let located = self.located.get(&key, now)?;
+        if located
+            .and_then(|payload| read_located(&payload))
+            .is_some_and(|found| found.address == address)
         {
-            let mut keys = vec![
-                dns_key(DNS, domain),
-                dns_key(DNS, &found.netlogon.domain),
-                netbios_key(&found.netlogon.netbios_domain),
-            ];
-            keys.dedup();
-            for key in keys {
-                self.located.remove(&key)?;
-            }
+            self.located.remove(&key)?;
         }
         Ok(())
     }
@@ -205,10 +188,6 @@ impl DcCache {
 fn dns_key(prefix: &str, name: &str) -> Vec<u8> {
     let name = name.strip_suffix('.').unwrap_or(name);
     format!("{prefix}{}", name.to_ascii_lowercase()).into_bytes()
-}
-
-fn netbios_key(name: &str) -> Vec<u8> {
-    format!("{NETBIOS}{}", name.to_ascii_uppercase()).into_bytes()
 }
 
 fn write_address(bytes: &mut Vec<u8>, address: SocketAddr) {

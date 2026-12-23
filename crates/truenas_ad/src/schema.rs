@@ -10,7 +10,7 @@
 
 use truenas_ldap::syntax::{self, DirectoryString, Syntax};
 
-use crate::sid::Sid;
+use crate::Sid;
 
 const GUID_LEN: usize = 16;
 
@@ -103,18 +103,26 @@ truenas_ldap::attribute_types! {
     ACCOUNT_EXPIRES: LargeInteger = "accountExpires";
     /// The account's display name.
     DISPLAY_NAME: UnicodeString = "displayName";
+    /// The DNS name of a computer, [MS-ADA1] 2.185.
+    DNS_HOST_NAME: UnicodeString = "dNSHostName";
     /// The DNS name of a naming context, on its `crossRef`.
     DNS_ROOT: UnicodeString = "dnsRoot";
     /// A trusted domain's NetBIOS name.
     FLAT_NAME: UnicodeString = "flatName";
     /// A group's scope and whether it is for security, [MS-ADTS] 2.2.12.
     GROUP_TYPE: Integer = "groupType";
+    /// The version of the account's current keys, which the DC works out as it answers, [MS-ADA2] 2.365.
+    KEY_VERSION_NUMBER: Integer = "msDS-KeyVersionNumber";
     /// The object's GUID, which never changes.
     OBJECT_GUID: Guid = "objectGUID";
     /// The SID of an account, a group or a domain.
     OBJECT_SID: SidString = "objectSid";
     /// A domain's NetBIOS name, on the `crossRef` of its naming context.
     NETBIOS_NAME: UnicodeString = "nETBIOSName";
+    /// A computer's operating system, [MS-ADA3] 2.53.
+    OPERATING_SYSTEM: UnicodeString = "operatingSystem";
+    /// The version of a computer's operating system, [MS-ADA3] 2.56.
+    OPERATING_SYSTEM_VERSION: UnicodeString = "operatingSystemVersion";
     /// The RID of the account's primary group.
     PRIMARY_GROUP_ID: Integer = "primaryGroupID";
     /// When the password was last set, as a FILETIME.
@@ -123,6 +131,10 @@ truenas_ldap::attribute_types! {
     SAM_ACCOUNT_NAME: UnicodeString = "sAMAccountName";
     /// A trusted domain's SID.
     SECURITY_IDENTIFIER: SidString = "securityIdentifier";
+    /// The account's service principal names, [MS-ADA3] 2.253.
+    SERVICE_PRINCIPAL_NAME: UnicodeString = "servicePrincipalName";
+    /// The encryption types that the account's keys may be of, [MS-ADA2] 2.481 and [MS-KILE] 2.2.7.
+    SUPPORTED_ENCRYPTION_TYPES: Integer = "msDS-SupportedEncryptionTypes";
     /// The SIDs of the groups that an object is in, [MS-ADTS] 3.1.1.4.5.19.
     TOKEN_GROUPS: SidString = "tokenGroups";
     /// A trust's attributes.
@@ -139,6 +151,8 @@ truenas_ldap::attribute_types! {
     USER_ACCOUNT_CONTROL: Integer = "userAccountControl";
     /// The flags that the DC works out as it answers, [MS-ADTS] 3.1.1.4.5.17.
     USER_ACCOUNT_CONTROL_COMPUTED: Integer = "msDS-User-Account-Control-Computed";
+    /// The account's password, which may only be written, [MS-ADA3] 2.332 and [MS-ADTS] 3.1.1.3.1.5.1.
+    UNICODE_PWD: Octets = "unicodePwd";
     /// The account's user principal name.
     USER_PRINCIPAL_NAME: UnicodeString = "userPrincipalName";
 }

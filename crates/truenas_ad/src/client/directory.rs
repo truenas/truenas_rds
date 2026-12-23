@@ -6,17 +6,17 @@ use std::rc::Rc;
 use truenas_ldap::client::{Entry, Ldap, Loop, Query};
 use truenas_ldap::{ResultCode, Scope};
 
+use crate::Sid;
 use crate::directory::{Account, ForestMember, Group, Trust, required, token_groups};
 use crate::error::{Error, Result};
 use crate::schema;
-use crate::sid::Sid;
 
 const NO_ATTRIBUTES: &str = "1.1";
 
 const ANY_ENTRY: &str = "(objectClass=*)";
 
-/// A domain's directory, read through one connection on a loop that is bound as whoever reads. Each read runs
-/// its callback once it ends, as the connection's operations do.
+/// A domain's directory, read and changed through one connection on a loop that is bound as whoever reads or
+/// changes it. Each operation runs its callback once it ends, as the connection's operations do.
 #[derive(Clone, Debug)]
 pub struct Directory {
     ldap: Ldap,
@@ -191,7 +191,7 @@ impl Directory {
         });
     }
 
-    fn read(
+    pub(crate) fn read(
         &self,
         lp: &mut Loop,
         dn: &str,

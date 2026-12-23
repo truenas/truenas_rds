@@ -172,7 +172,7 @@ impl Initiator {
             ));
         }
         let raw = std::mem::replace(&mut self.context, std::ptr::null_mut());
-        Ok(Context::new(raw, None, self.settled.take(), self.flags))
+        Ok(Context::new(raw, None, self.settled.take(), self.flags, None))
     }
 }
 

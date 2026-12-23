@@ -6,12 +6,10 @@
 mod on_loop;
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::TcpStream;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use truenas_testkit::samba;
 
 use on_loop::Conn;
 use truenas_ds_client::winbind::{self, SidType, TrustKind};
@@ -30,147 +28,41 @@ const SERVICE: &str = "svc-nas";
 const ADMIN_PASSWORD: &str = "Passw0rd-for-the-suite";
 const PASSWORD: &str = "Passw0rd-user";
 
-const KRB5_CONF: &str = "\
-[libdefaults]
-    default_realm = AD.TEST
-    dns_lookup_realm = false
-    dns_lookup_kdc = false
-    rdns = false
-    dns_canonicalize_hostname = false
-    qualify_shortname = \"\"
-    udp_preference_limit = 1
-[realms]
-    AD.TEST = {
-        kdc = 127.0.0.1
-    }
-[domain_realm]
-    .ad.test = AD.TEST
-    ad.test = AD.TEST
-";
-
-const HIDDEN: [&str; 4] = ["/run", "/var/lib/samba", "/var/cache/samba", "/var/log/samba"];
-
-const RIG: &str = r#"set -e
-T=$1
-PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
-unset KRB5_CONFIG KRB5CCNAME KRB5_KTNAME SMB_CONF_PATH
-mount --make-rprivate /
-ip link set lo up
-mount -t proc proc /proc
-for dir in @HIDDEN@; do
-    if [ -d "$dir" ]; then
-        mount -t tmpfs -o mode=0755 tmpfs "$dir"
-    fi
-done
-printf '127.0.0.1 localhost\n127.0.0.1 dc1.ad.test dc1\n' > "$T/hosts"
-printf 'nameserver 127.0.0.1\n' > "$T/resolv.conf"
-mount --bind "$T/hosts" /etc/hosts
-mount --bind "$T/resolv.conf" /etc/resolv.conf
-
-# Provisioning writes every setting of the configuration it loads into
-# the DC's, so it loads an empty one and not the host's.
-: > "$T/empty.conf"
-samba-tool domain provision --configfile="$T/empty.conf" \
-    --realm=AD.TEST --domain=ADTEST \
-    --server-role=dc --dns-backend=SAMBA_INTERNAL --use-rfc2307 \
-    --adminpass='@ADMIN@' --targetdir="$T/dc" --host-name=dc1 \
-    --host-ip=127.0.0.1 --option='interfaces = lo' \
-    --option='bind interfaces only = yes' \
-    --option="log file = $T/log.%m" > "$T/provision.log" 2>&1
-tool() {
-    samba-tool "$@" --configfile="$T/dc/etc/smb.conf" > "$T/tool.out" 2>&1 ||
-        { echo "samba-tool $*:"; cat "$T/tool.out"; exit 1; }
-}
-tool domain passwordsettings set --account-lockout-threshold=1
-for user in alice disabled expired locked svc-nas; do
-    tool user create "$user" '@PASSWORD@'
-done
-tool user create stale '@PASSWORD@' --must-change-at-next-login
-tool user disable disabled
-tool user setexpiry expired --days=0
-tool spn add host/nas1.ad.test svc-nas
-tool group add dsops
-tool group addmembers dsops alice
-
-samba -i --configfile="$T/dc/etc/smb.conf" > "$T/samba.out" 2>&1 &
-KRB5_CONFIG="$T/krb5.conf" KRB5CCNAME="FILE:$T/cc" \
-    TRUENAS_DS_SAMBA_AD_CHILD="$T" \
-    "$2" --exact samba_ad --nocapture --test-threads=1
-"#;
-
-const PASSED: &str = "passed";
-
 #[test]
 fn samba_ad() {
     if let Some(t) = std::env::var_os(CHILD) {
         child();
-        fs::write(Path::new(&t).join(PASSED), b"").unwrap();
+        samba::passed(Path::new(&t));
         return;
     }
-    if let Err(why) = available() {
+    if let Err(why) = samba::available() {
         let required = std::env::var_os(REQUIRE).is_some_and(|v| v == "1");
         assert!(!required, "{REQUIRE} is set and the suite cannot run: {why}");
         truenas_testkit::ignored!(why);
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let t = dir.path();
-    let real = t.canonicalize().unwrap();
-    for hidden in HIDDEN {
-        assert!(
-            !real.starts_with(hidden),
-            "the temporary directory {} is under {hidden}, which the DC's \
-             namespaces cover: set TMPDIR elsewhere",
-            real.display()
-        );
-    }
-    fs::write(t.join("krb5.conf"), KRB5_CONF).unwrap();
-    let rig = RIG
-        .replace("@HIDDEN@", &HIDDEN.join(" "))
-        .replace("@ADMIN@", ADMIN_PASSWORD)
-        .replace("@PASSWORD@", PASSWORD);
-    fs::write(t.join("rig.sh"), rig).unwrap();
-    let status = Command::new("unshare")
-        .args(["--net", "--mount", "--pid", "--fork", "--kill-child", "sh"])
-        .arg(t.join("rig.sh"))
-        .arg(t)
-        .arg(std::env::current_exe().unwrap())
-        .status()
-        .unwrap();
-    assert!(status.success(), "the suite failed ({status}):\n{}", logs(t));
-    assert!(t.join(PASSED).exists(), "the child ran no test");
-}
-
-fn available() -> Result<(), String> {
-    if fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid() != 0 {
-        return Err("it needs root".into());
-    }
-    for tool in ["unshare", "mount", "ip", "samba", "samba-tool"] {
-        find(tool).ok_or_else(|| format!("no {tool} found"))?;
-    }
-    if !Path::new("/usr/share/samba/setup").is_dir() {
-        return Err("no provisioning data in /usr/share/samba/setup".into());
-    }
-    Ok(())
-}
-
-fn find(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(["/usr/sbin", "/usr/bin", "/sbin", "/bin"].map(PathBuf::from))
-        .map(|dir| dir.join(name))
-        .find(|tool| tool.is_file())
-}
-
-fn logs(t: &Path) -> String {
-    let mut text = String::new();
-    for name in ["provision.log", "tool.out", "samba.out"] {
-        let log = fs::read_to_string(t.join(name)).unwrap_or_default();
-        let lines: Vec<&str> = log.lines().collect();
-        let tail = &lines[lines.len().saturating_sub(20)..];
-        text.push_str(&format!("--- {name}\n{}\n", tail.join("\n")));
-    }
-    text
+    let fill = format!(
+        "tool domain passwordsettings set --account-lockout-threshold=1\n\
+         for user in alice disabled expired locked {SERVICE}; do\n\
+         \x20   tool user create \"$user\" '{PASSWORD}'\n\
+         done\n\
+         tool user create stale '{PASSWORD}' --must-change-at-next-login\n\
+         tool user disable disabled\n\
+         tool user setexpiry expired --days=0\n\
+         tool spn add host/nas1.ad.test {SERVICE}\n\
+         tool group add dsops\n\
+         tool group addmembers dsops alice"
+    );
+    let domain = samba::Domain {
+        dns_name: "ad.test",
+        realm: REALM,
+        netbios: DOMAIN,
+        host: "dc1",
+        admin_password: ADMIN_PASSWORD,
+        provision_options: "--use-rfc2307",
+        fill: &fill,
+    };
+    samba::run(&domain, CHILD, "samba_ad");
 }
 
 fn child() {
@@ -249,7 +141,7 @@ fn tickets() {
 fn accounts(winbindd: &mut winbind::Client, domain: &Sid) -> Passwd {
     let (alice, kind) = winbindd.lookup_name(DOMAIN, "alice").unwrap().unwrap();
     assert_eq!(kind, SidType::User);
-    assert!(alice.as_str().starts_with(&format!("{domain}-")), "{alice}");
+    assert!(alice.to_string().starts_with(&format!("{domain}-")), "{alice}");
     let user = winbindd.getpwnam("ADTEST\\alice").unwrap().unwrap();
     assert_eq!(user.name, "ADTEST\\alice");
     assert_eq!(user.dir, "/home/ADTEST/alice");

@@ -8,9 +8,9 @@
 //! [`Acceptor`] runs the accept side one token at a time, and
 //! [`OwningAcceptor`] does the same over a credential of its own, so that
 //! it can move to another thread and wait for a second leg. [`Name`] carries
-//! the authenticated initiator and maps it to a local account, and
-//! [`Name::pac`] gives the PAC of its Kerberos ticket where the library
-//! verified it.
+//! the authenticated initiator, and [`Acceptor::source_pac`] gives the PAC of
+//! its Kerberos ticket once the crate has checked it against the service's own
+//! keys.
 //!
 //! [`InitiatorCred`] holds the tickets of a credential cache, and
 //! [`Initiator`] runs the initiating side toward a service, such as a
@@ -20,7 +20,7 @@
 //! completes, which signs, checks, seals and opens the messages that follow.
 //!
 //! ```no_run
-//! use truenas_gssapi::{AcceptorCred, Oid, Step};
+//! use truenas_gssapi::{AcceptorCred, Step};
 //!
 //! let cred = AcceptorCred::from_keytab("FILE:/etc/krb5.keytab", None)?;
 //! let mut acceptor = truenas_gssapi::Acceptor::new(&cred);
@@ -30,9 +30,9 @@
 //! match acceptor.step(token)? {
 //!     Step::Continue { token } => { /* send as the next challenge */ }
 //!     Step::Complete { .. } => {
-//!         let who = acceptor.source_name().unwrap();
-//!         let user = who.localname(Some(&Oid::krb5()))?;
-//!         let _ = user;
+//!         // A directory's user is the PAC's, and a ticket without one is refused.
+//!         let Some(pac) = acceptor.source_pac()? else { return Ok(()) };
+//!         let _ = pac;
 //!     }
 //! }
 //! # Ok::<(), truenas_gssapi::Error>(())
@@ -45,6 +45,14 @@
 //! which for Kerberos are the `auth_to_local` rules in `krb5.conf`. A name that
 //! does not map is an error and never a guess. Feeding that account to a name
 //! service is the caller's step.
+//!
+//! A user of a directory is identified by the SIDs of its ticket's PAC, which
+//! [`Acceptor::source_pac`] gives once its server checksum verifies under a key
+//! of the acceptor's key table. A ticket of a directory's realm that has no
+//! PAC identifies no one there. [`Name::localname`] gives the account that the
+//! rules name, which for a directory user of the same name as a local account,
+//! `root` among them, is that local account, so it is not how a directory's
+//! users are mapped.
 //!
 //! # Handles are `Send`, not `Sync`
 //!
@@ -81,6 +89,7 @@ mod ffi;
 mod initiate;
 mod name;
 mod oid;
+mod pac;
 mod util;
 
 pub use accept::{Acceptor, ContextFlags, OwningAcceptor, Step};

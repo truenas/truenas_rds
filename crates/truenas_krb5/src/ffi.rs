@@ -111,6 +111,9 @@ pub const KRB5_GC_NO_STORE: krb5_flags = 8;
 
 unsafe extern "C" {
     pub fn krb5_init_context(context: *mut krb5_context) -> krb5_error_code;
+    pub fn krb5_get_default_config_files(filenames: *mut *mut *mut c_char) -> krb5_error_code;
+    pub fn krb5_free_config_files(filenames: *mut *mut c_char);
+    pub fn krb5_set_config_files(context: krb5_context, filenames: *mut *const c_char) -> krb5_error_code;
     pub fn krb5_free_context(context: krb5_context);
 
     pub fn krb5_get_error_message(ctx: krb5_context, code: krb5_error_code) -> *const c_char;

@@ -5,14 +5,11 @@
 
 #![allow(unsafe_code)]
 
-mod common;
-
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{new_loop, wait};
 use truenas_ad::client::Locator;
 use truenas_ad::locate::DomainController;
 use truenas_ad::ping::{LOGON_SAM_LOGON_RESPONSE_EX, LOGON_SAM_PAUSE_RESPONSE_EX};
@@ -20,6 +17,7 @@ use truenas_ad::{DcFlags, Error, Netlogon};
 use truenas_dns::client::Resolver;
 use truenas_dns::message::{CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_SRV};
 use truenas_ldap::client::Loop;
+use truenas_testkit::event_loop::{new_loop, wait};
 
 const DOMAIN: &str = "ad.test";
 const NETBIOS_DOMAIN: &str = "ADTEST";

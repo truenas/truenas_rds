@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: MIT
 
+use crate::Sid;
 use crate::error::{Error, Result};
-use crate::sid::Sid;
 use crate::utf16;
 
 const CONSTRUCTED: u32 = 0x1;

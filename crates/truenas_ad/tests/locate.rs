@@ -36,15 +36,19 @@ fn name(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// [MS-ADTS] 6.3.1.9.
 fn netlogon(opcode: u16, flags: DcFlags, dc_site: &str, client_site: &str) -> Vec<u8> {
+    netlogon_for(DOMAIN, opcode, flags, dc_site, client_site)
+}
+
+/// [MS-ADTS] 6.3.1.9, from a DC whose DnsDomainName is `domain`.
+fn netlogon_for(domain: &str, opcode: u16, flags: DcFlags, dc_site: &str, client_site: &str) -> Vec<u8> {
     let mut bytes = opcode.to_le_bytes().to_vec();
     bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(&flags.0.to_le_bytes());
     bytes.extend_from_slice(&[0; 16]);
     for text in [
         DOMAIN,
-        DOMAIN,
+        domain,
         "dc1.ad.test",
         "AD",
         "DC1",
@@ -333,6 +337,24 @@ fn the_first_reply_as_asked() {
     pings.received(c, &reply(ID, &writable()));
     assert_eq!(pings.poll(start), Action::Done);
     assert_eq!(pings.finish(), Some(dc(c, &writable())));
+}
+
+/// [MS-ADTS] 6.3.3.2, where a DC answers for the domain that the ping names.
+#[test]
+fn a_reply_for_another_domain_does_not_count() {
+    let (a, b) = (address(1), address(2));
+    let mut pings = Pings::new(DOMAIN, &[a, b], ID, Some(DcFlags::LDAP), Duration::ZERO, TIMEOUT).unwrap();
+    let start = Instant::now();
+    pings.poll(start);
+    pings.poll(start);
+    let flags = DcFlags::LDAP | DcFlags::WRITABLE | DcFlags::CLOSEST;
+    let other = netlogon_for("other.test", LOGON_SAM_LOGON_RESPONSE_EX, flags, "Here", "Here");
+    pings.received(a, &reply(ID, &other));
+    assert_eq!(pings.poll(start), Action::Wait(Some(start + TIMEOUT)));
+    let upper = netlogon_for("AD.TEST", LOGON_SAM_LOGON_RESPONSE_EX, flags, "Here", "Here");
+    pings.received(b, &reply(ID, &upper));
+    assert_eq!(pings.poll(start), Action::Done);
+    assert_eq!(pings.finish(), Some(dc(b, &upper)));
 }
 
 #[test]

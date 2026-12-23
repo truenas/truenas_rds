@@ -18,15 +18,20 @@
 //!   An account's lockout and the expiry of its password are what the DC
 //!   works out as it answers, and a user's groups are the `tokenGroups` it
 //!   expands through nested groups.
+//! - [`computer`] is a computer's account: the entry that creates it, its
+//!   password as `unicodePwd`, the changes to its password and its SPNs, and
+//!   the salt of [MS-KILE] 3.1.1.2 that its keys are made with.
 //! - [`schema`] is the table of the attributes read, each with the syntax
 //!   that [MS-ADTS] 3.1.1.2.2.2 gives it, so a SID, a GUID, a FILETIME or a
 //!   word of flags decodes as what it is.
+//! - [`extended_dn`] is the control of [MS-ADTS] 3.1.1.3.4.1.5 and the
+//!   extended DNs that it asks for, which carry the GUID of the object named.
 //! - [`Sid`] reads and writes a SID in the forms of [MS-DTYP] 2.4.2.
 //!
 //! With the `client` feature, on by default, [`client`] holds the drivers, which run on a loop of
-//! `truenas_ldap`'s client and answer through callbacks. [`client::Locator`] looks the records up through
-//! `truenas_dns` on the loop and pings over the loop's UDP sockets. [`client::Directory`] reads
-//! through a connection on the loop to a DC.
+//! `truenas_rds_common` and answer through callbacks. [`client::Locator`] looks the records up through
+//! `truenas_dns` on the loop and pings over the loop's UDP sockets. [`client::Directory`] reads, and joins
+//! a computer, changes its account and leaves, through a connection on the loop to a DC.
 //!
 //! With the `cache` feature, on by default, [`cache::DcCache`] keeps the DCs that the locator found and that
 //! clients used in a `truenas_dns` cache that the processes of a host share. A locator that is given one
@@ -57,12 +62,13 @@
 pub mod cache;
 #[cfg(feature = "client")]
 pub mod client;
+pub mod computer;
 mod directory;
 mod error;
+pub mod extended_dn;
 pub mod locate;
 pub mod ping;
 pub mod schema;
-mod sid;
 
 pub use directory::{
     Account, ForestDomain, ForestMember, Group, TRUST_ATTRIBUTE_FOREST_TRANSITIVE,
@@ -72,4 +78,4 @@ pub use directory::{
 pub use error::{Error, Result};
 pub use locate::DomainController;
 pub use ping::{DcFlags, Netlogon, Ping};
-pub use sid::Sid;
+pub use truenas_rds_common::sid::Sid;

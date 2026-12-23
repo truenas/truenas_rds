@@ -6,25 +6,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-mod common;
+use truenas_testkit::live::{client_certificate, is_run, random_hex};
+use truenas_testkit::under_memcheck;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use common::Answer;
 use truenas_ipa::client::Ipa;
 use truenas_ipa::{Error, Host, Keys, Service, SmbDomain};
 use truenas_krb5::{Ccache, EncType, ErrCode, KeySpec, Keytab, kinit_keytab, kinit_password};
 use truenas_ldap::client::{Attribute, Connector, Found, Ldap, Loop, Modification, Query, Resolver, Url};
 use truenas_ldap::{Protection, ResultCode, Scope};
+use truenas_testkit::event_loop::Answer;
 
 const CHILD: &str = "TRUENAS_IPA_SUITE_CHILD";
 const SSSD_ROOT: &str = "TRUENAS_IPA_SSSD_ROOT";
@@ -40,14 +39,7 @@ const STALE: u64 = 3600;
 
 fn password() -> &'static str {
     static PASSWORD: OnceLock<String> = OnceLock::new();
-    PASSWORD.get_or_init(|| {
-        let mut bytes = [0; 16];
-        fs::File::open("/dev/urandom")
-            .and_then(|mut random| random.read_exact(&mut bytes))
-            .unwrap();
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        format!("Tn-{hex}-0")
-    })
+    PASSWORD.get_or_init(|| format!("Tn-{}-0", random_hex(16)))
 }
 
 const AES256: EncType = EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96;
@@ -109,11 +101,6 @@ fn required() -> bool {
     std::env::var_os(REQUIRE).is_some_and(|v| v == "1")
 }
 
-fn skip(why: &str) {
-    assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    truenas_testkit::ignored!(why);
-}
-
 const NAMESPACE: &str = r#"set -e
 mount --make-rprivate /
 mount --bind "$1/hosts" /etc/hosts
@@ -168,7 +155,10 @@ fn freeipa() {
         return;
     }
     let Some(config) = Config::from_env() else {
-        return skip("no server named by TRUENAS_IPA_SERVER and TRUENAS_IPA_PASSWORD");
+        return truenas_testkit::skip!(
+            REQUIRE,
+            "no server named by TRUENAS_IPA_SERVER and TRUENAS_IPA_PASSWORD"
+        );
     };
     let dir = tempfile::tempdir().unwrap();
     let t = dir.path();
@@ -206,7 +196,7 @@ fn freeipa() {
         }
         Some(address) => {
             if fs::metadata("/proc/self").unwrap().uid() != 0 {
-                return skip("a server named by its address needs root");
+                return truenas_testkit::skip!(REQUIRE, "a server named by its address needs root");
             }
             fs::write(
                 t.join("hosts"),
@@ -238,13 +228,14 @@ fn freeipa() {
 type Shared = Rc<RefCell<Loop>>;
 
 thread_local! {
-    static LOOP: Shared = Rc::new(RefCell::new(common::new_loop().expect("a loop, which needs io_uring")));
+    static LOOP: Shared =
+        Rc::new(RefCell::new(truenas_testkit::event_loop::new_loop().expect("a loop, which needs io_uring")));
 }
 
 fn sync<T: 'static>(start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
     let lp = LOOP.with(Rc::clone);
     let mut lp = lp.borrow_mut();
-    common::wait(&mut lp, start)
+    truenas_testkit::event_loop::wait(&mut lp, start)
 }
 
 #[derive(Clone, Copy)]
@@ -473,18 +464,13 @@ fn sweep(admin: &IpaOn, take: impl Fn(&str, Option<&str>) -> bool) {
 
 fn run_of_host(fqdn: &str) -> Option<&str> {
     let (run, _domain) = fqdn.split_once('.')?;
-    is_run(run).then_some(run)
+    is_run(run, PREFIX).then_some(run)
 }
 
 fn run_of_user(uid: &str) -> Option<&str> {
     let (run, user) = uid.rsplit_once('-')?;
     let ours = ["alice", "disabled", "expired", "locked", "stale"];
-    (is_run(run) && ours.contains(&user)).then_some(run)
-}
-
-fn is_run(name: &str) -> bool {
-    name.strip_prefix(PREFIX)
-        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    (is_run(run, PREFIX) && ours.contains(&user)).then_some(run)
 }
 
 #[test]
@@ -575,10 +561,6 @@ fn schema_table(ldap: &Conn) {
         let attribute = name.split(';').next().unwrap();
         assert_eq!(syntax_of(attribute).as_deref(), Some(*syntax), "{name}");
     }
-}
-
-fn under_memcheck() -> bool {
-    fs::read_to_string("/proc/self/maps").is_ok_and(|maps| maps.contains("vgpreload"))
 }
 
 /// RFC 4512 §4.1.
@@ -721,30 +703,10 @@ fn value(name: &str, value: &str) -> Attribute {
 
 /// RFC 4517 §3.3.13.
 fn generalized_time(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap();
-    let rest = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
     format!(
-        "{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
+        "{}Z",
+        truenas_testkit::live::generalized_time(i64::try_from(secs).unwrap())
     )
-}
-
-#[test]
-fn generalized_times() {
-    assert_eq!(generalized_time(0), "19700101000000Z");
-    assert_eq!(generalized_time(951_782_400 + 3_723), "20000229010203Z");
-    assert_eq!(generalized_time(4_102_444_799), "20991231235959Z");
 }
 
 /// RFC 3962.
@@ -1177,7 +1139,7 @@ fn sssd(config: &Config, dir: &Path, fqdn: &str, keytab: &Path, users: &Users, h
     let sid = sid.expect("a SID for alice in an SMB domain");
     assert!(sid.starts_with(&format!("{}-", smb.sid)), "{sid}");
     let (found, kind) = nss.sid_by_name(&users.alice).unwrap().unwrap();
-    assert_eq!(found.as_str(), sid);
+    assert_eq!(found.to_string(), sid);
     assert_eq!(kind, IdKind::Uid);
     assert_eq!(nss.id_by_sid(&found).unwrap(), Some(UnixId::uid(uid)));
 
@@ -1393,7 +1355,7 @@ fn cache_agrees(
                     "{}",
                     user.name
                 );
-                let theirs: truenas_ds_client::Sid = sid.to_string().parse().unwrap();
+                let theirs = sid.clone();
                 let mapped = nss.id_by_sid(&theirs).unwrap();
                 assert_eq!(mapped.map(|mapped| mapped.id), Some(user.uid), "{}", user.name);
             }
@@ -1422,7 +1384,7 @@ fn cache_agrees(
                     "{}",
                     group.name
                 );
-                let theirs: truenas_ds_client::Sid = sid.to_string().parse().unwrap();
+                let theirs = sid.clone();
                 let mapped = nss.id_by_sid(&theirs).unwrap();
                 assert_eq!(mapped.map(|mapped| mapped.id), Some(group.gid), "{}", group.name);
             }
@@ -1527,45 +1489,6 @@ fn pac_names_the_user(config: &Config, fqdn: &str, keytab: &Path, users: &Users,
     assert_eq!((&sids[0].sid, sids[0].origin), (&sid, Origin::User));
     let client = pac.client().expect("a client information");
     assert!(client.name.eq_ignore_ascii_case(&users.alice), "{client:?}");
-}
-
-fn client_certificate(name: &str) -> Vec<u8> {
-    use openssl::asn1::{Asn1Integer, Asn1Time};
-    use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
-    use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
-    use openssl::x509::{X509Builder, X509NameBuilder};
-
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-    let mut subject = X509NameBuilder::new().unwrap();
-    subject.append_entry_by_text("CN", name).unwrap();
-    let subject = subject.build();
-    let mut builder = X509Builder::new().unwrap();
-    builder.set_version(2).unwrap();
-    builder
-        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(7).unwrap()).unwrap())
-        .unwrap();
-    builder.set_issuer_name(&subject).unwrap();
-    builder.set_subject_name(&subject).unwrap();
-    builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    builder
-        .append_extension(KeyUsage::new().digital_signature().build().unwrap())
-        .unwrap();
-    builder
-        .append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
-        .unwrap();
-    builder.sign(&key, MessageDigest::sha256()).unwrap();
-    builder.build().to_der().unwrap()
 }
 
 fn refresh_agrees(text: &str, users: &Users, admin: &Conn, config: &Config) {

@@ -3,9 +3,10 @@
 //! RFC 1035 §4 and RFC 2782.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use truenas_testkit::xorshift;
 
 use truenas_dns::message::{self, CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
-use truenas_dns::{Data, Dnssec, Error, Question, Record, Srv};
+use truenas_dns::{Data, Dnssec, Error, Question, Record, Soa, Srv};
 
 const NAME: &str = "_ldap._tcp.dc._msdcs.example.test";
 
@@ -311,17 +312,91 @@ fn nothing_panics() {
     }
 }
 
-fn xorshift(state: &mut u32) -> u32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 17;
-    *state ^= *state << 5;
-    *state
-}
-
 /// RFC 1035 §3.2.2 and §3.2.4 and RFC 3596 §2.1 and RFC 2782 and RFC 1035 §4.1.1 and §4.2.
 #[test]
 fn numbers() {
     assert_eq!((TYPE_A, TYPE_AAAA, TYPE_SRV, CLASS_IN), (1, 28, 33, 1));
     assert_eq!((RCODE_NOERROR, RCODE_NXDOMAIN), (0, 3));
     assert_eq!(truenas_dns::PORT, 53);
+}
+
+/// RFC 1035 §3.3.13 and §4.1.4.
+fn soa_reply(data_length: u8, extra: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![
+        // The header: QR, AA, RD and RA, one question and one answer.
+        0x12, 0x34, 0x85, 0x80, 0, 1, 0, 1, 0, 0, 0, 0,
+    ];
+    // At 12, the question: `example.test`, TYPE SOA, CLASS IN.
+    bytes.extend_from_slice(b"\x07example\x04test\x00");
+    bytes.extend_from_slice(&[0x00, 0x06, 0x00, 0x01]);
+    // At 30, the answer: its owner points to 12, then TYPE SOA, CLASS IN, a TTL of 3600 and the length.
+    bytes.extend_from_slice(&[
+        0xc0,
+        0x0c,
+        0x00,
+        0x06,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x0e,
+        0x10,
+        0x00,
+        data_length,
+    ]);
+    // MNAME `ns1` and a pointer to 12, then RNAME `hostmaster` and a pointer to 12.
+    bytes.extend_from_slice(b"\x03ns1\xc0\x0c\x0ahostmaster\xc0\x0c");
+    // SERIAL 2026122301, REFRESH 900, RETRY 600, EXPIRE 86400, MINIMUM 3600.
+    bytes.extend_from_slice(&[
+        0x78, 0xc4, 0x2c, 0x3d, 0x00, 0x00, 0x03, 0x84, 0x00, 0x00, 0x02, 0x58, 0x00, 0x01, 0x51, 0x80, 0x00,
+        0x00, 0x0e, 0x10,
+    ]);
+    bytes.extend_from_slice(extra);
+    bytes
+}
+
+/// RFC 1035 §3.3.13.
+#[test]
+fn an_soa_record() {
+    let response = message::parse(&soa_reply(39, &[])).unwrap();
+    assert_eq!(
+        response.answers,
+        [Record {
+            name: "example.test".into(),
+            class: CLASS_IN,
+            ttl: 3600,
+            data: Data::Soa(Soa {
+                mname: "ns1.example.test".into(),
+                rname: "hostmaster.example.test".into(),
+                serial: 2_026_122_301,
+                refresh: 900,
+                retry: 600,
+                expire: 86_400,
+                minimum: 3600,
+            }),
+        }]
+    );
+    assert!(message::parse(&soa_reply(40, &[0])).is_err());
+    let mut short = soa_reply(38, &[]);
+    short.pop();
+    assert!(message::parse(&short).is_err());
+}
+
+/// RFC 1035 §3.3.12.
+#[test]
+fn a_ptr_record() {
+    let mut bytes = vec![0x12, 0x34, 0x85, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+    // At 12, the question: `example.test`, TYPE PTR, CLASS IN.
+    bytes.extend_from_slice(b"\x07example\x04test\x00");
+    bytes.extend_from_slice(&[0x00, 0x0c, 0x00, 0x01]);
+    // The answer: its owner points to 12, TYPE PTR, CLASS IN, a TTL of 60, then `dc1` and a pointer to 12.
+    bytes.extend_from_slice(&[
+        0xc0, 0x0c, 0x00, 0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x06,
+    ]);
+    bytes.extend_from_slice(b"\x03dc1\xc0\x0c");
+    let response = message::parse(&bytes).unwrap();
+    assert_eq!(response.answers[0].data, Data::Ptr("dc1.example.test".into()));
+    let last = bytes.len() - 7;
+    bytes[last] = 0x05;
+    assert!(message::parse(&bytes).is_err());
 }

@@ -9,12 +9,13 @@
 
 use std::net::Ipv4Addr;
 use std::ops::BitOr;
+use truenas_dns::name::{is_plain_label, is_plain_name};
 
 use truenas_ldap::ber::{self, Lengths, Reader, tag};
 use truenas_ldap::{DerefAliases, Filter, Message, Op, ResultCode, Scope, SearchRequest};
 
+use crate::Sid;
 use crate::error::{Error, Result, codec};
-use crate::sid::Sid;
 
 /// NETLOGON_NT_VERSION_5EX of [MS-ADTS] 6.3.1.1, which asks for the reply
 /// of 6.3.1.9.
@@ -355,12 +356,18 @@ impl Netlogon {
             dc_site,
             client_site,
         ] = <[String; NAMES]>::try_from(names).unwrap();
-        if ![&forest, &domain, &host].iter().all(|name| dns_name(name)) {
+        if ![&forest, &domain, &host].iter().all(|name| is_plain_name(name)) {
             return Err(Error::Malformed(
                 "a name in a ping's reply that is not a DNS name",
             ));
         }
-        let site = |name: String| if dns_label(&name) { name } else { String::new() };
+        let site = |name: String| {
+            if is_plain_label(&name) {
+                name
+            } else {
+                String::new()
+            }
+        };
         Ok(Netlogon {
             opcode,
             flags,
@@ -374,7 +381,7 @@ impl Netlogon {
             dc_site: site(dc_site),
             client_site: site(client_site),
             address,
-            next_closest_site: next_closest_site.filter(|name| dns_label(name)),
+            next_closest_site: next_closest_site.filter(|name| is_plain_label(name)),
             nt_version,
         })
     }
@@ -441,18 +448,6 @@ fn write_name(bytes: &mut Vec<u8>, name: &str) -> Result<()> {
     }
     bytes.push(0);
     Ok(())
-}
-
-fn dns_name(name: &str) -> bool {
-    let name = name.strip_suffix('.').unwrap_or(name);
-    !name.is_empty() && name.len() <= 253 && name.split('.').all(dns_label)
-}
-
-fn dns_label(label: &str) -> bool {
-    (1..=63).contains(&label.len())
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize)> {

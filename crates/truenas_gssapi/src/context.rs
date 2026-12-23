@@ -12,6 +12,7 @@ use crate::error::{Error, Result, check, check_token};
 use crate::ffi;
 use crate::name::Name;
 use crate::oid::Oid;
+use crate::pac::{self, Keytab};
 use crate::util::scrub;
 
 /// An established security context, taken out of an acceptor that
@@ -44,6 +45,7 @@ pub struct Context {
     source: Option<Name>,
     mech: Option<Oid>,
     flags: ContextFlags,
+    keytab: Option<Keytab>,
 }
 
 // SAFETY: the context is used from one thread at a time, which the raw
@@ -57,12 +59,14 @@ impl Context {
         source: Option<Name>,
         mech: Option<Oid>,
         flags: ContextFlags,
+        keytab: Option<Keytab>,
     ) -> Context {
         Context {
             raw,
             source,
             mech,
             flags,
+            keytab,
         }
     }
 
@@ -73,12 +77,13 @@ impl Context {
         self.source.as_ref()
     }
 
-    /// The PAC of the initiator's ticket, where the library authenticated it,
-    /// as [`Name::pac`] gives it.
+    /// The PAC of the initiator's ticket, as
+    /// [`Acceptor::source_pac`](crate::Acceptor::source_pac) checks it
+    /// against the key table of the credential that accepted the context.
     pub fn source_pac(&self) -> Result<Option<Vec<u8>>> {
-        match self.source_name() {
-            Some(name) => name.pac(),
-            None => Ok(None),
+        match (self.source_name(), &self.keytab) {
+            (Some(name), Some(keytab)) => pac::verified(self.raw, name, keytab),
+            _ => Ok(None),
         }
     }
 

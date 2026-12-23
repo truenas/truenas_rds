@@ -6,6 +6,18 @@ Virtual workspace, no umbrella crate. Its members are the directories under `cra
 another only where it builds on it, and a consumer depends on the ones it wants. Crate names use
 underscores.
 
+An application runs one loop per reactor thread. Each client in the workspace runs on a loop that its caller
+passes in, and no library makes a loop of its own. The loop and its constructor live in `truenas_rds_common`,
+and `truenas_dns` and `truenas_ldap` re-export them.
+
+Code that more than one crate needs and that no protocol owns lives in `truenas_rds_common`, or in
+`truenas_testkit` where only tests need it. Both are MIT. Nothing in either may draw on the design of a GPL
+source. Each git dependency is pinned once, in `[workspace.dependencies]`.
+
+Cryptography comes from OpenSSL, libkrb5 or libgssapi, and nothing in the workspace implements a primitive of
+its own. That covers hashes, MACs, ciphers, key derivation, signatures and the random bytes that a key or a
+password is made from.
+
 Edition 2024 and `rust-version = "1.100.1"` are set once in
 `[workspace.package]`; members inherit both. Lints come from
 `[workspace.lints.rust]`, with `lints.workspace = true` in each member.
@@ -122,7 +134,7 @@ Active Directory's client side, written from Microsoft's Open Specifications. Sa
 behaviour that they leave open. The crate links no C of its own and forbids `unsafe`. It is split as
 `truenas_ldap` is. The ping, the locator's decisions, the filters, attributes and readers of entries, the
 schema table and `Sid` need no I/O and are always there. The `client` feature, on by default, adds the drivers
-in [`client`](crates/truenas_ad/src/client/mod.rs), which run on a loop of `truenas_ldap`'s client and answer
+in [`client`](crates/truenas_ad/src/client/mod.rs), which run on a loop of `truenas_rds_common` and answer
 through callbacks. The `cache` feature, on by default, adds the cache of DCs.
 
 [`Search`](crates/truenas_ad/src/locate.rs) decides which records to look up and whom to ping, and
@@ -134,7 +146,9 @@ under a site's `_sites`, through `truenas_dns` on the loop. The addresses of the
 none are looked up there too, all at once, and the targets keep the order of RFC 2782. It pings each target at
 the port its SRV record gives, a moment after the last, over a UDP socket of the loop's that is connected to
 that target, and takes the first logon response with the flags asked for. A reply from any other address is
-not read, and a target that the kernel reports unreachable is given up on at once. A round gives its sockets
+not read, and a target that the kernel reports unreachable is given up on at once. A reply that names another
+domain as the DC's own is not taken, since [MS-ADTS] 6.3.3.2 has a DC answer for the domain that the ping
+names, and a name compares whatever its case and with or without a final dot. A round gives its sockets
 back when it ends. A ping that finds the loop's UDP sockets all in use waits for one, in its round's order,
 until the round ends. A DC that the records give twice is pinged once. The round's timeout runs from its last
 ping, so every target is pinged whatever the stagger, and a round that has ended stays over. A signal does not
@@ -144,18 +158,20 @@ site was asked for and that DC says the client is in another site and is not the
 client's site are tried first.
 
 [`cache::DcCache`](crates/truenas_ad/src/cache.rs) keeps DCs in two tables of a `truenas_dns` cache, which the
-processes of a host share. The locator's answer for a domain is kept for fifteen minutes under the domain's
-DNS name, the DNS name that the DC gives it and its NetBIOS name. It is the DC's address and the reply of
-[MS-ADTS] 6.3.1.9 that `Netlogon::encode` writes, each name whole, with the options under which it decodes
-back to itself. The DC that a client used is kept for 900 seconds and the DC that joined this host to the
-domain for an hour, as addresses. A locator with a cache pings those DCs in one round before it looks up any
-SRV records, the DC of a join first, then the DC last used and the DC last found. One that answers as asked is
-taken if it is in the site asked for, or where none was asked if it does not place the client in another site.
-A DC of that round that was pinged and sent no reply is forgotten from every entry that names it. What the
-locator keeps and forgets is written on the loop's pool, and the search goes on once it is written. Otherwise
-the search goes on from the SRV records, and the DC that it finds is kept. A DC that the cache gave is not
-kept again, so its entry runs out and a later search reads the records anew. `rediscover` passes the cache by
-and keeps what it finds.
+processes of a host share. The locator's answer for a domain is kept for fifteen minutes under the DNS name
+that was searched, and only where the reply names that domain as its own. A name that a reply gives for
+itself, its NetBIOS name among them, keys nothing, since a DC that answers for one domain must not be found
+for another. It is the DC's address and the reply of [MS-ADTS] 6.3.1.9 that `Netlogon::encode` writes, each
+name whole, with the options under which it decodes back to itself. The DC that a client used is kept for 900
+seconds and the DC that joined this host to the domain for an hour, as addresses. Each entry starts with the
+version of its layout, and an entry of another version is not read. A locator with a cache pings those DCs in
+one round before it looks up any SRV records, the DC of a join first, then the DC last used and the DC last
+found. One that answers as asked is taken if it is in the site asked for, or where none was asked if it does
+not place the client in another site. A DC of that round that was pinged and sent no reply is forgotten from
+every entry that names it. What the locator keeps and forgets is written on the loop's pool, and the search
+goes on once it is written. Otherwise the search goes on from the SRV records, and the DC that it finds is
+kept. A DC that the cache gave is not kept again, so its entry runs out and a later search reads the records
+anew. `rediscover` passes the cache by and keeps what it finds.
 
 [`ping`](crates/truenas_ad/src/ping.rs) encodes the LDAP ping of [MS-ADTS]
 6.3.3 and decodes its reply without I/O. The request and the reply are
@@ -167,9 +183,7 @@ out byte for byte. The reply is the NETLOGON_SAM_LOGON_RESPONSE_EX of
 6.3.3.3. The reply's forest, domain and host must be DNS names, since they
 go into DNS queries and LDAP URLs. A site that is not one DNS label is taken
 as no site, since a site goes into an SRV name as one label.
-[`Sid`](crates/truenas_ad/src/sid.rs)
-reads and writes the binary form of [MS-DTYP] 2.4.2.2 and the text form of
-2.4.2.1.
+`Sid` is the SID of `truenas_rds_common`, which the crate re-exports.
 
 [`Account`, `Group` and `Trust`](crates/truenas_ad/src/directory.rs) give the
 filters and the attributes that find and read them, and read their entries.
@@ -209,18 +223,50 @@ the ninth byte of `DnsDomain`, where its own text says `n`, and the test
 follows the text. It holds the reply and SIDs to bytes written out by hand,
 and runs the decoders over a hostile corpus.
 [`tests/dc_cache.rs`](crates/truenas_ad/tests/dc_cache.rs) holds the cache's entries to bytes written out by
-hand, and each lifetime to its second.
+hand, each lifetime to its second, a reply for another domain to not being kept and an entry of another
+version to not being read.
 [`tests/locate.rs`](crates/truenas_ad/tests/locate.rs) drives the search and
-its rounds by hand, with no I/O.
+its rounds by hand, with no I/O, and holds a reply for another domain to not being taken.
+[`tests/extended_dn.rs`](crates/truenas_ad/tests/extended_dn.rs) holds the extended DN to the example of
+[MS-ADTS] 3.1.1.3.4.1.5 and the control to a `Flag` of 0.
 [`tests/locator.rs`](crates/truenas_ad/tests/locator.rs) runs the locator on a loop against a scripted
 nameserver and scripted DCs on loopback ports. It covers a DC without a flag asked for, a silent one, an
 unreachable one, the client's own site, a signal during a ping, and more rounds than the loop has sockets. It
-needs io_uring, and `TRUENAS_LDAP_REQUIRE_IO_URING=1` turns its skip into a failure.
+needs io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns its skip into a failure.
 [`tests/directory.rs`](crates/truenas_ad/tests/directory.rs) holds the escaping,
 the filters and entries of accounts, groups and trusts as a DC writes them,
 and what an account's attributes say, with no directory.
 [`tests/schema.rs`](crates/truenas_ad/tests/schema.rs) holds each syntax to
 values written out by hand from [MS-ADTS] 3.1.1.2.2.2.
+
+[`computer`](crates/truenas_ad/src/computer.rs) is a computer's account, without I/O.
+- `Computer` names the account. Its name is 1 to 15 letters, digits and hyphens. Its DNS name is in the
+  domain, and its container is given.
+- Its entry holds:
+  - `objectClass` computer;
+  - `userAccountControl` WORKSTATION_TRUST_ACCOUNT;
+  - `dNSHostName`;
+  - the `HOST/` and `RestrictedKrbHost/` SPNs of both names;
+  - `msDS-SupportedEncryptionTypes` with the AES bits of [MS-KILE] 2.2.7;
+  - the password;
+  - where asked, the UPN `host/<DNS name>@<realm>` and the operating system.
+- `unicode_pwd` is the password in quotation marks as UTF-16LE, [MS-ADTS] 3.1.1.3.1.5.1.
+  - A change by the account is a delete of the old value and an add of the new.
+  - A reset by an administrator is a replace.
+  - A DC takes either only over a sealed connection or TLS.
+- `Computer::salt` is the salt of [MS-KILE] 3.1.1.2. `Computer::principals` are the principals of the
+  account's key table: the account, and `host/` with each name.
+- The domain's Computers container is the well-known object of [MS-ADTS] 6.1.1.4.
+- `ComputerAccount` reads an account back with `msDS-KeyVersionNumber`, the version of its keys, which the DC
+  works out as it answers.
+
+`client::Directory` also creates, changes and deletes a computer's account: `join`, `rejoin`, `add_spns`,
+`remove_spns`, `reset_password`, `change_password`, `disable` and `leave`. `rejoin` takes over an account that
+exists, and it requires one that the caller or a principal it trusts made, since the creator of an account
+keeps the rights to change it and `rejoin` leaves its delegation and key credentials as they are. A password
+in a request is burned once the request is sent. `client::MachinePassword` is a password of 120 characters
+from OpenSSL's generator, with an upper-case letter, a lower-case letter, a digit and a symbol, and it is
+burned when it is dropped.
 
 [`tests/samba_ad.rs`](crates/truenas_ad/tests/samba_ad.rs) provisions a Samba AD
 domain controller as `truenas_ds_client`'s suite does, with a user in each
@@ -230,8 +276,8 @@ root, `unshare`, `mount`, `ip`, and Samba's AD DC with its provisioning
 data; `TRUENAS_AD_REQUIRE_SAMBA_AD=1` turns its skip into a failure.
 [`tests/active_directory.rs`](crates/truenas_ad/tests/active_directory.rs) runs
 against the domain controller that `TRUENAS_DS_AD_SERVER` and the variables
-beside it name, as `truenas_ds_client`'s suite takes them, and writes
-nothing. It pings the controller, locates a DC through the controller's
+beside it name, as `truenas_ds_client`'s suite takes them. The only thing it writes is a computer
+account of the run's own, which it deletes. It pings the controller, locates a DC through the controller's
 DNS, and reads what [MS-ADTS] 6.1.1.6 puts in every domain. It holds each
 row of the schema table to the `attributeSyntax` of the DC's own schema.
 Without a
@@ -239,6 +285,18 @@ controller it skips, and `TRUENAS_AD_REQUIRE_AD=1` turns that skip into a
 failure. CI's `directory` job runs both with their gates set, the second
 against its Samba DC. A change to what the second covers also runs it
 against a Windows one.
+
+[`tests/join`](crates/truenas_ad/tests/join/mod.rs) is the `join` step of both suites. It finds the
+Computers container and joins an account, then gets tickets at that DC, named as the KDC, as the account and
+as its UPN. The tickets come from a key table that `Keytab::rotate` writes at the DC's kvno under the salt of
+[MS-KILE] 3.1.1.2. The step adds and removes an SPN and rotates the password. It holds the kvno to the next,
+gets a ticket from the new key and is refused one from the old. It disables the account, is refused a ticket,
+and leaves.
+- The Samba suite changes the password as the machine, because its rig sets no minimum password age.
+- The Active Directory suite resets it as the administrator, because a domain's minimum age refuses a fresh
+  account's own change.
+- The Active Directory suite names its account `TN` and the process id. It first deletes the accounts of
+  that form that are an hour or more old, which an earlier run left.
 
 The crate knows Active Directory's client protocols and nothing above
 them. Which domain, which flags a consumer needs, and what to do with the DC
@@ -259,6 +317,11 @@ so the crate has no blocking resolver and does not call the C library's.
 - A query carries the OPT record of RFC 6891, which offers a UDP payload of 1232 bytes. With the headers of
   IPv6 and UDP that fills the 1280 bytes that every IPv6 link carries, so a reply needs no fragments, as RFC
   6891 §6.2.3 asks. A larger answer comes over TCP. `query_plain` makes the query without the record.
+
+[`name`](crates/truenas_dns/src/name.rs) says whether a label or a name is plain, which is labels of 1 to 63
+letters, digits, hyphens and underscores in a name of at most 253 characters. A plain name goes into a query,
+an SRV name or a URI with nothing to escape. `truenas_ad` holds the names of a ping's reply to the rule, and
+`truenas_ds_cache` the name of a server before it goes into an LDAP URI.
 
 [`Walk`](crates/truenas_dns/src/walk.rs) is one name's walk over the nameservers, without I/O.
 - It asks the first nameserver, and for each second without an answer it asks the next as well.
@@ -285,8 +348,9 @@ name asked, RFC 1034 §3.6.2. It takes the records at the end of the chain, keep
 and refuses a chain of 16 aliases and an answer to a name that the reply says does not exist.
 
 [`client::Resolver`](crates/truenas_dns/src/client.rs), under the default `client` feature, runs a lookup on
-a loop of `truenas_ros`'s io_uring client through callbacks. Its loop is the type that `truenas_ldap` runs, so
-one loop carries both. No callback runs before the call that started it returns.
+a loop of `truenas_ros`'s io_uring client through callbacks. `client::Loop` is the loop of
+`truenas_rds_common`, which `truenas_ldap` re-exports too, so one loop carries both. No callback runs before
+the call that started it returns.
 - Each nameserver is asked from a UDP socket of its own that is connected to it, so a reply has to come from
   the nameserver to a port that no other query used, as RFC 5452 §9.1 and §9.2 ask. A query sent again goes
   out on the same socket.
@@ -343,6 +407,36 @@ the disk, so the resolver runs it on the loop's pool, and a lookup answers once 
 cache holds what a lookup found by the time it answers. A store that finds the environment full removes what
 has expired and tries once more.
 
+[`update`](crates/truenas_dns/src/update.rs) is the dynamic update of RFC 2136, signed with the TSIG of RFC
+8945 under a key that TKEY of RFC 2930 sets up through GSS-API as RFC 3645 has it, without I/O.
+- `message` builds an update. It holds a zone section of the zone's SOA, the prerequisites of §2.4.1 and
+  §2.4.3 to §2.4.5, which carry no data, and the changes of §2.5.1 to §2.5.4. No name is compressed.
+- The message codec reads PTR and SOA records too, so a zone's primary is the MNAME of its SOA, as RFC 2136
+  §1 names it.
+- `tkey_query` carries a GSS-API token in a TKEY record of the additional section, RFC 3645 §3.1.2, and
+  `Tkey::decode` reads the token that comes back.
+- `mac_input` is what a MAC covers, RFC 8945 §4.3. That is a response's request MAC with its size, the
+  message as it was signed and the TSIG variables, with names lower-cased and uncompressed. `signed` appends
+  the TSIG record.
+- `answer` reads an answer's header and its TSIG record without decoding the data of the other records, so
+  an answer that copies an update's sections, as RFC 2136 §3.8 allows, is read whole. A TSIG record that is
+  not the last record is refused, RFC 8945 §5.2.
+- The algorithm is `gss-tsig` alone. The older `gss.microsoft.com` leaves the request MAC's size out of a
+  response's MAC, and it is not offered.
+
+[`updater::update`](crates/truenas_dns/src/updater.rs), under the `update` feature, runs a signed update on
+the loop over one TCP connection to the server.
+- The context is for `DNS@<server>` under Kerberos, with mutual authentication, integrity and replay
+  detection. Its steps run on the loop's pool because a step may ask the KDC.
+- Each token goes to the server in a TKEY query under a key name of 32 random hexadecimal digits.
+- The last TKEY answer must be signed where the client finished its side first, RFC 3645 §3.1.3.1, and it
+  is verified wherever it is signed.
+- The update is signed with the context's MIC. Its answer must carry a TSIG under the same key and
+  algorithm, whose MIC verifies over the request's MAC and whose time lies within its fudge of the clock,
+  RFC 8945 §5.4.
+- A refusal is `Error::Rejected` with the response code, or `Error::Refused` with the TSIG or TKEY error. An
+  answer that does not verify is `Error::Unverified`.
+
 [`tests/message.rs`](crates/truenas_dns/tests/message.rs) holds a query and a reply with compression pointers
 to bytes written out by hand, the DNSSEC bits of a query and the header bits of a reply, and runs the decoder
 over a hostile corpus. [`tests/walk.rs`](crates/truenas_dns/tests/walk.rs) drives the walk with replies made
@@ -353,10 +447,16 @@ from its own query, at times that each case sets.
 [`tests/cache.rs`](crates/truenas_dns/tests/cache.rs) holds an entry's layout and a host's to bytes written
 out by hand, and each lifetime to its second. [`tests/client.rs`](crates/truenas_dns/tests/client.rs) runs the
 loop's resolver against scripted nameservers on 127.0.0.1 and ::1, and under the `cache` feature with a cache.
-It needs io_uring, and `TRUENAS_LDAP_REQUIRE_IO_URING=1` turns its skip into a failure.
+It needs io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns its skip into a failure.
+[`tests/update.rs`](crates/truenas_dns/tests/update.rs) holds each message and record of an update to bytes
+written out from RFC 2136, RFC 2930 and RFC 8945, and reads every cut and every changed byte of a signed
+answer. The `dns_update` step of `truenas_ds_client`'s Active Directory suite runs an update against the DC's
+DNS, in CI's Samba domain and in the Windows lab. An unsigned update must be refused. Then a signed update
+adds an A record for a name of the run's own, which the DC must answer, and deletes the name, which it must
+then deny.
 
-The crate knows DNS lookups and nothing above them. Which names to ask and what a service's hosts are for
-belong to the consumer.
+The crate knows DNS lookups and signed updates and nothing above them. Which names to ask or to change, and
+what a service's hosts are for, belong to the consumer.
 
 ## `truenas_ds_cache`
 
@@ -407,24 +507,25 @@ kept password to a mapping that `/proc/self/maps` names `/secretmem`.
 [`tests/fork.rs`](crates/truenas_ds_cache/tests/fork.rs) forks, and holds the child to reading no
 password.
 
-[`read`](crates/truenas_ds_cache/src/read/mod.rs) reads a domain into a build on a loop of `truenas_ldap`'s
-client, through callbacks from finding its servers to its last search. A ticket from a key table blocks, so it
-runs on the loop's pool, and the lookup of an IPA domain's servers runs on the loop through `truenas_dns`. A
-simple bind's password goes into its request from the `Secrets` region, which the build holds through an `Rc`,
-with no copy between. Active Directory and FreeIPA bind with Kerberos, with a ticket from the domain's key
-table where it names one, and otherwise from the process's credential cache. A key table's ticket goes into a
-cache in memory of the domain's own, which is destroyed once the bind is done, so the default cache stays as
-it was for the domains that follow. The DC is the configured one, or the one `truenas_ad`'s locator finds. An
-IPA server is the configured one, or a target of the domain's `_ldap._tcp` SRV records. A server's name must
-be a DNS name and nothing more before it goes into an LDAP URI. No read holds the directory. Searches are
-paged, and each page is made into records on the loop and put into the build on the loop's pool in batches of
-up to 10,000 records or about 8 MiB, one transaction each. The walk asks for the next page while a batch is
-put, and waits where the next batch is full first, so a read holds no more than two batches and a page. A
-group whose members a server gives in parts, as Active Directory gives those of a group past `MaxValRange`
-([MS-ADTS] 3.1.1.3.1.3.3), is read for the rest from the value after the part that the search gave, before its
-page is put, in every kind of domain. A domain's users are read first and indexed by DN, so that a group's
-members that are users are found as its batch is put. Under `idmap_ad` the gids of Domain Users and Domain
-Guests, which users' primary gids come from, are found by their SIDs before the users are read.
+[`read`](crates/truenas_ds_cache/src/read/mod.rs) reads a domain into a build on a loop of
+`truenas_rds_common`, through callbacks from finding its servers to its last search. A ticket from a key table
+blocks, so it runs on the loop's pool, and the lookup of an IPA domain's servers runs on the loop through
+`truenas_dns`. A simple bind's password goes into its request from the `Secrets` region, which the build holds
+through an `Rc`, with no copy between. Active Directory and FreeIPA bind with Kerberos, with a ticket from the
+domain's key table where it names one, and otherwise from the process's credential cache. A key table's ticket
+goes into a cache in memory of the domain's own, which is destroyed once the bind is done, so the default
+cache stays as it was for the domains that follow. The DC is the configured one, or the one `truenas_ad`'s
+locator finds. An IPA server is the configured one, or a target of the domain's `_ldap._tcp` SRV records. A
+server's name must be a DNS name and nothing more before it goes into an LDAP URI. No read holds the
+directory. Searches are paged, and each page is made into records on the loop and put into the build on the
+loop's pool in batches of up to 10,000 records or about 8 MiB, one transaction each. The walk asks for the
+next page while a batch is put, and waits where the next batch is full first, so a read holds no more than two
+batches and a page. A group whose members a server gives in parts, as Active Directory gives those of a group
+past `MaxValRange` ([MS-ADTS] 3.1.1.3.1.3.3), is read for the rest from the value after the part that the
+search gave, before its page is put, in every kind of domain, with the controls of the search that gave the
+part. A domain's users are read first and indexed by DN, or in Active Directory by `objectGUID`, so that a
+group's members that are users are found as its batch is put. Under `idmap_ad` the gids of Domain Users and
+Domain Guests, which users' primary gids come from, are found by their SIDs before the users are read.
 
 [`read/ad.rs`](crates/truenas_ds_cache/src/read/ad.rs) gives entries as winbindd on a TrueNAS member gives
 them. Account names are lowered and qualified unless the default domain holds. A user's GECOS is empty and the
@@ -434,28 +535,34 @@ The home directory is the template with `%D` and `%U` filled in, and a name goes
 filled in the same way, and so is `%u` in it. One that uses a specifier that winbindd fills in from the host,
 such as `%N` or `%G`, is an error. The groups are the domain's security groups, which are the ones winbindd
 lists. A group's members are its users and the users of every security group of the domain nested in it, at
-any depth, from `member`, as the FreeIPA and LDAP readers give theirs. A computer, a contact and an object of
-another domain are passed over. An account of the domain that `member` gives is a member by name whether or
-not it maps to an id, as winbindd lists it. winbindd also lists among a group's members each user whose
-primary group the group is and who has a `uidNumber` other than 0, whatever the mapping, so the reader stages
-those users by the RID of their `primaryGroupID` and each group takes them in. winbindd as TrueNAS runs it,
-with `winbind expand groups` at 0, lists no members. Under `idmap_rid` an id is the range's first plus the
-RID. Under `idmap_ad` it is the directory's, read from the attributes that the schema names for the OIDs of
-`schema_mode`. `unix_primary_group` takes a user's gid as it stands and the primary group's otherwise, and
-`unix_nss_info` takes home, shell and GECOS where the directory sets them. The `rfc2307` and `ldap` backends
-are configured and refused by a build as `Error::Unsupported`. Each entry keeps its `objectSid` and its
-`objectGUID`, and an entry of the domain without a GUID of 16 bytes is an error.
+any depth, from `member`, as the FreeIPA and LDAP readers give theirs. The groups are read with the extended
+DN control of [MS-ADTS] 3.1.1.3.4.1.5, which the DC answers with each DN's `objectGUID`, and a member is the
+entry whose GUID its value carries, since a DC changes no group when it renames, moves or deletes a member and
+the DN that the group still gives may be another entry's by then. A group's own DN is kept without its GUID,
+so the rest of its members is asked for under the DN. A member that comes without its GUID is an error. A
+computer, a contact and an object of another domain are passed over. An account of the domain that `member`
+gives is a member by name whether or not it maps to an id, as winbindd lists it. winbindd also lists among a
+group's members each user whose primary group the group is and who has a `uidNumber` other than 0, whatever
+the mapping, so the reader stages those users by the RID of their `primaryGroupID` and each group takes them
+in. winbindd as TrueNAS runs it, with `winbind expand groups` at 0, lists no members. Under `idmap_rid` an id
+is the range's first plus the RID. Under `idmap_ad` it is the directory's, read from the attributes that the
+schema names for the OIDs of `schema_mode`. `unix_primary_group` takes a user's gid as it stands and the
+primary group's otherwise, and `unix_nss_info` takes home, shell and GECOS where the directory sets them. The
+`rfc2307` and `ldap` backends are configured and refused by a build as `Error::Unsupported`. Each entry keeps
+its `objectSid` and its `objectGUID`, and an entry of the domain without a GUID of 16 bytes is an error.
 
 [`read/ipa.rs`](crates/truenas_ds_cache/src/read/ipa.rs) and
 [`read/openldap.rs`](crates/truenas_ds_cache/src/read/openldap.rs) give entries as sssd's IPA and LDAP
-providers give them. GECOS falls back to `cn`, as sssd's does. FreeIPA's groups are the entries of the
-classes `ipaUserGroup` and `posixGroup`, so each user's private group is one. A group under RFC 2307bis
-or FreeIPA holds the users of every group nested in it at any depth. sssd itself follows
-`ldap_group_nesting_level` levels below a group it looks up and goes deeper only through groups it has
-read, so the cache gives what sssd gives once it has read every group. ID views are not applied. A
-FreeIPA entry keeps its `ipaUniqueID` as IPA writes it, and its `ipaNTSecurityIdentifier` where it has
-one. A generic LDAP entry keeps its `entryUUID`, RFC 4530, where the server keeps one, which is asked for
-by name since it is operational. A SID or a UUID that does not parse is an error.
+providers give them. GECOS falls back to `cn`, as sssd's does. sssd's responder serves no user whose uid or
+primary gid is 0 and no group whose gid is 0, whatever `min_id` says, so the FreeIPA reader serves neither,
+and a group with a gid of 0 is kept only for the groups nested in it. FreeIPA's groups are the entries of the
+classes `ipaUserGroup` and `posixGroup`, so each user's private group is one. A group under RFC 2307bis or
+FreeIPA holds the users of every group nested in it at any depth. sssd itself follows
+`ldap_group_nesting_level` levels below a group it looks up and goes deeper only through groups it has read,
+so the cache gives what sssd gives once it has read every group. ID views are not applied. A FreeIPA entry
+keeps its `ipaUniqueID` as IPA writes it, and its `ipaNTSecurityIdentifier` where it has one. A generic LDAP
+entry keeps its `entryUUID`, RFC 4530, where the server keeps one, which is asked for by name since it is
+operational. A SID or a UUID that does not parse is an error.
 
 [`build`](crates/truenas_ds_cache/src/build.rs) runs on the caller's loop and answers through a callback,
 never before the call that started it returns. The store holds two generations of its databases, and `meta`
@@ -474,13 +581,17 @@ its forest, and the build then reads the trusted domains that the file names and
 other domains of its forest, the domains whose trusts trust the joined one, and the enabled domains of the
 forests whose trusts do. Each is read as an Active Directory domain of its own, found through DNS under its
 DNS name, bound with the joined domain's credentials, whose ticket follows the referral into its realm, and
-mapped under its own idmap with names that take its NetBIOS name as the trust spells it, as winbindd's do. A
-trusted domain that no trust lets this host into is reported as passed over and not read, since winbindd
-reaches it with a trust account's password that the cache does not hold. A domain that the file configures in
-a `[domain NAME]` section of its own is read once. Every step that touches the store runs on the loop's pool.
-Entries that share a name, an id, a SID or a UUID are refused, within a batch or as the runs merge, and so is
-a text that holds a NUL. A build holds a file of the store's directory locked, and a second build of the same
-store is `Error::Building`. What a build that did not end left behind is cleared by the next.
+mapped under its own idmap with names that take its NetBIOS name as the trust spells it, as winbindd's do. The
+naming context of a domain that a trust or a forest's record names must have the SID that the record gives it,
+as winbindd holds a trusted domain's DC to the SID of the trust, and a derivation refuses two domains with one
+SID. A domain of the joined forest has no SID in its crossRef and is not held to one, since it is inside the
+forest. A trusted domain that no trust lets this host into is reported as passed over and not read, since
+winbindd reaches it with a trust account's password that the cache does not hold. A domain that the file
+configures in a `[domain NAME]` section of its own is read once. Every step that touches the store runs on the
+loop's pool. Entries that share a name, an id, a SID or a UUID are refused, within a batch or as the runs
+merge, and so is a text that holds a NUL. A build holds a file of the store's directory locked, and a second
+build of the same store is `Error::Building`. What a build that did not end left behind is cleared by the
+next.
 
 The store keeps each domain's accounts and groups as its directory gave them, in a mirror beside the
 generations ([`mirror`](crates/truenas_ds_cache/src/mirror.rs)), which a build does not clear. A build reads
@@ -493,9 +604,10 @@ numbers, on the same DC and under the same `invocationId`. In FreeIPA it is by `
 `presence` seconds have passed, a refresh walks the keys of each domain's entries into a stage database and
 takes out of the mirror what the directory no longer holds. A refresh derives the cache again only where the
 mirror changed, which an entry read again the same does not, and otherwise keeps the last and reports the last
-derivation's counts. An entry put under its key with another DN leaves its old DN pointing to the new one, and
-a derivation follows a group's member DNs through them, since a DC need not change a group whose member it
-renames. A whole read forgets them, and so does a DN that an entry has now.
+derivation's counts. In FreeIPA and generic LDAP domains, an entry put under its key with another DN leaves
+its old DN pointing to the new one, and a derivation follows a group's member DNs through them, since a server
+need not change a group whose member it renames. A whole read forgets them, and so does a DN that an entry has
+now. Active Directory's members are found by GUID and need neither.
 
 A domain whose section sets `certificates = yes` lets a TLS server find the user of a client certificate
 ([`certificate`](crates/truenas_ds_cache/src/certificate.rs)). Its read adds each user's published
@@ -506,12 +618,14 @@ mapping to its user: a published certificate, and in Active Directory the issuer
 subject key identifier of KB5014754, written with the serial's bytes reversed and the issuer's RDNs in the
 order of its DER. `Cache::user_by_certificate` parses a certificate with OpenSSL, refuses one that does not
 allow digital signatures and client authentication as sssd's default rule does, and also maps by the SID that
-Active Directory's CAs write into a certificate. A certificate on two users, or whose SID is another user's,
-maps to no one, and the weak forms and SHA-1 of the public key are not used. It does not check the chain,
-which the server checks against `Cache::trusted_cas`. A member cannot read Active Directory's account state,
-so `Confirm` asks the domain's KDC by S4U2Self, as Windows' own TLS server maps a certificate. It counts
-`KDC_ERR_CLIENT_REVOKED`, `KDC_ERR_POLICY`, `KDC_ERR_NAME_EXP` and `KDC_ERR_C_PRINCIPAL_UNKNOWN` as refusals,
-keeps each answer for `refresh` seconds, and fails closed on any other error.
+Active Directory's CAs write into a certificate. A certificate on two users, whatever the mappings, maps to no
+one, and so does one that carries two SIDs, in its SAN URIs and the SID extension that its CA writes, and one
+whose SID is another user's. The weak forms and SHA-1 of the public key are not used. It does not check the
+chain, which the server checks against the `Cache::trusted_cas` of the domain of the user that it maps to. A
+member cannot read Active Directory's account state, so `Confirm` asks the domain's KDC by S4U2Self, as
+Windows' own TLS server maps a certificate. It counts `KDC_ERR_CLIENT_REVOKED`, `KDC_ERR_POLICY`,
+`KDC_ERR_NAME_EXP` and `KDC_ERR_C_PRINCIPAL_UNKNOWN` as refusals, keeps each answer for `refresh` seconds, and
+fails closed on any other error.
 
 [`Cache`](crates/truenas_ds_cache/src/store.rs) answers by name, id, SID and UUID, and lists users or groups a
 page at a time: those after the last name of the page before, within a prefix. Records are XDR, RFC 4506,
@@ -552,19 +666,22 @@ UUID's bytes to the example of RFC 4122 §3, a GUID that a packet carries to the
 2.3.4.2 and 2.3.4.3, the store's lookups and pages over a temporary environment, names longer than an LMDB
 key, the matching of case and the folded keys, the forms of a name that the daemons take, and the naming and
 nesting rules. They hold the Active Directory mapping of groups, members, homes and shells, the search for the
-primary groups by SID, `min_id`, and the servers whose names go into a URI. They hold the staging to members
-found by DN through nesting and a loop, runs merged in order a record at a time, an id that two entries share
-refused in a batch and across batches, and so is a UUID, a reader that sees the last build while one is under
-way, a second build refused, and domains staged apart. One holds a walk to batches that wait for the one being
-put, against a scripted directory whose pages come faster than a batch is put.
-[`tests/build.rs`](crates/truenas_ds_cache/tests/build.rs) builds on a loop of its own a generic LDAP domain
-from a scripted directory, which takes a simple bind with the password of a secrets file and gives users a
-page at a time and a group's members in parts. A second domain that is not read whole names a server that is
-not there. [`tests/memory.rs`](crates/truenas_ds_cache/tests/memory.rs) builds 120,000 users and their groups
-from a scripted directory that makes each page as it is asked for, and holds what the build adds to the
-process's anonymous memory to 120 MiB, which the users alone would pass. It is a binary of its own, so that no
-other test shares the memory it measures, and it skips under memcheck, which keeps its own. Both need
-io_uring, and `TRUENAS_LDAP_REQUIRE_IO_URING=1` turns their skip into a failure.
+primary groups by SID, `min_id`, FreeIPA's entries with an id of 0, a certificate that names two users, and
+the servers whose names go into a URI. They hold an Active Directory member to the entry of its GUID whatever
+DN its value gives, a member without its GUID refused, a domain's SID held to its trust's and to one domain,
+and an extended DN read as its DN with the rest of a value asked for with the search's controls, against a
+scripted directory. They hold the staging to members found by DN through nesting and a loop, runs merged in
+order a record at a time, an id that two entries share refused in a batch and across batches, and so is a
+UUID, a reader that sees the last build while one is under way, a second build refused, and domains staged
+apart. One holds a walk to batches that wait for the one being put, against a scripted directory whose pages
+come faster than a batch is put. [`tests/build.rs`](crates/truenas_ds_cache/tests/build.rs) builds on a loop
+of its own a generic LDAP domain from a scripted directory, which takes a simple bind with the password of a
+secrets file and gives users a page at a time and a group's members in parts. A second domain that is not read
+whole names a server that is not there. [`tests/memory.rs`](crates/truenas_ds_cache/tests/memory.rs) builds
+120,000 users and their groups from a scripted directory that makes each page as it is asked for, and holds
+what the build adds to the process's anonymous memory to 120 MiB, which the users alone would pass. It is a
+binary of its own, so that no other test shares the memory it measures, and it skips under memcheck, which
+keeps its own. Both need io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns their skip into a failure.
 [`tests/scrub.rs`](crates/truenas_ds_cache/tests/scrub.rs) watches the allocator for a copy of a password
 freed with its bytes. The live suites of `truenas_ds_client` and `truenas_ipa` build the cache from their
 directories, with the settings their daemons run under, and compare every user and group with the daemon's
@@ -589,11 +706,12 @@ and group again by its id and its SID, and the daemon gives the same name for ea
 Active Directory suite then change their directories and refresh. A refresh after no change keeps the last
 cache, a refresh holds a removed entry until it checks for removals, and the refreshed cache equals a new
 build entry for entry. The Active Directory suite also renames the RDN of a member of its group, which Samba
-records on the member alone, and changes an account's name. Each suite then publishes a certificate it makes
-on a user and maps it. The Active Directory suite also maps by issuer and serial, by subject key identifier
-and by SID, refuses a weak mapping, holds the CAs to NTAuth's, and has `Confirm` refuse a disabled and an
-expired user, against Samba and Windows. The FreeIPA suite holds that the host reads the CAs of the
-certificate store.
+records on the member alone, and changes an account's name. It then makes new accounts at the renamed member's
+old DN and at a deleted member's DN, which the group still does not take in. Each suite then publishes a
+certificate it makes on a user and maps it. The Active Directory suite also maps by issuer and serial, by
+subject key identifier and by SID, refuses a weak mapping, holds the CAs to NTAuth's, and has `Confirm` refuse
+a disabled and an expired user, against Samba and Windows. The FreeIPA suite holds that the host reads the CAs
+of the certificate store.
 
 The crate knows how winbindd and sssd present a directory and nothing above that. Which domains, when to
 build and refresh, and who may read the store are the consumer's.
@@ -899,25 +1017,29 @@ password must pass a real AS exchange against a throwaway KDC there. That
 suite skips without the MIT KDC tools. `TRUENAS_KRB5_REQUIRE_KDC=1` makes
 the skip a failure.
 
-[`string_to_key`](crates/truenas_krb5/src/keytab.rs) derives a key from a password
-with a salt and an iteration count that the caller gives. `KeySpec::Salted`
-adds such a key to a key table. Both serve a principal whose KDC does not
-salt its keys with the principal's name, such as an Active Directory
-computer account. libkrb5 refuses an iteration count below the enctype's
-default with `KRB5_ERR_BAD_S2K_PARAMS`. It refuses any count for an enctype
-that takes none. No published vector has a count above the default, so the
-suite holds such a count's key apart from the default's.
+[`string_to_key`](crates/truenas_krb5/src/keytab.rs) derives a key from a password with a salt and an
+iteration count that the caller gives. `KeySpec::Salted` adds such a key to a key table. Both serve a
+principal whose KDC does not salt its keys with the principal's name, such as an Active Directory computer
+account. `Keytab::rotate` writes a set of principals' keys at a key version for each enctype. It keeps their
+entries of the version before and removes the older ones. A principal matches by its realm and components,
+whatever name type it was written with. libkrb5 refuses an iteration count below the enctype's default with
+`KRB5_ERR_BAD_S2K_PARAMS`. It refuses any count for an enctype that takes none. No published vector has a
+count above the default, so the suite holds such a count's key apart from the default's.
 
-`kinit_keytab_with` and `kinit_password_with` take
-[`InitOptions`](crates/truenas_krb5/src/init.rs), which asks for a ticket lifetime
-in whole seconds. The client asks for an end time on its estimate of the
-KDC's clock. The KDC caps that time at the principal's and the realm's
-limits. A lifetime that the library cannot take is `EINVAL` before anything
-is resolved. [`tests/kdc.rs`](crates/truenas_krb5/tests/kdc.rs) checks that a
-half-hour request ends half an hour after some moment of the call. It also
-checks that a two-day request ends at the realm's one-day limit, counted
-from the ticket's issue. `Ccache::principal` reads the client that a
-cache's credentials belong to.
+`kinit_keytab_with` and `kinit_password_with` take [`InitOptions`](crates/truenas_krb5/src/init.rs), which
+asks for a ticket lifetime in whole seconds. `InitOptions::forwardable` asks for a forwardable ticket-granting
+ticket, which a service needs for constrained delegation. `InitOptions::kdc` names the KDC to ask in place of
+the realm's. The call's context takes a configuration whose subsection for the realm names that KDC as its
+KDC, and its host without the port as the password server and the admin server, which keep their own ports. A
+unit test holds that host to a name, a bracketed IPv6 address and a bare one. The subsection is marked final,
+so the host's files add nothing to it. The context reads the configuration from a memfd that it holds, so
+nothing is written to disk. `tests/kdc.rs` gets a ticket from the KDC named. It is refused at a port where
+nothing listens, though the realm's own configuration names the KDC that answers. The client asks for an end
+time on its estimate of the KDC's clock. The KDC caps that time at the principal's and the realm's limits. A
+lifetime that the library cannot take is `EINVAL` before anything is resolved.
+[`tests/kdc.rs`](crates/truenas_krb5/tests/kdc.rs) checks that a half-hour request ends half an hour after
+some moment of the call. It also checks that a two-day request ends at the realm's one-day limit, counted from
+the ticket's issue. `Ccache::principal` reads the client that a cache's credentials belong to.
 
 [`change_password`](crates/truenas_krb5/src/password.rs) and
 `change_password_keytab` change a principal's own password through the
@@ -984,7 +1106,10 @@ as `ldap@host`. It asks by default for mutual authentication, replay and
 sequence detection, confidentiality and integrity, which a SASL security
 layer needs. It can bind the context to a channel: bindings of application
 data alone, as RFC 5056 binds a context to TLS, which an acceptor holds an
-initiator to with `set_channel_bindings`.
+initiator to with `set_channel_bindings`. The mechanism completes a context
+whose initiator sent no bindings and reports it without `CHANNEL_BOUND`, so an
+acceptor that set bindings refuses a context without that flag as
+`BAD_BINDINGS` and leaves it unestablished.
 
 [`Context`](crates/truenas_gssapi/src/context.rs) is the established context taken
 out of either side once it completes. It owns itself, so it outlives the
@@ -1025,14 +1150,22 @@ displays, canonicalizes, exports (RFC 2743 §3.2), and compares — comparison a
 mapping are the library's, so name equivalence is never reimplemented here. An
 import takes bytes, so an exported name, which is not text, imports again.
 
-[`Name::attribute`](crates/truenas_gssapi/src/name.rs) gives an attribute of a
-name, RFC 6680 §7.5, with whether the mechanism authenticated each value.
-`Name::pac`, and `source_pac` on either acceptor and on a context, give the
-whole PAC of a Kerberos initiator's ticket, MIT's `urn:mspac:` attribute, only
-where the library authenticated it. MIT checks the PAC's server checksum with
-the service's key and its client information against the ticket, and hides a PAC
-that fails, so a ticket without a PAC and one whose PAC failed both give `None`.
-`truenas_pac` decodes the bytes.
+[`Name::attribute`](crates/truenas_gssapi/src/name.rs) gives an attribute of a name, RFC 6680 §7.5, with
+whether the mechanism authenticated each value. `source_pac` on either acceptor and on a context gives the
+whole PAC of a Kerberos initiator's ticket, MIT's `urn:mspac:` attribute, only where its server checksum
+verifies under a key of the accepting credential's key table and its client information names the ticket's
+client and time of authentication. The crate checks both itself and calls no PAC routine of the library, so
+every MIT release gives the same answer. `truenas_pac`'s `Signed::check` holds the layout, the signatures and
+the client information to [MS-PAC]. The client is the ticket's name without its realm and with nothing
+escaped, as `krb5_unparse_name_flags` gives it. `krb5_c_verify_checksum` from `libk5crypto` then verifies the
+server signature under each key of the table whose enctype the signature's type names. A signature of HMAC-MD5
+under a key of another enctype would verify, so the enctype must match. A ticket without a PAC and one whose
+PAC does not verify both give `None`. The PAC must also carry MIT's own mark that it authenticated the
+attribute, so a PAC passes only where both MIT's check and the crate's pass. Where MIT's mark is set wrongly,
+the crate's check still decides. `truenas_pac` decodes the bytes. A user of a directory is identified by the
+PAC, since `localname` gives the account that `auth_to_local` names, which for a directory user of the same
+name as a local account is that local account. An exported name in the composite form of RFC 6680 §7.8 is
+refused as `BAD_NAME`, since it carries its attributes and their authenticated flags as its bytes claim them.
 
 [`Error`](crates/truenas_gssapi/src/error.rs) carries the raw major and minor status
 and renders both with `gss_display_status`, captured under the mechanism that
@@ -1043,8 +1176,9 @@ pins each against the OID the linked library exports for the same identifier.
 
 [`tests/gssapi.rs`](crates/truenas_gssapi/tests/gssapi.rs) is hermetic and exercises
 the surface where the outcome is fixed without a KDC — names, OIDs, errors,
-an empty credential store, and a garbage token fed to an acceptor of a random
-key in a key table of the suite's own. [`tests/negotiate.rs`](crates/truenas_gssapi/tests/negotiate.rs)
+an empty credential store, a garbage token fed to an acceptor of a random
+key in a key table of the suite's own, and a composite exported name refused.
+[`tests/negotiate.rs`](crates/truenas_gssapi/tests/negotiate.rs)
 runs the real exchange: `truenas_krb5` stands up a throwaway KDC and a
 service key table, and a minimal initiator local to the test, a raw binding
 of `gss_init_sec_context` apart from the crate's own, drives this crate's
@@ -1062,14 +1196,32 @@ The crate's own `Initiator` is then driven against the acceptor so held.
 It runs under both mechanisms, from the default cache and from one named,
 with SPNEGO limited to Kerberos. It carries messages both ways and holds
 `wrap_size_limit` to a token that fits. Matching channel bindings complete
-and other ones are refused with `BAD_BINDINGS`. Under replay and sequence
+with `CHANNEL_BOUND`, and other ones and none are refused with `BAD_BINDINGS`.
+Under replay and sequence
 detection, a token taken twice, one after a gap and one older than a token
 already taken are each refused with the status that names them, in place as
 well as copied.
 
+[`InitiatorCred::impersonate`](crates/truenas_gssapi/src/cred.rs) gives a
+credential that acts as another user through this one. It uses S4U2self and
+S4U2proxy of [MS-SFU] through `gss_acquire_cred_impersonate_name`, and the
+library makes both exchanges as the credential is used. The KDC decides
+whether the credential's principal may delegate. The KDC suite holds a service
+that acts as the user towards itself to a ticket that names the user and
+whose PAC verifies, which needs S4U2self alone. The Active Directory suite
+holds the delegation to another service, against Samba in CI and the Windows
+lab.
+
 The live suite also holds the PAC that MIT's KDC puts in a ticket, which carries
 the client information and signatures and no SIDs, and a service whose principal
-carries `+no_auth_data_required`, whose tickets carry no PAC.
+carries `+no_auth_data_required`, whose tickets carry no PAC. A unit test signs
+PACs with `krb5_pac_sign` and holds one to verifying only under the key that
+signed it, for the client and the time that it names, and not once its server
+checksum is changed. It holds a PAC of each of the seven signature types to
+verifying under a key of its own enctype and not under the same bytes as a key
+of another, and a client's name to its form without realm or escapes. It also
+holds a PAC whose KDC signature is cmac-camellia256 to verifying, as FreeIPA's
+KDC signs one under a Camellia key of its own.
 
 The crate knows GSSAPI and nothing above it. The HTTP `Negotiate` framing,
 the SASL exchange, the account lookup, and what a mapped identity is allowed
@@ -1089,7 +1241,7 @@ entries and the changes that IPA's own commands write, and `Host`, `Service`,
 `SmbDomain` and `Keys` read the entries and the responses that come back.
 The `client` feature, on by default, adds
 [`client::Ipa`](crates/truenas_ipa/src/client/ipa.rs), which works through one
-connection on a loop of `truenas_ldap`'s client, bound as whoever acts. Each
+connection on a loop of `truenas_rds_common`, bound as whoever acts. Each
 request takes a callback that the loop runs once the request ends, never
 before the call that started it returns, and a request of several operations
 runs them one after another and ends at the first failure. It writes entries
@@ -1143,7 +1295,7 @@ services, the SMB domain and keys from entries written out by hand.
 [`tests/ipa.rs`](crates/truenas_ipa/tests/ipa.rs)
 holds every refusal to a connection whose connect fails, where anything sent
 would fail for the connection, and holds each refusal's callback to after the
-call. It needs io_uring, and `TRUENAS_LDAP_REQUIRE_IO_URING=1` turns its skip
+call. It needs io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns its skip
 into a failure.
 
 [`tests/freeipa.rs`](crates/truenas_ipa/tests/freeipa.rs) runs against a FreeIPA
@@ -1248,8 +1400,9 @@ from the ASN.1 module, and the examples of RFC 4532 byte for byte.
 hold the examples and the grammars of RFC 4515 and RFC 4514, and
 [`tests/extended.rs`](crates/truenas_ldap/tests/extended.rs) the values of the controls and operations. The
 `client` feature, on by default, runs sessions on a loop of the io_uring client of `truenas_ros`
-([`client`](crates/truenas_ldap/src/client/mod.rs)). `Loop` is that client's callback loop, and each of its
-connections brings its own framer, so a loop carries connections of more than one protocol. A connection's
+([`client`](crates/truenas_ldap/src/client/mod.rs)). `Loop` is that client's callback loop, which the crate
+re-exports from `truenas_rds_common`. Each of its connections brings its own framer, so a loop carries
+connections of more than one protocol. A connection's
 frames are messages delimited by their BER headers until a SASL layer is in, and buffers after it. A message
 of up to `MESSAGE_MAX`, 256 MiB, is taken with or without a layer, so a group whose members a server gives in
 one entry is taken whole, and a header past it ends the connection before its body is held. The client pairs
@@ -1286,7 +1439,7 @@ byte for byte. It checks that no callback runs before the call that started its 
 walk asks for no page before the last is handed back, and that a message of 17 MiB is taken and one past
 `MESSAGE_MAX` refused at its header. Memcheck does not see what the kernel writes through io_uring into the
 buffer of a frame of 64 KiB or more, so the 17 MiB case returns at once under it. It needs io_uring, and its
-TLS cases need kernel TLS. `TRUENAS_LDAP_REQUIRE_IO_URING=1` and
+TLS cases need kernel TLS. `TRUENAS_REQUIRE_IO_URING=1` and
 `TRUENAS_LDAP_REQUIRE_KTLS=1` turn those skips into failures.
 [`tests/pool.rs`](crates/truenas_ldap/tests/pool.rs) runs pools and connects on loops of few connections
 against servers on loopback ports that count the connections they accept and see close.
@@ -1332,7 +1485,9 @@ last, a server that stops giving parts, an entry that a later part's search does
 whose values do not fill its range are `Error::Malformed`, so a read never returns values with a gap.
 `values_in_steps` asks for parts of a size the caller chooses, from the first value. `Entry::range` says that
 a search gave only a part, and `rest_of_values` reads the rest from the value after that part, so a walk that
-asked for the attribute does not ask for its first part again. The parts are read by
+asked for the attribute does not ask for its first part again. Its searches carry the controls that the
+caller gives, which are those of the search that gave the part, so a part that a control such as the extended
+DN of [MS-ADTS] 3.1.1.3.4.1.5 shapes comes back in the same form as the first. The parts are read by
 [`range`](crates/truenas_ldap/src/client/range.rs) without I/O, and each is one search.
 
 [`tests/slapd.rs`](crates/truenas_ldap/tests/slapd.rs) loads a small directory into a throwaway `slapd`
@@ -1363,18 +1518,59 @@ serialization version 1 of [MS-RPCE] 2.2.6. It gives the token's SIDs in order: 
 `GroupIds`, the extra SIDs under the D bit of `UserFlags`, and the resource groups under the H bit, each with
 its attributes and the field that it came from. A `UserId` of 0 makes the first extra SID the user. A count
 that disagrees with its array, a field that the flags say is empty, and a count past what remains are refused.
-The UPN and DNS information of 2.10 and the client information of 2.7 decode too.
-[`Sid`](crates/truenas_pac/src/sid.rs) is the crate's own, [MS-DTYP] 2.4.2, since `truenas_ad`'s is under the
-GPL. Decoding checks no signature, so a PAC comes from a library that verified it, such as `truenas_gssapi`'s
-`Name::pac`.
+The UPN and DNS information of 2.10 and the client information of 2.7 decode too. `Sid` is the SID of
+`truenas_rds_common`, which the crate re-exports. Decoding checks no signature, so a PAC is decoded only once
+it has been verified.
+
+[`Signed::check`](crates/truenas_pac/src/signed.rs) holds a PAC to what a server checks before it verifies the
+server signature of 2.8.4.
+- It requires one server signature, one KDC signature and one client information, and no two buffers may
+  overlap.
+- The server signature is of a type of 2.8, RFC 8009 or RFC 6803, and of that type's length.
+- The KDC signature is made under the KDC's own key, of whatever type that key takes, so only its type must
+  be there. FreeIPA's KDC signs with cmac-camellia256, and an RODC adds its identifier after the signature.
+- The client information must give the ticket's client name and its time of authentication to the second.
+- It gives the bytes that the server signature covers, with every byte after each signature's type zeroed.
+- The keyed checksum is the Kerberos library's, under the server's key, so the crate stays free of crypto and
+  of FFI.
 
 [`tests/pac.rs`](crates/truenas_pac/tests/pac.rs) holds a logon information written out byte by byte, and
 builds the rest from the layouts of the sections that it names.
-[`tests/robustness.rs`](crates/truenas_pac/tests/robustness.rs) holds every truncation and byte flip of its
-corpus to `Ok` or `Err`, and counts past the input to a refusal. The Active Directory suite gets a ticket as
-alice for the suite's service and accepts it, against Samba in CI and the Windows lab. It holds the PAC's
-token to the DC's `tokenGroups`, with a group that holds alice through another and a domain-local group. The
-FreeIPA suite holds the PAC's user to alice's `ipaNTSecurityIdentifier`.
+[`tests/signed.rs`](crates/truenas_pac/tests/signed.rs) builds on the client information and server signature
+of the examples in 3.2 and 3.3. It holds each signature type to its RFC's number, enctype and length, and
+holds each refusal to its message. [`tests/robustness.rs`](crates/truenas_pac/tests/robustness.rs) holds every
+truncation and byte flip of its corpus to `Ok` or `Err`, for both the decoder and the signed check, and counts
+past the input to a refusal. The Active Directory suite gets a ticket as alice for the suite's service and
+accepts it, against Samba in CI and the Windows lab. It holds the PAC's token to the DC's `tokenGroups`, with
+a group that holds alice through another and a domain-local group. The FreeIPA suite holds the PAC's user to
+alice's `ipaNTSecurityIdentifier`. A front end with protocol transition and constrained delegation to the
+suite's service then gets a ticket to it in alice's name. Its PAC verifies, names alice and carries
+SERVICE_ASSERTED_IDENTITY (S-1-18-2) in place of S-1-18-1, as [MS-SFU] 3.2.5.1.2 has it.
+
+## `truenas_rds_common`
+
+MIT infrastructure that the crates share. [`event_loop`](crates/truenas_rds_common/src/event_loop.rs) is the
+loop of `truenas_ros`'s io_uring client and its one constructor. `new_loop` makes a loop that pairs no reply
+with a request, burns its buffers and takes a frame of up to `MESSAGE_MAX`, 256 MiB, which every protocol of
+the workspace needs. `truenas_ldap` asserts at compile time that its own `MESSAGE_MAX` fits within the loop's.
+`later` runs a callback on a later turn, so that no callback runs before the call that started it returns.
+`tcp` gives the address of a TCP connection. `random` gives bytes of `/dev/urandom`, which the loop reads a
+chunk at a time and keeps until they are given out. The loop is under the default `event_loop` feature, so a
+crate that needs only the SID takes no part of `truenas_ros`.
+
+[`sid`](crates/truenas_rds_common/src/sid.rs) is the security identifier of [MS-DTYP] 2.4.2, the one SID type
+of the workspace, which `truenas_ad`, `truenas_ds_client` and `truenas_pac` re-export. It reads and writes the
+packet representation of 2.4.2.2 and the string format of 2.4.2.1. The grammar's quoted strings match in
+either case, as RFC 5234 §2.3 has every ABNF string do. A SID of no sub-authorities is taken, because the
+well-known SIDs of 2.4.2.4 include `S-1-5`. A number in a form that the grammar's notes rule out is refused,
+such as a leading zero or an authority below 2^32 in hexadecimal, so the strings of one SID differ only in
+case, and SIDs are compared as `Sid` values.
+
+The unit tests hold the settings of a loop, and
+[`tests/event_loop.rs`](crates/truenas_rds_common/tests/event_loop.rs) runs `later` and `random` on a loop. It
+needs io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns its skip into a failure.
+[`tests/sid.rs`](crates/truenas_rds_common/tests/sid.rs) follows [MS-DTYP] 2.4.2 section by section, and
+decodes every SID that one changed byte of the longest leaves.
 
 ## `truenas_testkit`
 
@@ -1382,6 +1578,24 @@ A test-only crate, which is not published. `check!` runs a step of a live suite 
 <package>::<target>::<step> ... ok`, or `FAILED` with the panic resumed, as libtest prints a test. `ignored!`
 prints a step or a suite that cannot run, with the reason. The lines go to stderr past libtest's capture, so a
 log shows them whether or not the test passes.
+
+The crate also holds what more than one suite needs, so that no suite keeps a copy of its own.
+- `skip!` skips a suite that cannot run, and fails it instead where its gate is `1`.
+- Under the `event_loop` feature, `event_loop` makes the loops of `truenas_rds_common` for the tests of the
+  clients and turns them until an answer comes. Where io_uring is unavailable it skips, and
+  `TRUENAS_REQUIRE_IO_URING=1` turns the skip into a failure.
+- `kdc` runs a realm of MIT Kerberos of a test's own. Its KDC and kadmind listen on free ports of 127.0.0.1,
+  and each suite adds the principals that it needs.
+- `samba` provisions and runs a Samba AD DC in network, mount and PID namespaces of its own, and runs the
+  suite's child inside them. Each suite fills the domain with the accounts that it needs.
+- Under the `live` feature, `live` holds the run names, GeneralizedTime, random passwords from OpenSSL and the
+  client certificates of the live suites.
+- `xorshift` makes a corpus from a seed, and `under_memcheck` says whether valgrind runs the process.
+
+Nothing in the crate draws on the design of a GPL source, and it depends on no GPL crate. A helper that needs
+`truenas_ldap` or `truenas_ds_cache` stays in its suite. The scrubbing allocators of `truenas_krb5` and
+`truenas_ds_cache` stay in their suites as well, because each checks a different thing and an allocator needs
+`unsafe`, which the crate forbids.
 
 ## Verification
 
@@ -1391,7 +1605,7 @@ Everything below must pass before a change lands. CI runs all of it.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 TRUENAS_KRB5_REQUIRE_KDC=1 TRUENAS_GSSAPI_REQUIRE_KDC=1 TRUENAS_LDAP_REQUIRE_KDC=1 \
-    TRUENAS_LDAP_REQUIRE_IO_URING=1 TRUENAS_LDAP_REQUIRE_KTLS=1 \
+    TRUENAS_REQUIRE_IO_URING=1 TRUENAS_LDAP_REQUIRE_KTLS=1 \
     TRUENAS_DS_REQUIRE_WINBINDD=1 TRUENAS_DS_REQUIRE_SSSD=1 \
     TRUENAS_DS_REQUIRE_SAMBA_AD=1 TRUENAS_DS_REQUIRE_AD=1 TRUENAS_DS_REQUIRE_AD_TRUST=1 \
     TRUENAS_AD_REQUIRE_SAMBA_AD=1 TRUENAS_AD_REQUIRE_AD=1 \
@@ -1409,7 +1623,7 @@ memcheck="valgrind --error-exitcode=99 \
     --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit"
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$memcheck" \
     TRUENAS_KRB5_REQUIRE_KDC=1 TRUENAS_GSSAPI_REQUIRE_KDC=1 TRUENAS_LDAP_REQUIRE_KDC=1 \
-    TRUENAS_LDAP_REQUIRE_IO_URING=1 TRUENAS_LDAP_REQUIRE_KTLS=1 \
+    TRUENAS_REQUIRE_IO_URING=1 TRUENAS_LDAP_REQUIRE_KTLS=1 \
     TRUENAS_DS_REQUIRE_WINBINDD=1 TRUENAS_DS_REQUIRE_SSSD=1 \
     TRUENAS_DS_REQUIRE_AD=1 TRUENAS_DS_REQUIRE_AD_TRUST=1 TRUENAS_AD_REQUIRE_AD=1 \
     TRUENAS_LDAP_REQUIRE_SLAPD=1 TRUENAS_IPA_REQUIRE_SERVER=1 \

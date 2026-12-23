@@ -196,7 +196,7 @@ impl Request {
 
     /// The passwd entry of the user `sid`.
     pub fn getpwsid(sid: &Sid) -> Result<Request> {
-        Request::with_text(Command::Getpwsid, REQ_DATA, sid.as_str())
+        Request::with_text(Command::Getpwsid, REQ_DATA, &sid.to_string())
     }
 
     /// The group entry of the group `name`.
@@ -216,7 +216,7 @@ impl Request {
 
     /// The SIDs of the user `sid` and of every group it is in.
     pub fn user_sids(sid: &Sid) -> Result<Request> {
-        Request::with_text(Command::Getusersids, REQ_DATA, sid.as_str())
+        Request::with_text(Command::Getusersids, REQ_DATA, &sid.to_string())
     }
 
     /// The SID of `name` in `domain`. An empty domain leaves the daemon to
@@ -229,7 +229,7 @@ impl Request {
 
     /// The domain and name of `sid`.
     pub fn lookup_sid(sid: &Sid) -> Result<Request> {
-        Request::with_text(Command::Lookupsid, REQ_DATA, sid.as_str())
+        Request::with_text(Command::Lookupsid, REQ_DATA, &sid.to_string())
     }
 
     /// The id each of `sids` maps to. The daemon reads at most 128 KiB of
@@ -237,7 +237,7 @@ impl Request {
     pub fn sids_to_ids(sids: &[Sid]) -> Result<Request> {
         let mut extra = Vec::new();
         for sid in sids {
-            extra.extend_from_slice(sid.as_str().as_bytes());
+            extra.extend_from_slice(sid.to_string().as_bytes());
             extra.push(b'\n');
         }
         extra.push(0);

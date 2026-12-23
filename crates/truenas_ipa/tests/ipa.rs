@@ -3,13 +3,11 @@
 
 //! Arguments that are refused before anything is sent.
 
-mod common;
-
-use common::{Answer, new_loop, wait};
 use truenas_ipa::Error;
 use truenas_ipa::client::Ipa;
 use truenas_krb5::EncType;
 use truenas_ldap::client::{Ldap, Loop, Resolver, Url};
+use truenas_testkit::event_loop::{Answer, new_loop, wait};
 
 const REALM: &str = "EXAMPLE.TEST";
 const BASE: &str = "dc=example,dc=test";

@@ -296,7 +296,9 @@ fn entry_uuid_key(entry: &Entry) -> Option<Vec<u8>> {
 pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain) -> Result<()> {
     each_batch(mirror, &domain.name, Class::Account, |accounts| {
         let keys = if domain.certificates {
-            certificate_keys(&accounts, "userCertificate", None)
+            certificate_keys(&accounts, "userCertificate", None, |entry| {
+                Some(dn_key(&entry.dn))
+            })
         } else {
             Default::default()
         };

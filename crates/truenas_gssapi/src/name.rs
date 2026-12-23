@@ -43,8 +43,17 @@ impl Name {
     /// Import a name of the given type, e.g. `HTTP@nas.example.test` as
     /// [`Oid::nt_hostbased_service`], `user@EXAMPLE.TEST` as
     /// [`Oid::nt_krb5_principal`], or what [`Name::export`] gave as
-    /// [`Oid::nt_export_name`], which is not text.
+    /// [`Oid::nt_export_name`], which is not text. An exported name in the
+    /// composite form of RFC 6680 §7.8, whose first bytes are 04 02, is
+    /// refused with the routine error `BAD_NAME`, since it carries attributes,
+    /// a PAC among them, as its bytes claim them.
     pub fn import(name: impl AsRef<[u8]>, name_type: &Oid) -> Result<Name> {
+        if *name_type == Oid::nt_export_name() && name.as_ref().starts_with(&[0x04, 0x02]) {
+            return Err(Error::synthetic(
+                (RoutineError::BAD_NAME as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
+                "an exported name in the composite form".to_owned(),
+            ));
+        }
         let mut buffer = borrowed(name.as_ref());
         let mut kind = name_type.as_desc();
         let mut raw: ffi::gss_name_t = std::ptr::null_mut();
@@ -58,7 +67,10 @@ impl Name {
 
     /// The values of the attribute `attr`, RFC 6680 §7.5, such as
     /// `urn:mspac:logon-info` of a Kerberos initiator's name. An attribute
-    /// that the name does not hold has no values.
+    /// that the name does not hold has no values. A value's `authenticated` is
+    /// the mechanism's own mark, so a PAC is read through
+    /// [`Acceptor::source_pac`](crate::Acceptor::source_pac), which checks
+    /// it.
     pub fn attribute(&self, attr: &str) -> Result<Vec<AttributeValue>> {
         let mut values = Vec::new();
         let mut more: std::os::raw::c_int = -1;
@@ -99,17 +111,8 @@ impl Name {
         Ok(values)
     }
 
-    /// The PAC of a Kerberos initiator's ticket, [MS-PAC], where the library
-    /// authenticated it. MIT Kerberos checks the PAC's server checksum with
-    /// the service's key and its client information against the ticket, and
-    /// hides a PAC that fails, so a ticket without a PAC and one whose PAC
-    /// failed both give `None`.
-    pub fn pac(&self) -> Result<Option<Vec<u8>>> {
-        let values = self.attribute(PAC)?;
-        Ok(values
-            .into_iter()
-            .find(|value| value.authenticated)
-            .map(|value| value.value))
+    pub(crate) fn pac_attribute(&self) -> Result<Option<AttributeValue>> {
+        Ok(self.attribute(PAC)?.into_iter().next())
     }
 
     /// The display form.
@@ -153,7 +156,9 @@ impl Name {
     /// The local user name that this name maps to under a mechanism's own
     /// rules, which for Kerberos are `auth_to_local` in `krb5.conf`. `None`
     /// asks across mechanisms. A name that does not map is an error and never a
-    /// guess, and so is a mapped name that is not UTF-8.
+    /// guess, and so is a mapped name that is not UTF-8. A user of a directory
+    /// is identified by its ticket's PAC instead, as the crate's documentation
+    /// says.
     pub fn localname(&self, mech: Option<&Oid>) -> Result<String> {
         let mut mech_desc = mech.map(Oid::as_desc);
         let mut out = OwnedBuffer::empty();

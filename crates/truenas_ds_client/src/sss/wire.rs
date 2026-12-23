@@ -166,12 +166,12 @@ impl Request {
 
     /// The name of `sid`.
     pub fn name_by_sid(sid: &Sid) -> Result<Request> {
-        Request::with_text(Command::NameBySid, sid.as_str())
+        Request::with_text(Command::NameBySid, &sid.to_string())
     }
 
     /// The id of `sid`.
     pub fn id_by_sid(sid: &Sid) -> Result<Request> {
-        Request::with_text(Command::IdBySid, sid.as_str())
+        Request::with_text(Command::IdBySid, &sid.to_string())
     }
 
     /// The attributes the responder gives out of the user `name`.

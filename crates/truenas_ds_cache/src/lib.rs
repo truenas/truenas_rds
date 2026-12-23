@@ -11,7 +11,7 @@
 //! cache from the mirror a batch at a time, checks a few users of each domain against the daemon, and then
 //! makes the cache the one that readers see in one LMDB transaction. A [`refresh`] reads only what changed in
 //! each directory since the last read, checks for removed entries at an interval, and derives the cache again
-//! where anything changed. Both run on the caller's loop of `truenas_ldap`'s client and answer through a
+//! where anything changed. Both run on the caller's loop of `truenas_rds_common` and answer through a
 //! callback, and their blocking steps run on the loop's pool.
 //!
 //! Beside what NSS gives, each entry keeps the identifiers its kind of directory gives it, as an
@@ -19,9 +19,9 @@
 //! by the latter as a [`Uuid`], which an Active Directory GUID is too.
 //!
 //! A domain that reads certificates lets a TLS server find the user of a client certificate, by
-//! [`Cache::user_by_certificate`], after the server checks the certificate's chain against the domain's
-//! [trusted CAs](Cache::trusted_cas). [`Confirm`] then asks an Active Directory domain's KDC whether the user
-//! may still log on.
+//! [`Cache::user_by_certificate`]. The server checks the certificate's chain against the [trusted
+//! CAs](Cache::trusted_cas) of the domain of the user that it maps to, and not against the CAs of every
+//! domain. [`Confirm`] then asks an Active Directory domain's KDC whether the user may still log on.
 //!
 //! # The store
 //!
@@ -174,9 +174,12 @@
 //!
 //! The class is 1 for an account and 2 for a group. An entry's key is the one that its reader gives it,
 //! which stays the same through a rename. Where a read puts an entry whose key the mirror holds under another
-//! DN, the mirror keeps the old DN with the new one, so that a group whose `member` still gives the old DN,
-//! because the directory did not change the group, finds its member. A whole read of the domain forgets them,
-//! since it reads every group's members again. The records are XDR, RFC 4506:
+//! DN, the mirror keeps the old DN with the new one, so that a FreeIPA or LDAP group whose `member` still
+//! gives the old DN, because the directory did not change the group, finds its member. An Active Directory
+//! group's members are read as the extended DNs of [MS-ADTS] 3.1.1.3.4.1.5 and found by the `objectGUID` that
+//! each carries, since a DC changes no group when it renames, moves or deletes a member, and the DN that the
+//! group still gives may be another entry's by then. A whole read of the domain forgets the old DNs, since it
+//! reads every group's members again. The records are XDR, RFC 4506:
 //!
 //! ```text
 //! typedef string text<>;
@@ -260,4 +263,4 @@ pub use error::{Error, Result};
 pub use model::{Group, Identity, User, Uuid};
 pub use read::Pass;
 pub use store::{Cache, Case, Page};
-pub use truenas_ad::Sid;
+pub use truenas_rds_common::sid::Sid;

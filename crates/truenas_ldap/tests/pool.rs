@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use truenas_testkit::event_loop::{turn_until, wait};
 
 use truenas_ldap::client::pool::{Opened, POOL_SIZE};
-use truenas_ldap::client::{self, Ldap, Lease, Loop, Options, Pool, Resolver, Url};
+use truenas_ldap::client::{Ldap, Lease, Loop, Options, Pool, Resolver, Url};
 use truenas_ldap::{Error, Result};
 
 /// RFC 4511 §4.3.
@@ -23,57 +24,14 @@ const UNBIND_END: [u8; 2] = [0x42, 0x00];
 
 const LIMIT: Duration = Duration::from_secs(60);
 
-fn required(gate: &str) -> bool {
-    std::env::var_os(gate).is_some_and(|v| v == "1")
-}
-
 fn new_loop(connections: u32) -> Option<Loop> {
     let mut options = Options::default();
     options.connections = connections;
-    match client::new_loop(&options) {
-        Ok(lp) => Some(lp),
-        Err(Error::Io(err))
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    truenas_ros::libc::ENOSYS
-                        | truenas_ros::libc::EPERM
-                        | truenas_ros::libc::EACCES
-                        | truenas_ros::libc::ENOMEM
-                )
-            ) =>
-        {
-            assert!(
-                !required("TRUENAS_LDAP_REQUIRE_IO_URING"),
-                "io_uring is unavailable: {err}"
-            );
-            None
-        }
-        Err(err) => panic!("the loop: {err}"),
-    }
-}
-
-type Answer<T> = Box<dyn FnOnce(&mut Loop, T)>;
-
-fn run<T: 'static>(lp: &mut Loop, start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
-    let slot: Rc<RefCell<Option<T>>> = Rc::default();
-    let put = Rc::clone(&slot);
-    start(lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
-    assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-    turn_until(lp, || slot.borrow().is_some());
-    slot.take().unwrap()
-}
-
-fn turn_until(lp: &mut Loop, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + LIMIT;
-    while !done() {
-        assert!(Instant::now() < deadline, "nothing happened in time");
-        lp.turn(Some(Duration::from_millis(20))).unwrap();
-    }
+    truenas_testkit::event_loop::new_loop_with(&options)
 }
 
 fn assert_accepted(lp: &mut Loop, server: &Server, count: usize) {
-    turn_until(lp, || server.accepted() >= count);
+    turn_until(lp, LIMIT, || server.accepted() >= count);
     turn_for(lp, Duration::from_millis(50));
     assert_eq!(server.accepted(), count);
 }
@@ -86,7 +44,7 @@ fn turn_for(lp: &mut Loop, span: Duration) {
 }
 
 fn get(lp: &mut Loop, pool: &Pool) -> Result<Lease> {
-    run(lp, |lp, done| pool.get(lp, done))
+    wait(lp, |lp, done| pool.get(lp, done))
 }
 
 struct Server {
@@ -187,7 +145,7 @@ fn requests_past_the_size_wait_in_order() {
             leases.borrow_mut().push(lease.unwrap());
         });
     }
-    turn_until(&mut lp, || order.borrow().len() == 2);
+    turn_until(&mut lp, LIMIT, || order.borrow().len() == 2);
     turn_for(&mut lp, Duration::from_millis(100));
     assert_eq!(*order.borrow(), [0, 1]);
     assert_eq!(pool.held(), 2);
@@ -195,7 +153,7 @@ fn requests_past_the_size_wait_in_order() {
     for served in 3..=4 {
         let lease = leases.borrow_mut().remove(0);
         lease.release(&mut lp);
-        turn_until(&mut lp, || order.borrow().len() == served);
+        turn_until(&mut lp, LIMIT, || order.borrow().len() == served);
     }
     assert_eq!(*order.borrow(), [0, 1, 2, 3]);
     assert_accepted(&mut lp, &server, 2);
@@ -228,7 +186,7 @@ fn an_idle_connection_is_unbound() {
     let pool = Pool::new(POOL_SIZE, server.opener());
     pool.set_idle_close(Duration::from_millis(100));
     get(&mut lp, &pool).unwrap().release(&mut lp);
-    turn_until(&mut lp, || server.closed() == 1);
+    turn_until(&mut lp, LIMIT, || server.closed() == 1);
     assert!(server.endings.lock().unwrap()[0].ends_with(&UNBIND_END));
     assert_eq!((pool.held(), pool.idle()), (0, 0));
     let lease = get(&mut lp, &pool).unwrap();
@@ -243,7 +201,7 @@ fn a_connection_that_closed_is_not_lent_again() {
     let pool = Pool::new(1, server.opener());
     let lease = get(&mut lp, &pool).unwrap();
     let dead = lease.ldap();
-    turn_until(&mut lp, || server.accepted() == 1);
+    turn_until(&mut lp, LIMIT, || server.accepted() == 1);
     server.hang_up();
     let deadline = Instant::now() + LIMIT;
     while dead.is_open(&lp) {
@@ -254,7 +212,7 @@ fn a_connection_that_closed_is_not_lent_again() {
     let put = Rc::clone(&next);
     pool.get(&mut lp, move |_, lease| *put.borrow_mut() = Some(lease));
     lease.release(&mut lp);
-    turn_until(&mut lp, || next.borrow().is_some());
+    turn_until(&mut lp, LIMIT, || next.borrow().is_some());
     let lease = next.take().unwrap().unwrap();
     assert_ne!(lease.ldap(), dead);
     assert!(lease.ldap().is_open(&lp));
@@ -292,7 +250,7 @@ fn a_dropped_lease_gives_its_place_back() {
     drop(get(&mut lp, &pool).unwrap());
     let lease = get(&mut lp, &pool).unwrap();
     assert_accepted(&mut lp, &server, 2);
-    turn_until(&mut lp, || server.closed() == 1);
+    turn_until(&mut lp, LIMIT, || server.closed() == 1);
     lease.release(&mut lp);
 }
 
@@ -300,7 +258,7 @@ fn a_dropped_lease_gives_its_place_back() {
 fn a_connect_waits_for_a_place_on_the_loop() {
     let Some(mut lp) = new_loop(1) else { return };
     let server = Server::start();
-    let first: Ldap = run(&mut lp, |lp, done| {
+    let first: Ldap = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &Resolver::new(Vec::new()), &server.url, None, done);
     })
     .unwrap();
@@ -318,7 +276,7 @@ fn a_connect_waits_for_a_place_on_the_loop() {
     turn_for(&mut lp, Duration::from_millis(200));
     assert!(second.borrow().is_none());
     first.close(&mut lp);
-    turn_until(&mut lp, || second.borrow().is_some());
+    turn_until(&mut lp, LIMIT, || second.borrow().is_some());
     let second = second.take().unwrap().unwrap();
     assert!(second.is_open(&lp));
     second.close(&mut lp);
@@ -328,7 +286,7 @@ fn a_connect_waits_for_a_place_on_the_loop() {
 fn connects_that_wait_go_in_order() {
     let Some(mut lp) = new_loop(1) else { return };
     let server = Server::start();
-    let first: Ldap = run(&mut lp, |lp, done| {
+    let first: Ldap = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &Resolver::new(Vec::new()), &server.url, None, done);
     })
     .unwrap();
@@ -347,11 +305,11 @@ fn connects_that_wait_go_in_order() {
     }
     turn_for(&mut lp, Duration::from_millis(100));
     first.close(&mut lp);
-    turn_until(&mut lp, || up.borrow().len() == 1);
+    turn_until(&mut lp, LIMIT, || up.borrow().len() == 1);
     assert_eq!(up.borrow()[0].0, 1);
     let second = up.borrow()[0].1;
     second.close(&mut lp);
-    turn_until(&mut lp, || up.borrow().len() == 2);
+    turn_until(&mut lp, LIMIT, || up.borrow().len() == 2);
     assert_eq!(up.borrow()[1].0, 2);
     let third = up.borrow()[1].1;
     third.close(&mut lp);
@@ -361,11 +319,11 @@ fn connects_that_wait_go_in_order() {
 fn a_connect_waits_no_longer_than_its_timeout() {
     let Some(mut lp) = new_loop(1) else { return };
     let server = Server::start();
-    let first: Ldap = run(&mut lp, |lp, done| {
+    let first: Ldap = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &Resolver::new(Vec::new()), &server.url, None, done);
     })
     .unwrap();
-    let up: Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: Result<Ldap> = wait(&mut lp, |lp, done| {
         let ldap = Ldap::connect(lp, &Resolver::new(Vec::new()), &server.url, None, done);
         ldap.set_timeout(lp, Some(Duration::from_millis(200))).unwrap();
     });
@@ -386,12 +344,12 @@ fn a_connect_takes_the_place_of_an_idle_connection() {
         lease.release(&mut lp);
     }
     assert_eq!(pool.idle(), 2);
-    let up: Result<Ldap> = run(&mut lp, |lp, done| {
+    let up: Result<Ldap> = wait(&mut lp, |lp, done| {
         Ldap::connect(lp, &Resolver::new(Vec::new()), &other.url, None, done);
     });
     let ldap = up.unwrap();
     assert_eq!((pool.idle(), pool.held()), (1, 1));
-    turn_until(&mut lp, || one.closed() == 1);
+    turn_until(&mut lp, LIMIT, || one.closed() == 1);
     assert!(one.endings.lock().unwrap()[0].ends_with(&UNBIND_END));
     ldap.close(&mut lp);
 }

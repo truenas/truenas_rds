@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use truenas_testkit::kdc::{Daemon, REALM, Realm, Tools};
 
 use truenas_krb5::kinit_password;
 use truenas_ktls::Connector;
@@ -42,7 +43,6 @@ const PEOPLE: &str = "ou=people,dc=ldap,dc=test";
 const ADMIN: &str = "cn=admin,dc=ldap,dc=test";
 const PASSWORD: &str = "the suite's password";
 
-const REALM: &str = "EXAMPLE.TEST";
 const USER_PASSWORD: &str = "the user's password";
 
 /// RFC 2696.
@@ -95,26 +95,6 @@ fn part<T>(part: Option<T>, step: &str, missing: &str) -> Option<T> {
     part
 }
 
-fn io_uring() -> bool {
-    match client::new_loop(&Options::default()) {
-        Ok(_) => true,
-        Err(Error::Io(err))
-            if matches!(
-                err.raw_os_error(),
-                Some(
-                    truenas_ros::libc::ENOSYS
-                        | truenas_ros::libc::EPERM
-                        | truenas_ros::libc::EACCES
-                        | truenas_ros::libc::ENOMEM
-                )
-            ) =>
-        {
-            false
-        }
-        Err(err) => panic!("the loop: {err}"),
-    }
-}
-
 #[test]
 fn slapd() {
     if std::env::var_os(CHILD).is_some() {
@@ -132,7 +112,7 @@ fn slapd() {
             return;
         }
     }
-    if !io_uring() {
+    if truenas_testkit::event_loop::new_loop().is_none() {
         assert!(!required(), "{REQUIRE} is set and there is no io_uring");
         truenas_testkit::ignored!("no io_uring");
         return;
@@ -161,7 +141,7 @@ fn slapd() {
     if let Some(kdc) = &kdc {
         child
             .env(KERBEROS_URI, format!("ldap://localhost:{}", server.port))
-            .env("KRB5_CONFIG", &kdc.krb5_conf)
+            .env("KRB5_CONFIG", &kdc.realm.krb5_conf)
             .env("KRB5CCNAME", format!("FILE:{}", dir.path().join("cc").display()));
     }
     run(&mut child, &dir.path().join("done"));
@@ -234,125 +214,29 @@ impl Tls {
 }
 
 struct Kdc {
-    child: Child,
-    krb5_conf: PathBuf,
+    realm: Realm,
+    _daemon: Daemon,
     keytab: PathBuf,
 }
 
 impl Kdc {
     fn start(dir: &Path) -> Option<Kdc> {
-        let locate = |name: &str| {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            std::env::split_paths(&path)
-                .chain(["/usr/sbin".into(), "/sbin".into()])
-                .map(|dir| dir.join(name))
-                .find(|tool| tool.is_file())
-        };
-        let kdb5_util = locate("kdb5_util")?;
-        let kadmin = locate("kadmin.local")?;
-        let krb5kdc = locate("krb5kdc")?;
-
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port();
-        let krb5_conf = dir.join("krb5.conf");
-        fs::write(
-            &krb5_conf,
-            format!(
-                "[libdefaults]\n\
-                 \x20   default_realm = {REALM}\n\
-                 \x20   dns_lookup_realm = false\n\
-                 \x20   dns_lookup_kdc = false\n\
-                 \x20   dns_canonicalize_hostname = false\n\
-                 \x20   qualify_shortname = \"\"\n\
-                 \x20   rdns = false\n\
-                 \x20   udp_preference_limit = 1\n\
-                 [realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       kdc = 127.0.0.1:{port}\n\
-                 \x20   }}\n"
-            ),
-        )
-        .unwrap();
-        let kdc_conf = dir.join("kdc.conf");
-        fs::write(
-            &kdc_conf,
-            format!(
-                "[realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       database_name = {dir}/principal\n\
-                 \x20       key_stash_file = {dir}/stash\n\
-                 \x20       acl_file = {dir}/kadm5.acl\n\
-                 \x20       kdc_ports = {port}\n\
-                 \x20       kdc_tcp_ports = {port}\n\
-                 \x20   }}\n\
-                 [logging]\n\
-                 \x20   kdc = FILE:{dir}/kdc.log\n",
-                dir = dir.display()
-            ),
-        )
-        .unwrap();
-        fs::write(dir.join("kadm5.acl"), "").unwrap();
-
+        let tools = Tools::find()?;
+        let realm = Realm::build(&tools, dir, None);
         let keytab = dir.join("ldap.keytab");
-        let run = |tool: &Path, args: &[&str]| {
-            let done = Command::new(tool)
-                .args(args)
-                .env("KRB5_CONFIG", &krb5_conf)
-                .env("KRB5_KDC_PROFILE", &kdc_conf)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            assert!(
-                done.status.success(),
-                "{} {args:?}: {}{}",
-                tool.display(),
-                String::from_utf8_lossy(&done.stdout),
-                String::from_utf8_lossy(&done.stderr),
-            );
-        };
-        run(&kdb5_util, &["-r", REALM, "create", "-s", "-P", "master key"]);
         for query in [
             format!("addprinc -pw \"{USER_PASSWORD}\" user"),
             "addprinc -randkey ldap/localhost".to_owned(),
             format!("ktadd -k {} ldap/localhost", keytab.display()),
         ] {
-            run(&kadmin, &["-r", REALM, "-q", &query]);
+            realm.kadmin(&query);
         }
-
-        let child = Command::new(krb5kdc)
-            .args(["-r", REALM, "-n"])
-            .env("KRB5_CONFIG", &krb5_conf)
-            .env("KRB5_KDC_PROFILE", &kdc_conf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut kdc = Kdc {
-            child,
-            krb5_conf,
+        let daemon = realm.start_kdc();
+        Some(Kdc {
+            realm,
+            _daemon: daemon,
             keytab,
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            let gone = kdc.child.try_wait().unwrap();
-            assert!(
-                gone.is_none() && Instant::now() < deadline,
-                "the KDC did not serve ({gone:?}): {}",
-                fs::read_to_string(dir.join("kdc.log")).unwrap_or_default()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Some(kdc)
-    }
-}
-
-impl Drop for Kdc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        })
     }
 }
 
@@ -449,7 +333,7 @@ impl Slapd {
                 .stderr(log);
             if let Some(kdc) = kdc {
                 command
-                    .env("KRB5_CONFIG", &kdc.krb5_conf)
+                    .env("KRB5_CONFIG", &kdc.realm.krb5_conf)
                     .env("KRB5_KTNAME", format!("FILE:{}", kdc.keytab.display()));
             }
             let child = command.spawn().unwrap();
@@ -494,17 +378,7 @@ type Shared = Rc<RefCell<Loop>>;
 type Answer<T> = Box<dyn FnOnce(&mut Loop, T)>;
 
 fn wait<T: 'static>(lp: &Shared, start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
-    let mut lp = lp.borrow_mut();
-    let slot: Rc<RefCell<Option<T>>> = Rc::default();
-    let put = Rc::clone(&slot);
-    start(&mut lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
-    assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while slot.borrow().is_none() {
-        assert!(Instant::now() < deadline, "no answer within a minute");
-        lp.turn(Some(Duration::from_millis(100))).unwrap();
-    }
-    slot.take().unwrap()
+    truenas_testkit::event_loop::wait(&mut lp.borrow_mut(), start)
 }
 
 struct Conn {

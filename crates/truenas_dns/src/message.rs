@@ -16,6 +16,10 @@ use crate::error::{Error, Result};
 pub const TYPE_A: u16 = 1;
 /// An alias of RFC 1035 §3.3.1.
 pub const TYPE_CNAME: u16 = 5;
+/// The record type of a zone's start of authority, RFC 1035 §3.3.13.
+pub const TYPE_SOA: u16 = 6;
+/// The record type of a pointer to a name, RFC 1035 §3.3.12.
+pub const TYPE_PTR: u16 = 12;
 /// An IPv6 address record of RFC 3596 §2.1.
 pub const TYPE_AAAA: u16 = 28;
 /// A service record of RFC 2782.
@@ -118,6 +122,10 @@ pub enum Data {
     Cname(String),
     /// A service's location.
     Srv(Srv),
+    /// The name that an address's reverse name points to.
+    Ptr(String),
+    /// A zone's start of authority.
+    Soa(Soa),
     /// A record of another type, as its bytes.
     Other {
         /// The record's type.
@@ -135,6 +143,8 @@ impl Data {
             Data::Aaaa(_) => TYPE_AAAA,
             Data::Cname(_) => TYPE_CNAME,
             Data::Srv(_) => TYPE_SRV,
+            Data::Ptr(_) => TYPE_PTR,
+            Data::Soa(_) => TYPE_SOA,
             Data::Other { rtype, .. } => *rtype,
         }
     }
@@ -152,6 +162,25 @@ pub struct Srv {
     pub port: u16,
     /// The host that offers the service. `.` says that no host does.
     pub target: String,
+}
+
+/// The SOA record of RFC 1035 §3.3.13.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Soa {
+    /// The zone's primary nameserver, which takes its updates, RFC 2136 §4.
+    pub mname: String,
+    /// The mailbox of the zone's owner, as a name.
+    pub rname: String,
+    /// The zone's version.
+    pub serial: u32,
+    /// Seconds between a secondary's checks of the serial.
+    pub refresh: u32,
+    /// Seconds before a failed check is tried again.
+    pub retry: u32,
+    /// Seconds after which a secondary that cannot check stops answering.
+    pub expire: u32,
+    /// The TTL of an answer that a name or a record does not exist, RFC 2308 §4.
+    pub minimum: u32,
 }
 
 /// A decoded reply.
@@ -226,6 +255,34 @@ fn encode_query(id: u16, name: &str, qtype: u16, dnssec: Dnssec, edns: bool) -> 
     Ok(out)
 }
 
+pub(crate) fn encode_data(out: &mut Vec<u8>, data: &Data) -> Result<()> {
+    let start = out.len();
+    out.extend_from_slice(&0_u16.to_be_bytes());
+    match data {
+        Data::A(address) => out.extend_from_slice(&address.octets()),
+        Data::Aaaa(address) => out.extend_from_slice(&address.octets()),
+        Data::Cname(name) | Data::Ptr(name) => encode_name(out, name)?,
+        Data::Srv(srv) => {
+            out.extend_from_slice(&srv.priority.to_be_bytes());
+            out.extend_from_slice(&srv.weight.to_be_bytes());
+            out.extend_from_slice(&srv.port.to_be_bytes());
+            encode_name(out, &srv.target)?;
+        }
+        Data::Soa(soa) => {
+            encode_name(out, &soa.mname)?;
+            encode_name(out, &soa.rname)?;
+            for value in [soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        Data::Other { bytes, .. } => out.extend_from_slice(bytes),
+    }
+    let size = u16::try_from(out.len() - start - size_of::<u16>())
+        .map_err(|_| Error::Name("record data of more than 65535 bytes"))?;
+    out[start..start + size_of::<u16>()].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
     let trim = |name: &str| name.strip_suffix('.').unwrap_or(name).to_owned();
     trim(a).eq_ignore_ascii_case(&trim(b))
@@ -278,7 +335,7 @@ pub fn parse(bytes: &[u8]) -> Result<Response> {
     Ok(response)
 }
 
-fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
+pub(crate) fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.is_empty() {
         return Err(Error::Name("an empty name"));
@@ -304,7 +361,7 @@ fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize)> {
+pub(crate) fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize)> {
     let mut name = String::new();
     let mut length = 0;
     let mut at = start;
@@ -411,6 +468,28 @@ impl<'a> Reader<'a> {
                     .map_err(|_| Error::Malformed("an AAAA record not of 16 bytes"))?,
             )),
             TYPE_CNAME => Data::Cname(name_in_data(start)?),
+            TYPE_PTR => Data::Ptr(name_in_data(start)?),
+            TYPE_SOA => {
+                let (mname, after) = read_name(self.bytes, start)?;
+                let (rname, after) = read_name(self.bytes, after)?;
+                let fields = self
+                    .bytes
+                    .get(after..end)
+                    .filter(|fields| fields.len() == 5 * size_of::<u32>())
+                    .ok_or(Error::Malformed("an SOA record of the wrong length"))?;
+                let value = |at: usize| {
+                    u32::from_be_bytes(fields[at * 4..at * 4 + 4].try_into().expect("four bytes"))
+                };
+                Data::Soa(Soa {
+                    mname,
+                    rname,
+                    serial: value(0),
+                    refresh: value(1),
+                    retry: value(2),
+                    expire: value(3),
+                    minimum: value(4),
+                })
+            }
             TYPE_SRV => {
                 let [p0, p1, w0, w1, n0, n1, _, ..] = *bytes else {
                     return Err(Error::Malformed("an SRV record cut short"));

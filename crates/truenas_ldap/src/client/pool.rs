@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
+use truenas_rds_common::event_loop::later;
 
 use truenas_ros::net::client::TimerId;
 
@@ -369,10 +370,6 @@ fn reap(lp: &mut Loop, pool: &Rc<RefCell<Shared>>) {
         ldap.close(lp);
         pool.borrow_mut().held -= 1;
     }
-}
-
-fn later(lp: &mut Loop, done: Lent, outcome: Result<Lease>) {
-    lp.timer(Duration::ZERO, move |lp| done(lp, outcome));
 }
 
 #[derive(Default)]

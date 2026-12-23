@@ -256,9 +256,12 @@ pub enum Action<'a> {
 /// A DC has the ping to itself for the stagger before the next is pinged as well. The round waits for the
 /// timeout after the last ping is sent, and ends early once every DC has been pinged and has answered or
 /// could not be reached. A reply counts only from an address that was pinged, under the round's message id
-/// and before the round ends. A stagger or a timeout that the clock cannot add to the time never runs out.
+/// and before the round ends, and only where it names the domain pinged as the DC's own, since [MS-ADTS]
+/// 6.3.3.2 has a DC answer for the domain that a ping names. A stagger or a timeout that the clock cannot add
+/// to the time never runs out.
 #[derive(Debug)]
 pub struct Pings {
+    domain: String,
     request: Vec<u8>,
     message_id: u32,
     nt_version: u32,
@@ -297,6 +300,7 @@ impl Pings {
             .filter(|address| seen.insert(*address))
             .collect();
         Ok(Pings {
+            domain: domain.to_owned(),
             request,
             message_id,
             nt_version: ping.nt_version,
@@ -361,7 +365,8 @@ impl Pings {
     }
 
     /// A datagram from `from`. One from an address that was not pinged is passed over. One that holds no
-    /// reply to the round, or a reply of another form or without a flag needed, means that DC has answered.
+    /// reply to the round, or a reply of another form, without a flag needed or for another domain, means
+    /// that DC has answered.
     pub fn received(&mut self, from: SocketAddr, datagram: &[u8]) {
         if self.over || self.found.is_some() {
             return;
@@ -383,6 +388,9 @@ impl Pings {
         let Ok(reply) = Netlogon::decode(&value, self.nt_version) else {
             return;
         };
+        if !same_domain(&reply.domain, &self.domain) {
+            return;
+        }
         let wanted = self
             .needs
             .is_none_or(|needs| reply.opcode == LOGON_SAM_LOGON_RESPONSE_EX && reply.flags.contains(needs));
@@ -410,4 +418,11 @@ fn unmapped(address: SocketAddr) -> SocketAddr {
         },
         address => address,
     }
+}
+
+pub(crate) fn same_domain(one: &str, other: &str) -> bool {
+    fn bare(name: &str) -> &str {
+        name.strip_suffix('.').unwrap_or(name)
+    }
+    bare(one).eq_ignore_ascii_case(bare(other))
 }

@@ -6,11 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use truenas_ldap::Entry;
 use truenas_ldap::syntax::{AttributeType, Syntax};
 
+use crate::Sid;
 use crate::error::{Error, Result, codec};
 use crate::schema;
-use crate::sid::Sid;
 
-/// The `userAccountControl` bits of [MS-ADTS] 2.2.16 that this crate reads.
+/// The `userAccountControl` bits of [MS-ADTS] 2.2.16 that this crate reads and writes.
 pub mod control {
     /// The account may not authenticate.
     pub const ACCOUNT_DISABLE: u32 = 0x0000_0002;
@@ -460,6 +460,6 @@ pub(crate) fn required<S: Syntax>(entry: &Entry, attribute: AttributeType<S>) ->
     optional(entry, attribute)?.ok_or(Error::Missing(attribute.name()))
 }
 
-fn optional<S: Syntax>(entry: &Entry, attribute: AttributeType<S>) -> Result<Option<S::Value>> {
+pub(crate) fn optional<S: Syntax>(entry: &Entry, attribute: AttributeType<S>) -> Result<Option<S::Value>> {
     attribute.first(entry).map_err(codec)
 }

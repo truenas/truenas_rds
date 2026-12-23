@@ -15,17 +15,16 @@ rust-version.workspace = true
 [features]
 default = ["client"]
 # The driver on a loop of `truenas_ldap`'s client.
-client = ["truenas_ldap/client"]
+client = ["truenas_ldap/client", "dep:truenas_rds_common"]
 
 [dependencies]
 truenas_krb5 = { path = "../truenas_krb5" }
 truenas_ldap = { path = "../truenas_ldap", default-features = false }
+truenas_rds_common = { path = "../truenas_rds_common", optional = true }
 
-# The burn of a buffer that held a password or keys, pinned as truenas_ldap pins it.
+# The burn of a buffer that held a password or keys.
 [dependencies.truenas_ros]
-git = "https://github.com/truenas/truenas_ros"
-rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
-default-features = false
+workspace = true
 features = ["secrets"]
 
 [dev-dependencies]
@@ -39,7 +38,7 @@ tempfile = "3"
 truenas_ds_client = { path = "../truenas_ds_client" }
 truenas_ds_cache = { path = "../truenas_ds_cache" }
 # Names each step of the live suites in the log.
-truenas_testkit = { path = "../truenas_testkit" }
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop", "live"] }
 
 [lints]
 workspace = true

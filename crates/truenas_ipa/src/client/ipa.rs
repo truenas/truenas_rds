@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use truenas_krb5::EncType;
 use truenas_ldap::client::{Entry, Extended, Ldap, Loop, Query};
 use truenas_ldap::{ResultCode, Scope};
+use truenas_rds_common::event_loop::later;
 use truenas_ros::secrets::scrub_vec;
 
 use crate::domain::{
@@ -558,8 +558,4 @@ fn ldap_then<T: 'static, U: 'static>(
         Ok(value) => next(lp, value, done),
         Err(error) => done(lp, Err(error.into())),
     }
-}
-
-fn later<T: 'static>(lp: &mut Loop, done: Callback<T>, outcome: Result<T>) {
-    lp.timer(Duration::ZERO, move |lp| done(lp, outcome));
 }

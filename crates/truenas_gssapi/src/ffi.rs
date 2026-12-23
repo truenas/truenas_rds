@@ -3,7 +3,7 @@
 #![allow(non_camel_case_types)]
 #![allow(unsafe_code)]
 
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 pub type OM_uint32 = u32;
 pub type gss_cred_usage_t = c_int;
@@ -96,6 +96,7 @@ pub const GSS_C_INTEG_FLAG: OM_uint32 = 32;
 pub const GSS_C_ANON_FLAG: OM_uint32 = 64;
 pub const GSS_C_PROT_READY_FLAG: OM_uint32 = 128;
 pub const GSS_C_TRANS_FLAG: OM_uint32 = 256;
+pub const GSS_C_CHANNEL_BOUND_FLAG: OM_uint32 = 2048;
 
 pub const GSS_C_INITIATE: gss_cred_usage_t = 1;
 pub const GSS_C_ACCEPT: gss_cred_usage_t = 2;
@@ -182,6 +183,17 @@ unsafe extern "C" {
         desired_mechs: gss_OID_set,
         cred_usage: gss_cred_usage_t,
         cred_store: *const gss_key_value_set_desc,
+        output_cred_handle: *mut gss_cred_id_t,
+        actual_mechs: *mut gss_OID_set,
+        time_rec: *mut OM_uint32,
+    ) -> OM_uint32;
+    pub fn gss_acquire_cred_impersonate_name(
+        minor_status: *mut OM_uint32,
+        impersonator_cred_handle: gss_cred_id_t,
+        desired_name: gss_name_t,
+        time_req: OM_uint32,
+        desired_mechs: gss_OID_set,
+        cred_usage: gss_cred_usage_t,
         output_cred_handle: *mut gss_cred_id_t,
         actual_mechs: *mut gss_OID_set,
         time_rec: *mut OM_uint32,
@@ -315,6 +327,113 @@ unsafe extern "C" {
         iov: *mut gss_iov_buffer_desc,
         iov_count: c_int,
     ) -> OM_uint32;
+}
+
+pub type krb5_error_code = i32;
+pub type krb5_timestamp = i32;
+pub enum krb5_context_struct {}
+pub type krb5_context = *mut krb5_context_struct;
+pub enum krb5_principal_struct {}
+pub type krb5_principal = *mut krb5_principal_struct;
+pub enum krb5_keytab_struct {}
+pub type krb5_keytab = *mut krb5_keytab_struct;
+pub type krb5_kt_cursor = *mut c_void;
+pub type krb5_boolean = c_uint;
+
+#[repr(C)]
+pub struct krb5_keyblock {
+    pub magic: krb5_error_code,
+    pub enctype: i32,
+    pub length: c_uint,
+    pub contents: *mut u8,
+}
+
+#[repr(C)]
+pub struct krb5_keytab_entry {
+    pub magic: krb5_error_code,
+    pub principal: krb5_principal,
+    pub timestamp: krb5_timestamp,
+    pub vno: c_uint,
+    pub key: krb5_keyblock,
+}
+
+#[repr(C)]
+pub struct krb5_data {
+    pub magic: krb5_error_code,
+    pub length: c_uint,
+    pub data: *mut c_char,
+}
+
+#[repr(C)]
+pub struct krb5_checksum {
+    pub magic: krb5_error_code,
+    pub checksum_type: i32,
+    pub length: c_uint,
+    pub contents: *mut u8,
+}
+
+pub const KRB5_KT_END: krb5_error_code = -1_765_328_202;
+pub const KRB5_KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
+pub const KRB5_PRINCIPAL_UNPARSE_NO_REALM: c_int = 0x2;
+pub const KRB5_PRINCIPAL_UNPARSE_DISPLAY: c_int = 0x4;
+
+unsafe extern "C" {
+    pub fn gsskrb5_extract_authtime_from_sec_context(
+        minor_status: *mut OM_uint32,
+        context_handle: gss_ctx_id_t,
+        authtime: *mut krb5_timestamp,
+    ) -> OM_uint32;
+
+    pub fn krb5_init_context(context: *mut krb5_context) -> krb5_error_code;
+    pub fn krb5_free_context(context: krb5_context);
+    pub fn krb5_parse_name(
+        context: krb5_context,
+        name: *const c_char,
+        principal: *mut krb5_principal,
+    ) -> krb5_error_code;
+    pub fn krb5_free_principal(context: krb5_context, principal: krb5_principal);
+    pub fn krb5_unparse_name_flags(
+        context: krb5_context,
+        principal: krb5_principal,
+        flags: c_int,
+        name: *mut *mut c_char,
+    ) -> krb5_error_code;
+    pub fn krb5_free_unparsed_name(context: krb5_context, name: *mut c_char);
+    pub fn krb5_kt_default(context: krb5_context, keytab: *mut krb5_keytab) -> krb5_error_code;
+    pub fn krb5_kt_resolve(
+        context: krb5_context,
+        name: *const c_char,
+        keytab: *mut krb5_keytab,
+    ) -> krb5_error_code;
+    pub fn krb5_kt_close(context: krb5_context, keytab: krb5_keytab) -> krb5_error_code;
+    pub fn krb5_kt_start_seq_get(
+        context: krb5_context,
+        keytab: krb5_keytab,
+        cursor: *mut krb5_kt_cursor,
+    ) -> krb5_error_code;
+    pub fn krb5_kt_next_entry(
+        context: krb5_context,
+        keytab: krb5_keytab,
+        entry: *mut krb5_keytab_entry,
+        cursor: *mut krb5_kt_cursor,
+    ) -> krb5_error_code;
+    pub fn krb5_kt_end_seq_get(
+        context: krb5_context,
+        keytab: krb5_keytab,
+        cursor: *mut krb5_kt_cursor,
+    ) -> krb5_error_code;
+    pub fn krb5_free_keytab_entry_contents(
+        context: krb5_context,
+        entry: *mut krb5_keytab_entry,
+    ) -> krb5_error_code;
+    pub fn krb5_c_verify_checksum(
+        context: krb5_context,
+        key: *const krb5_keyblock,
+        usage: i32,
+        data: *const krb5_data,
+        cksum: *const krb5_checksum,
+        valid: *mut krb5_boolean,
+    ) -> krb5_error_code;
 }
 
 #[allow(dead_code)]

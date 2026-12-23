@@ -265,7 +265,7 @@ impl Ldap {
                 Ok(ip) => dial(
                     lp,
                     ldap,
-                    VecDeque::from([server_addr(SocketAddr::new(ip, *port))]),
+                    VecDeque::from([truenas_rds_common::event_loop::tcp(SocketAddr::new(ip, *port))]),
                 ),
                 Err(_) => {
                     let port = *port;
@@ -274,7 +274,7 @@ impl Ldap {
                             let addresses = found
                                 .addresses
                                 .iter()
-                                .map(|ip| server_addr(SocketAddr::new(*ip, port)))
+                                .map(|ip| truenas_rds_common::event_loop::tcp(SocketAddr::new(*ip, port)))
                                 .collect();
                             dial(lp, ldap, addresses);
                         }
@@ -645,9 +645,7 @@ impl Waiting {
     }
 }
 
-pub(crate) fn later<T: 'static>(lp: &mut Loop, done: Callback<T>, outcome: Result<T>) {
-    lp.timer(Duration::ZERO, move |lp| done(lp, outcome));
-}
+pub(crate) use truenas_rds_common::event_loop::later;
 
 fn start(
     lp: &mut Loop,
@@ -1131,13 +1129,6 @@ fn joined(join: JoinError) -> Error {
     }
 }
 
-fn server_addr(addr: SocketAddr) -> ServerAddr {
-    match addr {
-        SocketAddr::V4(v4) => ServerAddr::Tcp(v4),
-        SocketAddr::V6(v6) => ServerAddr::Tcp6(v6),
-    }
-}
-
 fn owned_entry(entry: SearchResultEntry<'static>) -> Entry {
     Entry {
         dn: entry.dn.into_owned(),
@@ -1167,26 +1158,6 @@ fn partial(attribute: &Attribute) -> PartialAttribute<'_> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use truenas_ros::libc;
-
-    fn new_loop() -> Option<Loop> {
-        match super::super::new_loop(&super::super::Options::default()) {
-            Ok(lp) => Some(lp),
-            Err(Error::Io(err))
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::ENOMEM)
-                ) =>
-            {
-                assert!(
-                    std::env::var_os("TRUENAS_LDAP_REQUIRE_IO_URING").is_none_or(|gate| gate != "1"),
-                    "io_uring is unavailable: {err}"
-                );
-                None
-            }
-            Err(err) => panic!("the loop: {err}"),
-        }
-    }
 
     fn dial_all(
         lp: &mut Loop,
@@ -1197,7 +1168,15 @@ mod tests {
         let put = Rc::clone(&slot);
         let done: Callback<Ldap> = Box::new(move |_, outcome| *put.borrow_mut() = Some(outcome));
         let ldap = add_peer(lp, connector.is_some(), connector, Some("localhost"), done);
-        dial(lp, ldap, addresses.iter().copied().map(server_addr).collect());
+        dial(
+            lp,
+            ldap,
+            addresses
+                .iter()
+                .copied()
+                .map(truenas_rds_common::event_loop::tcp)
+                .collect(),
+        );
         (ldap, slot)
     }
 
@@ -1251,7 +1230,9 @@ mod tests {
 
     #[test]
     fn a_refused_address_gives_way_to_the_next() {
-        let Some(mut lp) = new_loop() else { return };
+        let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+            return;
+        };
         let refused = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let serving = listener.local_addr().unwrap();
@@ -1269,7 +1250,9 @@ mod tests {
 
     #[test]
     fn a_failed_handshake_ends_the_connect() {
-        let Some(mut lp) = new_loop() else { return };
+        let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
+            return;
+        };
         let next = TcpListener::bind("127.0.0.1:0").unwrap();
         next.set_nonblocking(true).unwrap();
         let (untrusted, server) = untrusted_server();

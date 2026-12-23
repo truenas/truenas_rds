@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+// SPDX-License-Identifier: MIT
+
+//! What the live suites share, which run against real domains.
+
+use openssl::asn1::{Asn1Integer, Asn1Time};
+use openssl::bn::BigNum;
+use openssl::ec::{EcGroup, EcKey};
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
+use openssl::x509::{X509Builder, X509NameBuilder};
+
+/// Whether `name` is a name that a run of a suite gave, `prefix` and then the run's process id, which a sweep
+/// of an earlier run's leftovers may take.
+pub fn is_run(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The UTC time of `secs` seconds past the epoch as the fourteen digits `YYYYMMDDHHMMSS` that a
+/// GeneralizedTime of RFC 4517 §3.3.13 begins with.
+pub fn generalized_time(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// `count` random bytes from OpenSSL's generator, as lower-case hexadecimal.
+pub fn random_hex(count: usize) -> String {
+    let mut bytes = vec![0; count];
+    openssl::rand::rand_bytes(&mut bytes).expect("random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A self-signed certificate of a new P-256 key for client authentication, whose subject is the common name
+/// `name`, as DER. It is valid from now for a day.
+pub fn client_certificate(name: &str) -> Vec<u8> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("P-256");
+    let key = PKey::from_ec_key(EcKey::generate(&group).expect("a key")).expect("a key");
+    let mut subject = X509NameBuilder::new().expect("a name");
+    subject.append_entry_by_text("CN", name).expect("a common name");
+    let subject = subject.build();
+    let mut builder = X509Builder::new().expect("a certificate");
+    builder.set_version(2).expect("version 3");
+    let serial = Asn1Integer::from_bn(&BigNum::from_u32(7).expect("a serial")).expect("a serial");
+    builder.set_serial_number(&serial).expect("a serial");
+    builder.set_issuer_name(&subject).expect("an issuer");
+    builder.set_subject_name(&subject).expect("a subject");
+    builder.set_pubkey(&key).expect("a public key");
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).expect("a time"))
+        .expect("a start");
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).expect("a time"))
+        .expect("an end");
+    let usage = KeyUsage::new().digital_signature().build().expect("a key usage");
+    builder.append_extension(usage).expect("a key usage");
+    let extended = ExtendedKeyUsage::new()
+        .client_auth()
+        .build()
+        .expect("an extended key usage");
+    builder.append_extension(extended).expect("an extended key usage");
+    builder.sign(&key, MessageDigest::sha256()).expect("a signature");
+    builder.build().to_der().expect("DER")
+}

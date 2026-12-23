@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! RFC 3244.
 
-use std::io::Write;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use truenas_krb5::{
@@ -14,10 +12,11 @@ use truenas_krb5::{
     change_password, change_password_keytab, kinit_keytab, kinit_keytab_with, kinit_password,
     kinit_password_with,
 };
+use truenas_testkit::kdc::{REALM, Realm, Tools};
 
 const CHILD: &str = "TRUENAS_KRB5_KDC_CHILD";
 const REQUIRE: &str = "TRUENAS_KRB5_REQUIRE_KDC";
-const REALM: &str = "EXAMPLE.TEST";
+const ENCTYPES: &str = "aes256-cts-hmac-sha1-96:normal aes128-cts-hmac-sha1-96:normal";
 const USER_PW: &str = "the user password";
 const DERIVED_PW: &str = "the derived password";
 const CHANGER_PW: &str = "the changer's password";
@@ -30,9 +29,6 @@ const TARGET_PW: &str = "set by the administrator";
 const PICKY_MIN_LENGTH: usize = 12;
 const SHORT_PW: &str = "short";
 const _: () = assert!(SHORT_PW.len() < PICKY_MIN_LENGTH);
-
-const READY_ATTEMPTS: u32 = 100;
-const READY_INTERVAL: Duration = Duration::from_millis(100);
 
 #[test]
 fn kdc_initial_credentials() {
@@ -50,10 +46,32 @@ fn kdc_initial_credentials() {
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let realm = Realm::build(&tools, dir.path());
-    let _kdc = realm.start_kdc(&tools);
-    realm.await_ready(&tools);
-    let _kadmind = realm.start_kadmind(&tools);
+    let realm = Realm::build(&tools, dir.path(), Some(ENCTYPES));
+    let svc_keytab = realm.dir.join("svc.keytab");
+    for query in [
+        format!("addprinc -pw \"{USER_PW}\" +requires_preauth user"),
+        format!("addprinc -pw \"{DERIVED_PW}\" derived"),
+        "addprinc -randkey svc/nas.example.test".to_string(),
+        "addprinc -pw x -expire yesterday expired".to_string(),
+        "addprinc -pw x -allow_tix barred".to_string(),
+        "addprinc -pw x -pwexpire yesterday stale".to_string(),
+        "addpol -maxfailure 1 -lockoutduration 0 lockout".to_string(),
+        "addprinc -pw x -policy lockout +requires_preauth locked".to_string(),
+        format!("ktadd -k {} svc/nas.example.test", svc_keytab.display()),
+        format!("addprinc -pw \"{CHANGER_PW}\" +requires_preauth changer"),
+        format!("addpol -minlength {PICKY_MIN_LENGTH} picky"),
+        format!("addprinc -pw \"{PICKY_PW}\" -policy picky picky"),
+        format!("addprinc -pw \"{BOSS_PW}\" boss/admin"),
+        // RFC 3244.
+        "modprinc +allow_tgs_req kadmin/changepw".to_string(),
+        "addprinc -randkey target".to_string(),
+        "addprinc -randkey +requires_preauth rotator".to_string(),
+        format!("ktadd -k {}/rotator.keytab rotator", realm.dir.display()),
+    ] {
+        realm.kadmin(&query);
+    }
+    let _kdc = realm.start_kdc();
+    let _kadmind = realm.start_kadmind();
 
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -65,8 +83,9 @@ fn kdc_initial_credentials() {
         .env(CHILD, realm.dir.join("done"))
         .env("KRB5_CONFIG", &realm.krb5_conf)
         .env("KRB5CCNAME", format!("FILE:{}", realm.dir.join("cc").display()))
-        .env("TRUENAS_KRB5_TEST_SVC_KT", &realm.svc_keytab)
+        .env("TRUENAS_KRB5_TEST_SVC_KT", &svc_keytab)
         .env("TRUENAS_KRB5_TEST_DIR", &realm.dir)
+        .env("TRUENAS_KRB5_TEST_KDC", realm.kdc())
         .env_remove("KRB5_KTNAME")
         .status()
         .unwrap();
@@ -106,6 +125,7 @@ fn child() {
     truenas_testkit::check!("lifetimes", || {
         let half_hour = InitOptions {
             lifetime: Some(Duration::from_secs(1800)),
+            ..InitOptions::default()
         };
         let cc_name = format!("FILE:{}", dir.join("cc-lifetime").display());
         let before = now();
@@ -121,11 +141,29 @@ fn child() {
         assert_eq!(short.principal().unwrap().components, ["svc", "nas.example.test"]);
         let two_days = InitOptions {
             lifetime: Some(Duration::from_secs(2 * 86_400)),
+            ..InitOptions::default()
         };
         let cc_name = format!("FILE:{}", dir.join("cc-lifetime-long").display());
         let long = kinit_password_with("user", USER_PW, Some(&cc_name), &two_days).unwrap();
         let times = ticket_granting(&long).times;
         assert_eq!(times.endtime - times.authtime, 86_400);
+    });
+
+    truenas_testkit::check!("forwardable", || {
+        // RFC 4120 §2.6.
+        for forwardable in [true, false] {
+            let options = InitOptions {
+                forwardable: Some(forwardable),
+                ..InitOptions::default()
+            };
+            let cc_name = format!(
+                "FILE:{}",
+                dir.join(format!("cc-forwardable-{forwardable}")).display()
+            );
+            let cache = kinit_password_with("user", USER_PW, Some(&cc_name), &options).unwrap();
+            let flags = ticket_granting(&cache).ticket_flags;
+            assert_eq!(flags.contains(TicketFlags::FORWARDABLE), forwardable, "{flags:?}");
+        }
     });
 
     truenas_testkit::check!("refusals", || {
@@ -134,6 +172,23 @@ fn child() {
 
         let err = kinit_password("ghost", USER_PW, None).unwrap_err();
         assert_eq!(err.kind(), Some(ErrCode::KRB5KDC_ERR_C_PRINCIPAL_UNKNOWN));
+    });
+
+    truenas_testkit::check!("named_kdc", || {
+        let at = |kdc: String| {
+            let options = InitOptions {
+                kdc: Some(kdc),
+                ..InitOptions::default()
+            };
+            kinit_password_with("user", USER_PW, Some("MEMORY:named"), &options)
+        };
+        at(std::env::var("TRUENAS_KRB5_TEST_KDC").unwrap()).expect("a ticket from the KDC named");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let err = at(silent.to_string()).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_KDC_UNREACH));
     });
 
     let cc2 = truenas_testkit::check!("keytab_ticket", || {
@@ -207,237 +262,6 @@ fn s4u2self(service: &Ccache) {
     for held in service.credentials().unwrap() {
         let client = held.unwrap().client.components;
         assert_eq!(client, ["svc", "nas.example.test"]);
-    }
-}
-
-struct Tools {
-    kdb5_util: PathBuf,
-    kadmin_local: PathBuf,
-    krb5kdc: PathBuf,
-    kadmind: PathBuf,
-    kinit: PathBuf,
-}
-
-impl Tools {
-    fn find() -> Option<Tools> {
-        fn locate(name: &str) -> Option<PathBuf> {
-            let dirs = std::env::var("PATH").unwrap_or_default();
-            for dir in dirs
-                .split(':')
-                .chain(["/usr/sbin", "/sbin"])
-                .filter(|d| !d.is_empty())
-            {
-                let candidate = Path::new(dir).join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-            None
-        }
-        Some(Tools {
-            kdb5_util: locate("kdb5_util")?,
-            kadmin_local: locate("kadmin.local")?,
-            krb5kdc: locate("krb5kdc")?,
-            kadmind: locate("kadmind")?,
-            kinit: locate("kinit")?,
-        })
-    }
-}
-
-struct Realm {
-    dir: PathBuf,
-    krb5_conf: PathBuf,
-    kdc_conf: PathBuf,
-    svc_keytab: PathBuf,
-    kpasswd_port: u16,
-}
-
-impl Realm {
-    fn build(tools: &Tools, dir: &Path) -> Realm {
-        let free = || {
-            let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            sock.local_addr().unwrap().port()
-        };
-        let (port, kpasswd_port, kadmind_port) = (free(), free(), free());
-
-        let krb5_conf = dir.join("krb5.conf");
-        std::fs::write(
-            &krb5_conf,
-            format!(
-                "[libdefaults]\n\
-                 \x20   default_realm = {REALM}\n\
-                 \x20   dns_lookup_realm = false\n\
-                 \x20   dns_lookup_kdc = false\n\
-                 \x20   rdns = false\n\
-                 \x20   udp_preference_limit = 1\n\
-                 [realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       kdc = 127.0.0.1:{port}\n\
-                 \x20       kpasswd_server = 127.0.0.1:{kpasswd_port}\n\
-                 \x20       admin_server = 127.0.0.1:{kadmind_port}\n\
-                 \x20   }}\n"
-            ),
-        )
-        .unwrap();
-
-        let kdc_conf = dir.join("kdc.conf");
-        std::fs::write(
-            &kdc_conf,
-            format!(
-                "[realms]\n\
-                 \x20   {REALM} = {{\n\
-                 \x20       database_name = {dir}/principal\n\
-                 \x20       key_stash_file = {dir}/stash\n\
-                 \x20       acl_file = {dir}/kadm5.acl\n\
-                 \x20       kdc_ports = {port}\n\
-                 \x20       kdc_tcp_ports = {port}\n\
-                 \x20       kpasswd_listen = 127.0.0.1:{kpasswd_port}\n\
-                 \x20       kadmind_listen = 127.0.0.1:{kadmind_port}\n\
-                 \x20       supported_enctypes = \
-                 aes256-cts-hmac-sha1-96:normal \
-                 aes128-cts-hmac-sha1-96:normal\n\
-                 \x20   }}\n\
-                 [logging]\n\
-                 \x20   kdc = FILE:{dir}/kdc.log\n\
-                 \x20   admin_server = FILE:{dir}/kadmind.log\n",
-                dir = dir.display()
-            ),
-        )
-        .unwrap();
-        std::fs::write(dir.join("kadm5.acl"), "*/admin@EXAMPLE.TEST *\n").unwrap();
-
-        let realm = Realm {
-            dir: dir.to_path_buf(),
-            krb5_conf,
-            kdc_conf,
-            svc_keytab: dir.join("svc.keytab"),
-            kpasswd_port,
-        };
-
-        realm.run(
-            &tools.kdb5_util,
-            &["-r", REALM, "create", "-s", "-P", "master key password"],
-        );
-        for query in [
-            format!("addprinc -pw \"{USER_PW}\" +requires_preauth user"),
-            format!("addprinc -pw \"{DERIVED_PW}\" derived"),
-            "addprinc -randkey svc/nas.example.test".to_string(),
-            "addprinc -pw x -expire yesterday expired".to_string(),
-            "addprinc -pw x -allow_tix barred".to_string(),
-            "addprinc -pw x -pwexpire yesterday stale".to_string(),
-            "addpol -maxfailure 1 -lockoutduration 0 lockout".to_string(),
-            "addprinc -pw x -policy lockout +requires_preauth locked".to_string(),
-            format!("ktadd -k {} svc/nas.example.test", realm.svc_keytab.display()),
-            format!("addprinc -pw \"{CHANGER_PW}\" +requires_preauth changer"),
-            format!("addpol -minlength {PICKY_MIN_LENGTH} picky"),
-            format!("addprinc -pw \"{PICKY_PW}\" -policy picky picky"),
-            format!("addprinc -pw \"{BOSS_PW}\" boss/admin"),
-            // RFC 3244.
-            "modprinc +allow_tgs_req kadmin/changepw".to_string(),
-            "addprinc -randkey target".to_string(),
-            "addprinc -randkey +requires_preauth rotator".to_string(),
-            format!("ktadd -k {}/rotator.keytab rotator", dir.display()),
-        ] {
-            realm.run(&tools.kadmin_local, &["-r", REALM, "-q", &query]);
-        }
-        realm
-    }
-
-    fn run(&self, tool: &Path, args: &[&str]) {
-        let output = Command::new(tool)
-            .args(args)
-            .env("KRB5_CONFIG", &self.krb5_conf)
-            .env("KRB5_KDC_PROFILE", &self.kdc_conf)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{} {:?} failed:\n{}{}",
-            tool.display(),
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
-    fn start_kdc(&self, tools: &Tools) -> KdcGuard {
-        let child = Command::new(&tools.krb5kdc)
-            .args(["-r", REALM, "-n"])
-            .env("KRB5_CONFIG", &self.krb5_conf)
-            .env("KRB5_KDC_PROFILE", &self.kdc_conf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        KdcGuard { child }
-    }
-
-    fn start_kadmind(&self, tools: &Tools) -> KdcGuard {
-        let child = Command::new(&tools.kadmind)
-            .args(["-r", REALM, "-nofork"])
-            .env("KRB5_CONFIG", &self.krb5_conf)
-            .env("KRB5_KDC_PROFILE", &self.kdc_conf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut guard = KdcGuard { child };
-        for attempt in 0.. {
-            let address = (Ipv4Addr::LOCALHOST, self.kpasswd_port);
-            if std::net::TcpStream::connect(address).is_ok() {
-                break;
-            }
-            let gone = guard.child.try_wait().unwrap();
-            assert!(
-                gone.is_none() && attempt < READY_ATTEMPTS,
-                "kadmind did not serve ({gone:?}):\n{}",
-                std::fs::read_to_string(self.dir.join("kadmind.log")).unwrap_or_default()
-            );
-            std::thread::sleep(READY_INTERVAL);
-        }
-        guard
-    }
-
-    fn await_ready(&self, tools: &Tools) {
-        let scratch = self.dir.join("cc-ready");
-        for attempt in 0.. {
-            let mut child = Command::new(&tools.kinit)
-                .args(["-c", &format!("FILE:{}", scratch.display()), "user"])
-                .env("KRB5_CONFIG", &self.krb5_conf)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(USER_PW.as_bytes()).unwrap();
-            if child.wait().unwrap().success() {
-                return;
-            }
-            assert!(
-                attempt < READY_ATTEMPTS,
-                "KDC never became ready; log:\n{}",
-                self.kdc_log()
-            );
-            std::thread::sleep(READY_INTERVAL);
-        }
-    }
-
-    fn kdc_log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("kdc.log")).unwrap_or_default()
-    }
-}
-
-struct KdcGuard {
-    child: Child,
-}
-
-impl Drop for KdcGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

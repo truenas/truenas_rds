@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Logon, client_info, logon, pac, sid, upn_dns};
-use truenas_pac::{GroupAttributes, Origin, Pac, Sid, TokenSid};
+use truenas_pac::{GroupAttributes, Origin, Pac, TokenSid};
 
 /// [MS-PAC] 2.2.1.
 const GROUP: u32 = 0x7;
@@ -348,48 +348,4 @@ fn the_container() {
         (None, None, "user")
     );
     assert_eq!(Pac::decode(&[0; 8]).unwrap(), Pac::decode(&pac(&[])).unwrap());
-}
-
-/// [MS-DTYP] 2.4.2.2 and 2.4.2.1.
-#[test]
-fn sids_as_bytes_and_text() {
-    #[rustfmt::skip]
-    let bytes = [
-        0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
-        0x15, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
-        0xf4, 0x01, 0x00, 0x00,
-    ];
-    let sid = Sid::from_bytes(&bytes).unwrap();
-    assert_eq!(sid.to_string(), "S-1-5-21-1-2-3-500");
-    assert_eq!("S-1-5-21-1-2-3-500".parse::<Sid>().unwrap(), sid);
-    assert_eq!(sid.to_bytes(), bytes);
-    assert_eq!(
-        (sid.authority(), sid.sub_authorities()),
-        (5, &[21, 1, 2, 3, 500][..])
-    );
-
-    #[rustfmt::skip]
-    let wide = Sid::from_bytes(&[
-        0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
-    ])
-    .unwrap();
-    assert_eq!(wide.to_string(), "S-1-0x010000000000-7");
-    assert_eq!("S-1-0x010000000000-7".parse::<Sid>().unwrap(), wide);
-
-    for refused in [
-        "S-1-05-1",
-        "S-1-5-01",
-        "S-1-0x000000000005-1",
-        "S-1-4294967296-1",
-        "S-1-5",
-        "S-2-5-1",
-        "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16",
-    ] {
-        assert!(refused.parse::<Sid>().is_err(), "{refused}");
-    }
-    assert!(Sid::from_bytes(&[0x02, 0x00, 0, 0, 0, 0, 0, 5]).is_err());
-    assert!(Sid::from_bytes(&[0x01, 0x10, 0, 0, 0, 0, 0, 5]).is_err());
-    assert!(Sid::from_bytes(&bytes[..bytes.len() - 1]).is_err());
-    let full = Sid::new(5, &[1; 15]).unwrap();
-    assert_eq!(full.with_rid(1), None);
 }

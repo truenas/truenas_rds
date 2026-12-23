@@ -171,7 +171,7 @@ impl Winbindd {
                 "groupmap",
                 "addmem",
                 &format!("{domain}-{LOCAL_GROUP_RID}"),
-                user.as_str(),
+                &user.to_string(),
             ],
             "",
         );

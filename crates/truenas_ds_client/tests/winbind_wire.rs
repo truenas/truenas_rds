@@ -672,30 +672,3 @@ fn group_batch_report() {
         Err(Error::Malformed(_))
     ));
 }
-
-#[test]
-fn sid_forms() {
-    assert_eq!(sid("S-1-5-21-0042-7").as_str(), "S-1-5-21-42-7");
-    assert_eq!(sid("S-1-0x000000000005-32").as_str(), "S-1-5-32");
-    assert_eq!(sid("S-1-4294967296").as_str(), "S-1-0x000100000000");
-    assert_eq!(sid("S-1-5").to_string(), "S-1-5");
-    let fifteen = format!("S-1-5{}", "-1".repeat(15));
-    assert!(fifteen.parse::<Sid>().is_ok());
-    for bad in [
-        "",
-        "S-1",
-        "S-1-",
-        "s-1-5",
-        "S-2-5",
-        "S-1-5-",
-        "S-1-5--1",
-        "S-1-5-+1",
-        "S-1-5- 1",
-        "S-1-5-4294967296",
-        "S-1-281474976710656",
-        "S-1-0x",
-        &format!("S-1-5{}", "-1".repeat(16)),
-    ] {
-        assert!(bad.parse::<Sid>().is_err(), "{bad:?}");
-    }
-}

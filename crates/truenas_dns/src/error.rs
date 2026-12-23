@@ -43,6 +43,21 @@ pub enum Error {
     /// The cache could not be opened, read or written.
     #[cfg(feature = "cache")]
     Cache(truenas_mdb::Error),
+    /// The server answered an update with this response code, RFC 2136 §2.2.
+    Rejected {
+        /// The response code.
+        rcode: u8,
+    },
+    /// The server refused a key or a signature with this error of RFC 2930 §2.6 or RFC 8945 §5.
+    Refused {
+        /// The TKEY or TSIG error.
+        error: u16,
+    },
+    /// An answer to a signed message whose signature is missing or does not verify.
+    Unverified(&'static str),
+    /// GSS-API failed to set up or use the key of a signed update.
+    #[cfg(feature = "update")]
+    Gss(truenas_gssapi::Error),
 }
 
 /// One nameserver's failure of a query.
@@ -85,6 +100,14 @@ impl fmt::Display for Error {
             Error::Timeout { errors } => write!(f, "no nameserver answered in time: {}", Trace(errors)),
             #[cfg(feature = "cache")]
             Error::Cache(err) => write!(f, "the cache of lookups: {err}"),
+            Error::Rejected { rcode } => write!(f, "the server answered the update with code {rcode}"),
+            Error::Refused { error } => write!(
+                f,
+                "the server refused the key or the signature with error {error}"
+            ),
+            Error::Unverified(why) => write!(f, "an answer that is not verified: {why}"),
+            #[cfg(feature = "update")]
+            Error::Gss(err) => write!(f, "GSS-API: {err}"),
         }
     }
 }
@@ -120,6 +143,8 @@ impl error::Error for Error {
             Error::Io(err) => Some(err),
             #[cfg(feature = "cache")]
             Error::Cache(err) => Some(err),
+            #[cfg(feature = "update")]
+            Error::Gss(err) => Some(err),
             _ => None,
         }
     }

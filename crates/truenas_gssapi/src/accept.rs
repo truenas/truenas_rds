@@ -9,6 +9,7 @@ use crate::error::{Error, Result, RoutineError, continues};
 use crate::ffi;
 use crate::name::Name;
 use crate::oid::Oid;
+use crate::pac::{self, Keytab};
 
 bitflags::bitflags! {
     /// Flags a completed context reports (RFC 2744 §3.7's `ret_flags`).
@@ -32,6 +33,8 @@ bitflags::bitflags! {
         const PROT_READY = ffi::GSS_C_PROT_READY_FLAG;
         /// The context may be exported and imported elsewhere.
         const TRANS = ffi::GSS_C_TRANS_FLAG;
+        /// The initiator's channel bindings matched the ones that the acceptor set.
+        const CHANNEL_BOUND = ffi::GSS_C_CHANNEL_BOUND_FLAG;
 
         const _ = !0;
     }
@@ -121,6 +124,11 @@ impl State {
         self.flags = ContextFlags::from_bits_retain(ret_flags);
         if continues(supplementary)? {
             Ok(Step::Continue { token: out.to_vec() })
+        } else if self.bindings.is_some() && !self.flags.contains(ContextFlags::CHANNEL_BOUND) {
+            Err(Error::synthetic(
+                (RoutineError::BAD_BINDINGS as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
+                "an initiator that sent no channel bindings".to_owned(),
+            ))
         } else {
             self.established = true;
             Ok(Step::Complete { token: out.to_vec() })
@@ -131,7 +139,14 @@ impl State {
         self.established.then_some(self.source.as_ref()).flatten()
     }
 
-    fn take_context(&mut self) -> Result<Context> {
+    fn source_pac(&self, keytab: &Keytab) -> Result<Option<Vec<u8>>> {
+        match self.source_name() {
+            Some(name) => pac::verified(self.context, name, keytab),
+            None => Ok(None),
+        }
+    }
+
+    fn take_context(&mut self, keytab: &Keytab) -> Result<Context> {
         if !self.established {
             return Err(Error::synthetic(
                 (RoutineError::NO_CONTEXT as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
@@ -144,6 +159,7 @@ impl State {
             self.source.take(),
             self.mech.take(),
             self.flags,
+            Some(keytab.clone()),
         ))
     }
 }
@@ -200,8 +216,9 @@ impl<'cred> Acceptor<'cred> {
     /// Hold the initiator to channel bindings that carry `data` as their
     /// application data and no address, as
     /// [`Initiator::with_channel_bindings`](crate::Initiator::with_channel_bindings)
-    /// sends them. An initiator's other bindings are refused with the
-    /// routine error `BAD_BINDINGS`. Set before the first step.
+    /// sends them. An initiator that sends other bindings or none is refused
+    /// with the routine error `BAD_BINDINGS`, and the context is then not
+    /// established. Set before the first step.
     pub fn set_channel_bindings(&mut self, data: &[u8]) {
         self.state.bindings = Some(data.to_vec());
     }
@@ -220,13 +237,19 @@ impl<'cred> Acceptor<'cred> {
         self.state.source_name()
     }
 
-    /// The PAC of the initiator's ticket, where the library authenticated it,
-    /// as [`Name::pac`] gives it.
+    /// The PAC of the initiator's ticket, [MS-PAC], where its server checksum
+    /// verifies under a key of the credential's key table and its client
+    /// information names the ticket's client and time of authentication. The
+    /// crate checks both itself. `truenas_pac` holds the PAC's layout,
+    /// signatures and client information to [MS-PAC], and the library's keyed
+    /// checksum verifies the server signature under each key of the table whose
+    /// enctype the signature's type names. No PAC routine of the library is
+    /// called. The library must also have marked the attribute authenticated
+    /// and complete, so a PAC passes only where both the library's check and
+    /// the crate's pass. A ticket without a PAC and one whose PAC does not
+    /// verify both give `None`.
     pub fn source_pac(&self) -> Result<Option<Vec<u8>>> {
-        match self.source_name() {
-            Some(name) => name.pac(),
-            None => Ok(None),
-        }
+        self.state.source_pac(self.cred.keytab())
     }
 
     /// The mechanism that settled the context (Kerberos, once SPNEGO has
@@ -245,7 +268,7 @@ impl<'cred> Acceptor<'cred> {
     /// acceptor whose exchange has not completed is refused with the
     /// routine error `NO_CONTEXT`, and the exchange is lost with it.
     pub fn into_context(mut self) -> Result<Context> {
-        self.state.take_context()
+        self.state.take_context(self.cred.keytab())
     }
 }
 
@@ -307,13 +330,10 @@ impl OwningAcceptor {
         self.state.source_name()
     }
 
-    /// The PAC of the initiator's ticket, where the library authenticated it,
-    /// as [`Name::pac`] gives it.
+    /// The PAC of the initiator's ticket, as [`Acceptor::source_pac`] checks
+    /// it.
     pub fn source_pac(&self) -> Result<Option<Vec<u8>>> {
-        match self.source_name() {
-            Some(name) => name.pac(),
-            None => Ok(None),
-        }
+        self.state.source_pac(self.cred.keytab())
     }
 
     /// The mechanism that settled the context.
@@ -334,7 +354,7 @@ impl OwningAcceptor {
     /// The established context on its own, as [`Acceptor::into_context`]
     /// gives it, and the credential goes with this acceptor.
     pub fn into_context(mut self) -> Result<Context> {
-        self.state.take_context()
+        self.state.take_context(self.cred.keytab())
     }
 }
 

@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use truenas_ad::Sid;
 use truenas_ldap::client::{Entry, Ldap, Loop, Query};
 use truenas_ldap::{ResultCode, Scope};
+use truenas_rds_common::sid::Sid;
 
 use truenas_xdr::Strictness;
 
@@ -343,7 +343,9 @@ fn unique_id(entry: &Entry) -> Option<Vec<u8>> {
 pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain) -> Result<()> {
     each_batch(mirror, &domain.name, Class::Account, |accounts| {
         let keys = if domain.certificates {
-            certificate_keys(&accounts, "userCertificate", None)
+            certificate_keys(&accounts, "userCertificate", None, |entry| {
+                Some(dn_key(&entry.dn))
+            })
         } else {
             Default::default()
         };
@@ -364,8 +366,8 @@ fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<(String, User)>> {
     for account in accounts {
         let (Some(name), Some(uid), Some(gid)) = (
             text(account, "uid"),
-            number(account, "uidNumber"),
-            number(account, "gidNumber"),
+            id(account, "uidNumber"),
+            id(account, "gidNumber"),
         ) else {
             continue;
         };
@@ -390,7 +392,7 @@ fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<(String, User)>> {
 fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
     let mut staged = Vec::new();
     for entry in entries {
-        let group = match (text(entry, "cn"), number(entry, "gidNumber")) {
+        let group = match (text(entry, "cn"), id(entry, "gidNumber")) {
             (Some(name), Some(gid)) => Some(Group {
                 domain: domain.name.clone(),
                 name,
@@ -413,6 +415,10 @@ fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
     Ok(staged)
 }
 
+fn id(entry: &Entry, name: &str) -> Option<u32> {
+    number(entry, name).filter(|id| *id != 0)
+}
+
 fn identity(domain: &Domain, entry: &Entry) -> Result<Identity> {
     let sid = match text(entry, "ipaNTSecurityIdentifier") {
         None => None,
@@ -430,7 +436,60 @@ fn identity(domain: &Domain, entry: &Entry) -> Result<Identity> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mark, changed, continues, decode_mark, encode_mark};
+    use super::{Mark, changed, continues, decode_mark, encode_mark, groups, users};
+    use crate::config::Config;
+    use crate::store::Member;
+    use truenas_ldap::client::{Attribute, Entry};
+
+    fn entry(dn: &str, attributes: &[(&str, &str)]) -> Entry {
+        Entry {
+            dn: dn.to_owned(),
+            attributes: attributes
+                .iter()
+                .map(|(name, value)| Attribute {
+                    name: (*name).to_owned(),
+                    values: vec![value.as_bytes().to_vec()],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn no_entry_with_an_id_of_0_is_served() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let domain = &config.domains[0];
+        let accounts = [
+            entry(
+                "uid=a,dc=x",
+                &[("uid", "a"), ("uidNumber", "1001"), ("gidNumber", "1001")],
+            ),
+            entry(
+                "uid=b,dc=x",
+                &[("uid", "b"), ("uidNumber", "0"), ("gidNumber", "1001")],
+            ),
+            entry(
+                "uid=c,dc=x",
+                &[("uid", "c"), ("uidNumber", "1002"), ("gidNumber", "0")],
+            ),
+        ];
+        let found = users(domain, &accounts).unwrap();
+        let names: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(dn, user)| (dn.as_str(), user.name.as_str()))
+            .collect();
+        assert_eq!(names, [("uid=a,dc=x", "a")]);
+        let staged = groups(
+            domain,
+            &[entry(
+                "cn=g,dc=x",
+                &[("cn", "g"), ("gidNumber", "0"), ("member", "uid=a,dc=x")],
+            )],
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].group.is_none());
+        assert_eq!(staged[0].members, [Member::Dn("uid=a,dc=x".to_owned())]);
+    }
 
     /// The store's layout in the crate doc.
     #[test]

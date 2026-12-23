@@ -8,7 +8,6 @@ mod on_loop;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -16,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use truenas_testkit::live::{generalized_time, is_run, random_hex};
 
 use on_loop::Conn;
 use truenas_ds_client::winbind::{self, SidType, TrustKind};
@@ -42,14 +42,7 @@ const STALE: i64 = 3600;
 
 fn password() -> &'static str {
     static PASSWORD: OnceLock<String> = OnceLock::new();
-    PASSWORD.get_or_init(|| {
-        let mut bytes = [0; 16];
-        fs::File::open("/dev/urandom")
-            .and_then(|mut random| random.read_exact(&mut bytes))
-            .unwrap();
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        format!("Pw-{hex}-X7")
-    })
+    PASSWORD.get_or_init(|| format!("Pw-{}-X7", random_hex(16)))
 }
 
 /// `idmap_rid(8)`.
@@ -144,11 +137,6 @@ fn trust_required() -> bool {
     std::env::var_os(REQUIRE_TRUST).is_some_and(|v| v == "1")
 }
 
-fn skip(why: &str) {
-    assert!(!required(), "{REQUIRE} is set and the suite cannot run: {why}");
-    truenas_testkit::ignored!(why);
-}
-
 const NAMESPACE: &str = r#"set -e
 mount --make-rprivate /
 mount --bind "$1/hosts" /etc/hosts
@@ -200,7 +188,8 @@ fn active_directory() {
         return;
     }
     let Some(config) = Config::from_env() else {
-        return skip(
+        return truenas_testkit::skip!(
+            REQUIRE,
             "no controller named by TRUENAS_DS_AD_SERVER and \
              TRUENAS_DS_AD_PASSWORD",
         );
@@ -246,7 +235,7 @@ fn active_directory() {
         }
         Some(address) => {
             if fs::metadata("/proc/self").unwrap().uid() != 0 {
-                return skip("a controller named by its address needs root");
+                return truenas_testkit::skip!(REQUIRE, "a controller named by its address needs root");
             }
             let mut hosts = format!("127.0.0.1 localhost\n{address} {}\n", config.server);
             if let Some(Trusted {
@@ -324,6 +313,7 @@ fn administrator(config: &Config) -> Result<Conn, truenas_ldap::Error> {
 fn run(config: &Config, dir: &Path, tag: &str, domain: &Domain, admin: &Conn) {
     let users = truenas_testkit::check!("users", || Users::add(config, tag, admin));
     truenas_testkit::check!("directory", || directory(config, domain, &users, admin));
+    truenas_testkit::check!("dns_update", || dns_update(config, tag));
     truenas_testkit::check!("tickets", || tickets(config, domain, &users, admin));
     truenas_testkit::check!("machine_keys", || machine_keys(config, tag, &users, admin));
     member(config, dir, tag, domain, &users, admin);
@@ -332,13 +322,209 @@ fn run(config: &Config, dir: &Path, tag: &str, domain: &Domain, admin: &Conn) {
         config, tag, domain, &users, admin
     ));
     truenas_testkit::check!("pac", || pac_holds_the_token(config, tag, &users, admin));
+    truenas_testkit::check!("delegation", || delegation_names_the_user(
+        config, tag, &users, admin
+    ));
+}
+
+/// The suite's service, which takes only AES keys, as an acceptor of a key table made from its password, and the
+/// principal of that key table.
+fn service_acceptor(
+    config: &Config,
+    users: &Users,
+    admin: &Conn,
+) -> (tempfile::TempDir, truenas_gssapi::AcceptorCred, String) {
+    use truenas_krb5::{EncType, KeySpec, Keytab};
+
+    admin
+        .modify(
+            &users.dn(&users.service),
+            &[Modification::Replace(value(
+                "msDS-SupportedEncryptionTypes",
+                "24",
+            ))],
+        )
+        .unwrap();
+    let dn = users.dn(&users.service);
+    let query = Query {
+        attributes: &["msDS-KeyVersionNumber"],
+        ..Query::new(&dn, Scope::Base, "(objectClass=*)")
+    };
+    let service = admin.search(&query).unwrap().entries.remove(0);
+    let vno: u32 = service.first("msDS-KeyVersionNumber").unwrap().parse().unwrap();
+    let principal = format!("host/{}.{}@{}", users.service, config.domain, config.realm);
+    let salt = format!("{}{}", config.realm, users.service);
+    let keytab = Keytab::from_bytes(&[]).unwrap();
+    for enctype in [
+        EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96,
+        EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96,
+    ] {
+        let key = KeySpec::Salted {
+            password: password(),
+            salt: salt.as_bytes(),
+            iterations: None,
+        };
+        keytab.add_entry(&principal, enctype, vno, key).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.keytab");
+    fs::write(&path, keytab.as_bytes().unwrap()).unwrap();
+    let cred = truenas_gssapi::AcceptorCred::from_keytab(&format!("FILE:{}", path.display()), None).unwrap();
+    (dir, cred, principal)
+}
+
+/// [MS-SFU] 3.2.5.1.2 and 3.2.5.2.4, a front end's ticket to the suite's service in alice's name, which it gets by
+/// protocol transition and constrained delegation. The ticket names alice, and its PAC carries the
+/// SERVICE_ASSERTED_IDENTITY of [MS-DTYP] 2.4.2.4 in place of AUTHENTICATION_AUTHORITY_ASSERTED_IDENTITY.
+fn delegation_names_the_user(config: &Config, tag: &str, users: &Users, admin: &Conn) {
+    use truenas_gssapi::{Acceptor, Initiator, InitiatorCred, Name, Oid, Step};
+    use truenas_pac::{Origin, Pac, Sid};
+
+    let (_dir, cred, principal) = service_acceptor(config, users, admin);
+    let front = format!("{tag}-front");
+    // [MS-ADTS] 2.2.16, NORMAL_ACCOUNT and TRUSTED_TO_AUTH_FOR_DELEGATION.
+    let trusted_to_authenticate = (0x0000_0200 | 0x0100_0000).to_string();
+    admin
+        .add(
+            &users.dn(&front),
+            &[
+                value("objectClass", "user"),
+                value("cn", &front),
+                value("sAMAccountName", &front),
+                value("servicePrincipalName", &format!("HTTP/{front}.{}", config.domain)),
+                value(
+                    "msDS-AllowedToDelegateTo",
+                    &format!("host/{}.{}", users.service, config.domain),
+                ),
+                unicode_password(password()),
+                value("userAccountControl", &trusted_to_authenticate),
+            ],
+        )
+        .unwrap();
+
+    let forwardable = truenas_krb5::InitOptions {
+        forwardable: Some(true),
+        ..truenas_krb5::InitOptions::default()
+    };
+    let _front = truenas_krb5::kinit_password_with(&front, password(), Some("MEMORY:front"), &forwardable)
+        .expect("the front end's own ticket");
+    let own = InitiatorCred::from_ccache("MEMORY:front").unwrap();
+    let alice = Name::import(
+        format!("{}@{}", users.alice, config.realm),
+        &Oid::nt_krb5_principal(),
+    )
+    .unwrap();
+    let acting = own.impersonate(&alice).unwrap();
+    let target = Name::import(&principal, &Oid::nt_krb5_principal()).unwrap();
+    let mut initiator = Initiator::new(target, &Oid::krb5()).with_credential(acting);
+    let mut acceptor = Acceptor::new(&cred);
+    let (Step::Continue { token } | Step::Complete { token }) = initiator.step(&[]).unwrap();
+    let (Step::Continue { token } | Step::Complete { token }) = acceptor.step(&token).unwrap();
+    assert!(acceptor.is_established());
+    initiator.step(&token).unwrap();
+    let source = acceptor.source_name().unwrap().display().unwrap();
+    assert!(
+        source.eq_ignore_ascii_case(&format!("{}@{}", users.alice, config.realm)),
+        "{source}"
+    );
+
+    let pac = acceptor
+        .source_pac()
+        .unwrap()
+        .expect("a PAC in the delegated ticket");
+    let pac = Pac::decode(&pac).unwrap();
+    let sids = pac.sids().expect("a logon information");
+    let dn = users.dn(&users.alice);
+    let query = Query {
+        attributes: &["objectSid"],
+        ..Query::new(&dn, Scope::Base, "(objectClass=*)")
+    };
+    let entry = admin.search(&query).unwrap().entries.remove(0);
+    let sid = Sid::from_bytes(&entry.get("objectSid").unwrap().values[0]).unwrap();
+    assert_eq!((&sids[0].sid, sids[0].origin), (&sid, Origin::User));
+    let service_asserted: Sid = "S-1-18-2".parse().unwrap();
+    let authority_asserted: Sid = "S-1-18-1".parse().unwrap();
+    assert!(
+        sids.iter()
+            .any(|token| token.origin == Origin::ExtraSid && token.sid == service_asserted),
+        "{sids:?}"
+    );
+    assert!(
+        !sids.iter().any(|token| token.sid == authority_asserted),
+        "{sids:?}"
+    );
+}
+
+/// RFC 2136 §1, §2.4 and §2.5, RFC 3645 and RFC 1035 §3.3.13.
+fn dns_update(config: &Config, tag: &str) {
+    use std::net::{Ipv4Addr, ToSocketAddrs, UdpSocket};
+    use truenas_dns::Data;
+    use truenas_dns::message::{RCODE_REFUSED, TYPE_A, TYPE_SOA, parse};
+    use truenas_dns::update::{Change, Prerequisite, message};
+    use truenas_dns::updater::Update;
+
+    let server = (config.server.as_str(), truenas_dns::PORT)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let name = format!("{tag}.{}", config.domain);
+    let address = Ipv4Addr::new(192, 0, 2, 77);
+    let add = Change::Add {
+        name: name.clone(),
+        ttl: 300,
+        data: Data::A(address),
+    };
+
+    let unsigned = message(0x5151, &config.domain, &[], std::slice::from_ref(&add)).unwrap();
+    let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    socket.send_to(&unsigned, server).unwrap();
+    let mut buf = [0; 512];
+    let size = socket.recv(&mut buf).unwrap();
+    let refused = parse(&buf[..size]).unwrap();
+    assert_eq!(refused.id, 0x5151);
+    assert_eq!(refused.rcode, RCODE_REFUSED, "an unsigned update was not refused");
+
+    let zone = on_loop::dns_resolve(server, &config.domain, TYPE_SOA).unwrap();
+    let [
+        truenas_dns::Record {
+            data: Data::Soa(soa), ..
+        },
+    ] = &zone.records[..]
+    else {
+        panic!("{}: {:?}", config.domain, zone.records);
+    };
+    let update = |prerequisites: Vec<Prerequisite>, changes: Vec<Change>| Update {
+        server,
+        server_name: soa.mname.clone(),
+        zone: config.domain.clone(),
+        prerequisites,
+        changes,
+        credential: None,
+        timeout: Duration::from_secs(30),
+    };
+    on_loop::dns_update(update(vec![Prerequisite::NameNotInUse(name.clone())], vec![add])).unwrap();
+    let answer = on_loop::dns_resolve(server, &name, TYPE_A).unwrap();
+    let held: Vec<&Data> = answer.records.iter().map(|record| &record.data).collect();
+    assert_eq!(held, [&Data::A(address)], "{name}");
+
+    on_loop::dns_update(update(
+        vec![Prerequisite::NameInUse(name.clone())],
+        vec![Change::DeleteName(name.clone())],
+    ))
+    .unwrap();
+    let gone = on_loop::dns_resolve(server, &name, TYPE_A);
+    assert!(
+        matches!(gone, Err(truenas_dns::Error::NxDomain { .. })),
+        "{name}: {gone:?}"
+    );
 }
 
 /// [MS-ADTS] 3.1.1.4.5.19.
 fn pac_holds_the_token(config: &Config, tag: &str, users: &Users, admin: &Conn) {
     use std::collections::BTreeSet;
-    use truenas_gssapi::{Acceptor, AcceptorCred, Initiator, InitiatorCred, Name, Oid, Step};
-    use truenas_krb5::{EncType, KeySpec, Keytab};
+    use truenas_gssapi::{Acceptor, Initiator, InitiatorCred, Name, Oid, Step};
     use truenas_pac::{Origin, Pac, Sid};
 
     let outer = format!("{tag}-outer");
@@ -361,15 +547,6 @@ fn pac_holds_the_token(config: &Config, tag: &str, users: &Users, admin: &Conn) 
             .unwrap();
     }
 
-    admin
-        .modify(
-            &users.dn(&users.service),
-            &[Modification::Replace(value(
-                "msDS-SupportedEncryptionTypes",
-                "24",
-            ))],
-        )
-        .unwrap();
     let read = |dn: &str, attributes: &[&str]| {
         let query = Query {
             attributes,
@@ -377,26 +554,7 @@ fn pac_holds_the_token(config: &Config, tag: &str, users: &Users, admin: &Conn) 
         };
         admin.search(&query).unwrap().entries.remove(0)
     };
-    let service = read(&users.dn(&users.service), &["msDS-KeyVersionNumber"]);
-    let vno: u32 = service.first("msDS-KeyVersionNumber").unwrap().parse().unwrap();
-    let principal = format!("host/{}.{}@{}", users.service, config.domain, config.realm);
-    let salt = format!("{}{}", config.realm, users.service);
-    let keytab = Keytab::from_bytes(&[]).unwrap();
-    for enctype in [
-        EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96,
-        EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96,
-    ] {
-        let key = KeySpec::Salted {
-            password: password(),
-            salt: salt.as_bytes(),
-            iterations: None,
-        };
-        keytab.add_entry(&principal, enctype, vno, key).unwrap();
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("service.keytab");
-    fs::write(&path, keytab.as_bytes().unwrap()).unwrap();
-    let cred = AcceptorCred::from_keytab(&format!("FILE:{}", path.display()), None).unwrap();
+    let (_dir, cred, principal) = service_acceptor(config, users, admin);
 
     let _ticket = kinit_password(&users.alice, password(), Some("MEMORY:pac")).expect("alice's ticket");
     let target = Name::import(&principal, &Oid::nt_krb5_principal()).unwrap();
@@ -731,7 +889,10 @@ fn refresh(config: &Config, tag: &str, domain: &Domain, users: &Users, admin: &C
                 value("cn", &holder),
                 value("sAMAccountName", &holder),
                 value("groupType", "-2147483646"),
-                value("member", &users.dn(&moved)),
+                Attribute {
+                    name: "member".into(),
+                    values: vec![users.dn(&moved).into_bytes(), users.dn(&gone).into_bytes()],
+                },
             ],
         )
         .unwrap();
@@ -831,6 +992,28 @@ fn refresh(config: &Config, tag: &str, domain: &Domain, users: &Users, admin: &C
         .unwrap();
     assert_eq!(held.members, [qualified(&moved)]);
 
+    let taker = |name: &str, cn: &str| {
+        vec![
+            value("objectClass", "user"),
+            value("cn", cn),
+            value("sAMAccountName", name),
+            value("userAccountControl", "514"),
+        ]
+    };
+    admin
+        .add(&users.dn(&moved), &taker(&format!("{tag}-tm"), &moved))
+        .unwrap();
+    admin
+        .add(&users.dn(&gone), &taker(&format!("{tag}-tg"), &gone))
+        .unwrap();
+    let taken = on_loop::refresh(&kept, Secrets::default()).unwrap();
+    assert_eq!((taken.domains[0].pass, taken.derived), (Pass::Changes, true));
+    let held = cache
+        .group_by_name(&qualified(&holder), Case::Daemon)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.members, [qualified(&moved)]);
+
     let fresh_dir = tempfile::tempdir().unwrap();
     let fresh = settings(&fresh_dir.path().join("cache"), 3600);
     on_loop::build(&fresh, Secrets::default()).unwrap();
@@ -893,11 +1076,11 @@ fn sid_texts() {
     let bytes = [
         0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
     ];
-    assert_eq!(sid_text(&bytes).as_str(), "S-1-5-32-544");
+    assert_eq!(sid_text(&bytes).to_string(), "S-1-5-32-544");
 }
 
 fn rid(sid: &Sid) -> u32 {
-    sid.as_str().rsplit('-').next().unwrap().parse().unwrap()
+    sid.to_string().rsplit('-').next().unwrap().parse().unwrap()
 }
 
 fn delete_tree(admin: &Conn, dn: &str) {
@@ -928,17 +1111,30 @@ fn sweep(config: &Config, admin: &Conn, take: impl Fn(&str, Option<&str>) -> boo
             "-lockout",
         ),
         (base.clone(), format!("(ou={PREFIX}*)"), "ou", ""),
+        (
+            format!("DC={},CN=MicrosoftDNS,DC=DomainDnsZones,{base}", config.domain),
+            format!("(dc={PREFIX}*)"),
+            "dc",
+            "",
+        ),
     ] {
         let query = Query {
             attributes: &[name, "whenCreated"],
             ..Query::new(&within, Scope::OneLevel, &filter)
         };
-        let found = admin.search(&query).unwrap();
+        let found = match admin.search(&query) {
+            Ok(found) => found,
+            Err(truenas_ldap::Error::Server {
+                code: ResultCode::NO_SUCH_OBJECT,
+                ..
+            }) => continue,
+            Err(err) => panic!("{within}: {err}"),
+        };
         for entry in found.entries {
             let run = entry
                 .first(name)
                 .and_then(|value| value.strip_suffix(suffix))
-                .filter(|run| is_run(run));
+                .filter(|run| is_run(run, PREFIX));
             if let Some(run) = run
                 && take(run, entry.first("whenCreated"))
             {
@@ -948,50 +1144,8 @@ fn sweep(config: &Config, admin: &Conn, take: impl Fn(&str, Option<&str>) -> boo
     }
 }
 
-fn is_run(name: &str) -> bool {
-    name.strip_prefix(PREFIX)
-        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[test]
-fn runs() {
-    assert!(is_run("tnad1"));
-    assert!(is_run("tnad4194304"));
-    for name in ["tnad", "TNAD12", "tnadmins", "tnad12x", "tnad-12", "x"] {
-        assert!(!is_run(name), "{name}");
-    }
-}
-
 fn stale_before() -> String {
     generalized_time(now() - STALE)
-}
-
-/// RFC 4517 §3.3.13.
-fn generalized_time(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rest = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}{:02}{:02}{:02}",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
-}
-
-#[test]
-fn generalized_times() {
-    assert_eq!(generalized_time(0), "19700101000000");
-    assert_eq!(generalized_time(951_782_400 + 3_723), "20000229010203");
-    assert_eq!(generalized_time(4_102_444_799), "20991231235959");
 }
 
 fn value(name: &str, value: &str) -> Attribute {
@@ -2123,7 +2277,7 @@ fn cache_agrees(
         let dcs = truenas_ad::cache::DcCache::new(&kept).unwrap();
         let found = dcs.located(&trusted.domain, now).unwrap();
         let found = found.unwrap_or_else(|| panic!("no DC of {} is kept", trusted.domain));
-        let mut expected = vec![1];
+        let mut expected = vec![2];
         match found.address {
             SocketAddr::V4(v4) => {
                 expected.push(4);
@@ -2256,8 +2410,10 @@ fn cache_agrees(
     let sids: Vec<Sid> = entries
         .iter()
         .map(|(name, identity, _, _)| {
-            let sid = identity.sid().unwrap_or_else(|| panic!("{name} has no SID"));
-            sid.to_string().parse().unwrap()
+            identity
+                .sid()
+                .unwrap_or_else(|| panic!("{name} has no SID"))
+                .clone()
         })
         .collect();
     let ids = client.sids_to_ids(&sids).unwrap();
@@ -2273,7 +2429,7 @@ fn cache_agrees(
                 .identity
                 .sid()
                 .unwrap_or_else(|| panic!("{} has no SID", user.name));
-            let theirs: Sid = sid.to_string().parse().unwrap();
+            let theirs = sid.clone();
             let by_uid = cache.user_by_uid(user.uid).unwrap();
             assert_eq!(
                 by_uid.as_ref().map(|found| found.name.as_str()),
@@ -2443,6 +2599,7 @@ fn machine_keys(config: &Config, tag: &str, users: &Users, admin: &Conn) {
 
     let half_hour = InitOptions {
         lifetime: Some(Duration::from_secs(1800)),
+        ..InitOptions::default()
     };
     let before = now();
     let cc = kinit_keytab_with(

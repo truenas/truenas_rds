@@ -416,10 +416,12 @@ name = "truenas_ad"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "openssl",
  "tempfile",
  "truenas_dns",
  "truenas_krb5",
  "truenas_ldap",
+ "truenas_rds_common",
  "truenas_ros",
  "truenas_testkit",
 ]
@@ -430,8 +432,11 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+ "truenas_gssapi",
  "truenas_mdb",
+ "truenas_rds_common",
  "truenas_ros",
+ "truenas_testkit",
 ]
 
 [[package]]
@@ -448,7 +453,9 @@ dependencies = [
  "truenas_ldap",
  "truenas_mdb",
  "truenas_nss",
+ "truenas_rds_common",
  "truenas_ros",
+ "truenas_testkit",
  "truenas_xdr",
 ]
 
@@ -467,6 +474,7 @@ dependencies = [
  "truenas_krb5",
  "truenas_ldap",
  "truenas_pac",
+ "truenas_rds_common",
  "truenas_testkit",
 ]
 
@@ -493,6 +501,7 @@ dependencies = [
  "truenas_krb5",
  "truenas_ldap",
  "truenas_pac",
+ "truenas_rds_common",
  "truenas_ros",
  "truenas_testkit",
 ]
@@ -528,6 +537,7 @@ dependencies = [
  "truenas_gssapi",
  "truenas_krb5",
  "truenas_ktls",
+ "truenas_rds_common",
  "truenas_ros",
  "truenas_testkit",
 ]
@@ -554,6 +564,15 @@ name = "truenas_pac"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "truenas_rds_common",
+]
+
+[[package]]
+name = "truenas_rds_common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "truenas_ros",
 ]
 
 [[package]]
@@ -569,6 +588,12 @@ dependencies = [
 [[package]]
 name = "truenas_testkit"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "openssl",
+ "tempfile",
+ "truenas_rds_common",
+]
 
 [[package]]
 name = "truenas_xdr"

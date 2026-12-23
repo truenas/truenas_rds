@@ -13,6 +13,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false }
 bitflags = "2.6"
 
 [lints]
@@ -25,3 +26,7 @@ path = "tests/pac.rs"
 [[test]]
 name = "robustness"
 path = "tests/robustness.rs"
+
+[[test]]
+name = "signed"
+path = "tests/signed.rs"

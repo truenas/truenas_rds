@@ -118,12 +118,15 @@ impl Ldap {
 
     /// Run `done` with every value of the attribute `attribute` of `entry`, which a search returned with the
     /// attribute whole or with a part of it. The parts that the entry lacks are asked for from the value
-    /// after the part that it holds, as [`values`](Self::values) asks for them.
+    /// after the part that it holds, as [`values`](Self::values) asks for them. Each of those searches carries
+    /// `controls`, which are to be the controls of the search that gave `entry`, so that every part is given
+    /// in the form that the first was.
     pub fn rest_of_values(
         self,
         lp: &mut Loop,
         entry: Entry,
         attribute: &str,
+        controls: &[Control<'_>],
         done: impl FnOnce(&mut Loop, Result<Vec<Vec<u8>>>) + 'static,
     ) {
         let done: Callback<Vec<Vec<u8>>> = Box::new(done);
@@ -138,6 +141,7 @@ impl Ldap {
                 ldap: self,
                 dn,
                 parts,
+                controls: controls.iter().cloned().map(Control::into_owned).collect(),
                 done,
             }
             .ask(lp),
@@ -158,6 +162,7 @@ impl Ldap {
                 ldap: self,
                 dn: Rc::from(dn),
                 parts,
+                controls: Rc::from([]),
                 done,
             }
             .ask(lp),
@@ -272,6 +277,7 @@ struct Reading {
     ldap: Ldap,
     dn: Rc<str>,
     parts: Parts,
+    controls: Rc<[Control<'static>]>,
     done: Callback<Vec<Vec<u8>>>,
 }
 
@@ -280,6 +286,7 @@ impl Reading {
         let asked = self.parts.asked();
         let attributes = [asked.as_str()];
         let dn = Rc::clone(&self.dn);
+        let controls = Rc::clone(&self.controls);
         let query = Query {
             attributes: &attributes,
             ..Query::new(&dn, Scope::Base, ANY_ENTRY)
@@ -288,7 +295,7 @@ impl Reading {
         ldap.search_with(
             lp,
             &query,
-            &[],
+            &controls,
             Box::new(move |lp, found| self.answered(lp, found)),
         );
     }

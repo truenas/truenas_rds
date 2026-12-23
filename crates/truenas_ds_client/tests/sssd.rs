@@ -13,6 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use truenas_testkit::live::client_certificate;
 
 use truenas_ds_client::sss::{Account, Client, Pam, PamStatus};
 use truenas_ds_client::{Backend, Error, Group, IdKind, Passwd, Sid, Status, UnixId};
@@ -571,45 +572,6 @@ fn certificate_maps(directory: &Slapd) {
     assert_eq!(cache.trusted_cas(DIRECTORY).unwrap(), Some(Vec::new()));
 }
 
-fn client_certificate(name: &str) -> Vec<u8> {
-    use openssl::asn1::{Asn1Integer, Asn1Time};
-    use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
-    use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
-    use openssl::x509::{X509Builder, X509NameBuilder};
-
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-    let mut subject = X509NameBuilder::new().unwrap();
-    subject.append_entry_by_text("CN", name).unwrap();
-    let subject = subject.build();
-    let mut builder = X509Builder::new().unwrap();
-    builder.set_version(2).unwrap();
-    builder
-        .set_serial_number(&Asn1Integer::from_bn(&BigNum::from_u32(7).unwrap()).unwrap())
-        .unwrap();
-    builder.set_issuer_name(&subject).unwrap();
-    builder.set_subject_name(&subject).unwrap();
-    builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    builder
-        .append_extension(KeyUsage::new().digital_signature().build().unwrap())
-        .unwrap();
-    builder
-        .append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
-        .unwrap();
-    builder.sign(&key, MessageDigest::sha256()).unwrap();
-    builder.build().to_der().unwrap()
-}
-
 fn cache_agrees(client: &mut Client, port: u16) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
     use truenas_ds_cache::{Cache, Case, Identity, Page};
@@ -1048,8 +1010,9 @@ fn with_sids(client: &mut Client, pipes: &Path) {
     assert_eq!(client.id_by_sid(&stranger).unwrap(), None);
 
     let attributes = client.user_attributes("ldalice").unwrap().unwrap();
+    let user_sid = user.to_string();
     for pair in [
-        ("objectSIDString", user.as_str()),
+        ("objectSIDString", user_sid.as_str()),
         ("originalDN", "uid=ldalice,dc=ds,dc=test"),
     ] {
         let held = attributes
@@ -1058,7 +1021,7 @@ fn with_sids(client: &mut Client, pipes: &Path) {
         assert!(held, "{pair:?} not in {attributes:?}");
     }
     let attributes = client.group_attributes("ldops").unwrap().unwrap();
-    assert!(attributes.iter().any(|(_, value)| value == ops.as_str()));
+    assert!(attributes.iter().any(|(_, value)| value == &ops.to_string()));
 
     let mut either = truenas_ds_client::Client::connect_at(Backend::Sss, pipes).unwrap();
     let ids = [UnixId::uid(2980001), UnixId::gid(2980600)];

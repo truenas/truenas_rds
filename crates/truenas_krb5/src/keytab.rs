@@ -192,6 +192,48 @@ impl Keytab {
         })
     }
 
+    /// Write the key of each of `principals` for each of `enctypes` at the
+    /// key version `kvno`, keep their entries of the version before it, and
+    /// remove their older ones. Entries of `kvno` that were there are
+    /// replaced. A principal matches an entry by its realm and components,
+    /// whatever name type the entry was written with, and the entries of other
+    /// principals stay. A table that does not exist yet is made.
+    pub fn rotate(
+        &self,
+        principals: &[&str],
+        enctypes: &[EncType],
+        kvno: u32,
+        key: KeySpec<'_>,
+    ) -> Result<()> {
+        let previous = kvno.checked_sub(1);
+        let held: Vec<KeytabEntry> = match self.entries() {
+            Ok(entries) => entries.collect::<Result<_>>()?,
+            Err(err) if err.code() == libc::ENOENT => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        for name in principals {
+            let principal = Principal::parse(name)?;
+            let mut stale: Vec<u32> = held
+                .iter()
+                .filter(|entry| {
+                    entry.principal.realm == principal.realm
+                        && entry.principal.components == principal.components
+                        && Some(entry.vno) != previous
+                })
+                .map(|entry| entry.vno)
+                .collect();
+            stale.sort_unstable();
+            stale.dedup();
+            for vno in stale {
+                self.remove_entry(name, None, Some(vno))?;
+            }
+            for enctype in enctypes {
+                self.add_entry(name, *enctype, kvno, key)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Add an entry for `principal` (parsed with the library's quoting
     /// rules), with the given enctype and key version.
     pub fn add_entry(&self, principal: &str, enctype: EncType, vno: u32, key: KeySpec<'_>) -> Result<()> {
