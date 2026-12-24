@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result, Status};
+use crate::link::TIMEOUT;
 use crate::types::{Group, IdKind, Passwd, Sid, UnixId};
 use crate::{sss, winbind};
 
@@ -40,7 +41,7 @@ enum Source {
         pam: Option<sss::Pam>,
         dir: PathBuf,
         uid: u32,
-        timeout: Option<Option<Duration>>,
+        timeout: Option<Duration>,
     },
 }
 
@@ -71,7 +72,7 @@ impl Client {
                 pam: None,
                 dir: dir.to_owned(),
                 uid,
-                timeout: None,
+                timeout: Some(TIMEOUT),
             },
         };
         Ok(Client { source })
@@ -102,18 +103,22 @@ impl Client {
     }
 
     /// The wait for the daemon to take a request or send a reply, which is
-    /// thirty seconds by default. `None` waits without limit.
+    /// thirty seconds by default. `None` waits without limit. A wait of zero is
+    /// refused, and the handle keeps the wait that it had. For sssd the wait
+    /// also bounds the connection to the PAM responder that the handle opens at
+    /// its first account check, from the connect on.
     pub fn set_timeout(&mut self, wait: Option<Duration>) -> Result<()> {
         match &mut self.source {
             Source::Winbind(client) => client.set_timeout(wait),
             Source::Sss {
                 nss, pam, timeout, ..
             } => {
-                *timeout = Some(wait);
+                nss.set_timeout(wait)?;
                 if let Some(pam) = pam {
                     pam.set_timeout(wait)?;
                 }
-                nss.set_timeout(wait)
+                *timeout = wait;
+                Ok(())
             }
         }
     }
@@ -150,17 +155,16 @@ impl Client {
         }
     }
 
-    /// Every group id of the user `name`, its primary group among them,
-    /// in no order. `None` for a user the daemon has no entry for.
+    /// Every group id of the user `name`, its primary group among them, in no order. `None` for a user the
+    /// daemon has no entry for. A failure to list the groups of a user that the daemon has an entry for is an
+    /// error, which from winbindd is [`Error::Failed`].
     pub fn groups_of(&mut self, name: &str) -> Result<Option<Vec<u32>>> {
         match &mut self.source {
             Source::Winbind(client) => {
                 let Some(user) = client.getpwnam(name)? else {
                     return Ok(None);
                 };
-                let Some(mut gids) = client.getgrouplist(name)? else {
-                    return Ok(None);
-                };
+                let mut gids = client.getgrouplist(name)?.ok_or(Error::Failed)?;
                 if !gids.contains(&user.gid) {
                     gids.push(user.gid);
                 }
@@ -259,13 +263,7 @@ impl Client {
             } => {
                 let pam = match pam {
                     Some(pam) => pam,
-                    None => {
-                        let mut opened = sss::Pam::connect_as(&*dir, *uid)?;
-                        if let Some(wait) = *timeout {
-                            opened.set_timeout(wait)?;
-                        }
-                        pam.insert(opened)
-                    }
+                    None => pam.insert(sss::Pam::open(&*dir, *uid, *timeout)?),
                 };
                 pam.account(user, service).map(Some)
             }

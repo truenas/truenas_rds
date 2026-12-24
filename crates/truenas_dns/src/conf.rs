@@ -3,9 +3,11 @@
 
 use std::fs;
 use std::io;
-use std::net::IpAddr;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::Path;
 use std::time::Duration;
+
+use crate::message::PORT;
 
 /// The system's resolver configuration.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
@@ -13,6 +15,12 @@ pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 const HOSTNAME: &str = "/proc/sys/kernel/hostname";
 
 const NAMESERVER: &str = "nameserver";
+
+const ZONE: char = '%';
+
+const INTERFACES: &str = "/sys/class/net";
+
+const INDEX: &str = "ifindex";
 
 const NDOTS: usize = 1;
 
@@ -25,8 +33,8 @@ const MAX_ATTEMPTS: u32 = 5;
 /// What a `resolv.conf` gives a resolver.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvConf {
-    /// The addresses of the `nameserver` lines, in their order.
-    pub nameservers: Vec<IpAddr>,
+    /// The nameservers of the `nameserver` lines on [`PORT`], in their order, as [`nameservers`] reads them.
+    pub nameservers: Vec<SocketAddr>,
     /// The domains that a host name is asked under in turn. They come from the last `search` or `domain`
     /// line, or else from the host's own name.
     pub search: Vec<String>,
@@ -131,14 +139,37 @@ fn domains<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
-/// The addresses of the `nameserver` lines of `resolv.conf` text, in their order. Other lines, and
-/// addresses that do not parse, are passed over.
-pub fn nameservers(text: &str) -> Vec<IpAddr> {
+/// The nameservers of the `nameserver` lines of `resolv.conf` text on [`PORT`], in their order. An IPv6
+/// address may carry its zone after a `%`, RFC 4007 §11, as the index or the name of one of this host's
+/// interfaces, and the zone becomes the nameserver's scope. Other lines, and addresses and zones that do not
+/// parse, are passed over.
+pub fn nameservers(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             (words.next()? == NAMESERVER).then_some(())?;
-            words.next()?.parse().ok()
+            nameserver(words.next()?)
         })
         .collect()
+}
+
+fn nameserver(word: &str) -> Option<SocketAddr> {
+    let Some((address, zone)) = word.split_once(ZONE) else {
+        return Some(SocketAddr::new(word.parse().ok()?, PORT));
+    };
+    let address: Ipv6Addr = address.parse().ok()?;
+    let scope = if !zone.is_empty() && zone.bytes().all(|byte| byte.is_ascii_digit()) {
+        zone.parse().ok()?
+    } else {
+        interface(zone)?
+    };
+    Some(SocketAddr::V6(SocketAddrV6::new(address, PORT, 0, scope)))
+}
+
+fn interface(name: &str) -> Option<u32> {
+    if name.contains('/') {
+        return None;
+    }
+    let index = fs::read_to_string(Path::new(INTERFACES).join(name).join(INDEX)).ok()?;
+    index.trim().parse().ok()
 }

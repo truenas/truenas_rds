@@ -17,7 +17,9 @@
 //! when a query first needs it and closed after a few idle seconds, and the queries for that nameserver share
 //! it, as RFC 7766 §6.2 asks. On a loop whose client does not pair replies with requests the queries are
 //! pipelined, and each reply goes to the query with its id. Otherwise they go one at a time. A query that a
-//! connection did not answer before it closed is sent once more on a new one.
+//! connection did not answer before it closed is sent once more on a new one. A query whose connect finds
+//! every connection of the loop in use waits for one, and asks the loop's evictor for one each time that it
+//! finds none.
 //!
 //! A host's addresses come from the hosts file first. Otherwise DNS is asked for the AAAA and the A records
 //! of each name of the search list in turn, both at once, until a name exists. IPv6 addresses come first
@@ -30,6 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -46,19 +49,22 @@ use crate::conf::{RESOLV_CONF, ResolvConf};
 use crate::dnssec::Dnssec;
 use crate::error::{Error, Failure, Result};
 use crate::hosts::{HOSTS, Hosts};
-use crate::message::PORT;
 use crate::message::{RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
 use crate::resolution::{Next, Resolution};
 use crate::walk::{Config, Reply, Step, Walk};
 
-pub use truenas_rds_common::event_loop::{Framer, Frames, Loop, frames};
-use truenas_rds_common::event_loop::{later, random, tcp};
+pub use truenas_rds_common::event_loop::{
+    Framer, Frames, Loop, Options, config, frames, new_loop, new_loop_with,
+};
+use truenas_rds_common::event_loop::{later, make_room, random, tcp};
 
 type Callback<T> = Box<dyn FnOnce(&mut Loop, Result<T>)>;
 
 const RETRY: Duration = Duration::from_millis(5);
 
 const IDLE: Duration = Duration::from_secs(5);
+
+const ATTEMPTS: u32 = 2;
 
 const IF_INET6: &str = "/proc/net/if_inet6";
 
@@ -91,23 +97,24 @@ impl Resolver {
         Ok(resolver)
     }
 
-    /// The nameservers, on [`PORT`], search list and options of the `resolv.conf` at `path`, on this host.
-    /// `timeout` sets the stagger, and `attempts` the rounds. A file that names no nameserver makes a
-    /// resolver whose queries fail with [`Error::NoNameservers`].
+    /// The nameservers, on [`PORT`](crate::PORT), search list and options of the `resolv.conf` at `path`, on
+    /// this host.
+    /// `timeout` sets the stagger, and `attempts` the rounds. A query waits until each nameserver has had
+    /// its rounds, which give it the stagger in the first round and twice the wait of the round before in
+    /// each round after. Without `attempts` that is two rounds, as resolv.conf(5) has it, and a query waits
+    /// ten seconds at least. A file that names no nameserver makes a resolver whose queries fail with
+    /// [`Error::NoNameservers`].
     pub fn from_resolv_conf(path: &Path) -> Result<Resolver> {
         let conf = ResolvConf::read(path)?;
-        let servers = conf
-            .nameservers
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, PORT))
-            .collect();
-        let mut resolver = Resolver::new(servers);
+        let mut resolver = Resolver::new(conf.nameservers.clone());
         let settings = Arc::make_mut(&mut resolver.settings);
         settings.config.dnssec.trust_ad = conf.trust_ad;
         settings.config.attempts = conf.attempts;
         if let Some(timeout) = conf.timeout {
             settings.config.stagger = timeout;
         }
+        let rounds = settings.config.time_of_rounds(conf.attempts.unwrap_or(ATTEMPTS));
+        settings.config.timeout = settings.config.timeout.max(rounds);
         settings.rotate = conf.rotate;
         settings.search = conf;
         Ok(resolver)
@@ -233,9 +240,10 @@ impl Resolver {
     }
 
     /// Run `done` with the addresses of the host `host`. An address stands for itself, and the hosts file
-    /// gives the addresses of a name that it holds, in its order. Otherwise DNS is asked for the AAAA and
-    /// the A records of each name of the search list in turn, both at once. The first name that exists ends
-    /// the lookup, with [`Error::NoAnswer`] where it has no address. A host none of whose names exists is
+    /// gives the addresses of a name that it holds, in its order. The loop reads the file again whenever its
+    /// time of change, its size or its inode changes. Otherwise DNS is asked for the AAAA and the A records
+    /// of each name of the search list in turn, both at once. The first name that exists ends the lookup,
+    /// with [`Error::NoAnswer`] where it has no address. A host none of whose names exists is
     /// [`Error::NxDomain`].
     pub fn resolve_name(
         &self,
@@ -515,7 +523,14 @@ struct State {
     waiting: VecDeque<(Query, usize, Over)>,
     retry: Option<TimerId>,
     links: HashMap<SocketAddr, Link>,
-    hosts: Option<(PathBuf, Option<SystemTime>, Rc<Hosts>)>,
+    hosts: Option<(PathBuf, Option<Stamp>, Rc<Hosts>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    inode: u64,
+    size: u64,
+    modified: SystemTime,
 }
 
 struct Link {
@@ -544,17 +559,22 @@ fn budget(lp: &Loop) -> usize {
 }
 
 fn hosts(lp: &mut Loop, path: &Path) -> io::Result<Rc<Hosts>> {
-    let changed = fs::metadata(path)?.modified().ok();
+    let found = fs::metadata(path)?;
+    let stamp = found.modified().ok().map(|modified| Stamp {
+        inode: found.ino(),
+        size: found.len(),
+        modified,
+    });
     let held = state(lp);
     if let Some((read, at, hosts)) = &held.hosts
         && read == path
-        && *at == changed
-        && changed.is_some()
+        && *at == stamp
+        && stamp.is_some()
     {
         return Ok(Rc::clone(hosts));
     }
     let hosts = Rc::new(Hosts::read(path)?);
-    held.hosts = Some((path.to_owned(), changed, Rc::clone(&hosts)));
+    held.hosts = Some((path.to_owned(), stamp, Rc::clone(&hosts)));
     Ok(hosts)
 }
 
@@ -595,6 +615,9 @@ fn admit_waiting(lp: &mut Loop) {
 }
 
 fn drive(lp: &mut Loop, query: &Query) {
+    if query.borrow().done.is_none() {
+        return;
+    }
     loop {
         let (steps, wake) = query.borrow_mut().walk.poll(Instant::now());
         if steps.is_empty() {
@@ -742,9 +765,17 @@ fn ask_tcp(lp: &mut Loop, query: &Query, at: usize) -> io::Result<()> {
     }
     let addr = tcp(server);
     let framer: Framer = Box::new(tcp_frame);
-    let conn = lp.connect(addr, ConnectOpts::default(), framer, move |lp, result| {
+    let made = lp.connect(addr, ConnectOpts::default(), framer, move |lp, result| {
         link_up(lp, server, result)
-    })?;
+    });
+    let conn = match made {
+        Ok(conn) => conn,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            make_room(lp);
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     let link = Link {
         conn,
         up: false,
@@ -820,19 +851,15 @@ fn flush(lp: &mut Loop, server: SocketAddr) {
             let id = query.borrow().walk.id();
             (link.conn, query, at, id)
         };
-        let pdu = {
-            let running = query.borrow();
-            let message = running.walk.query_for(at);
-            let length = u16::try_from(message.len()).unwrap_or(u16::MAX).to_be_bytes();
-            [&length[..], message].concat()
-        };
-        let sent = if match_replies {
-            lp.request(conn, pdu, move |lp, reply| {
-                link_reply(lp, server, conn, id, reply)
-            })
-            .map(|_| ())
-        } else {
-            lp.send(conn, pdu)
+        let framed = tcp_pdu(query.borrow().walk.query_for(at));
+        let sent = match framed {
+            Ok(pdu) if match_replies => lp
+                .request(conn, pdu, move |lp, reply| {
+                    link_reply(lp, server, conn, id, reply)
+                })
+                .map(|_| ()),
+            Ok(pdu) => lp.send(conn, pdu),
+            Err(error) => Err(io::Error::new(ErrorKind::InvalidInput, error)),
         };
         match sent {
             Ok(()) => {
@@ -991,7 +1018,7 @@ fn fail_tcp(lp: &mut Loop, query: &Query, at: usize, err: io::Error) {
         .borrow_mut()
         .walk
         .on_failure(at, true, Failure::Io(err), Instant::now());
-    drive(lp, query);
+    later(lp, |lp, query: Query| drive(lp, &query), Rc::clone(query));
 }
 
 pub(crate) fn tcp_frame(buf: &[u8]) -> Framing {
@@ -1006,6 +1033,12 @@ pub(crate) fn tcp_frame(buf: &[u8]) -> Framing {
             },
         },
     }
+}
+
+pub(crate) fn tcp_pdu(message: &[u8]) -> Result<Vec<u8>> {
+    let length =
+        u16::try_from(message.len()).map_err(|_| Error::Name("a message of more than 65535 bytes"))?;
+    Ok([&length.to_be_bytes()[..], message].concat())
 }
 
 fn finish(lp: &mut Loop, query: &Query, outcome: Result<Reply>) {
@@ -1061,6 +1094,17 @@ fn global_ipv6(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::sync::mpsc;
+
+    use truenas_testkit::event_loop::{new_loop, turn_until, turn_until_with};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    const STAGGER: Duration = Duration::from_secs(5);
+
+    type Outcome = Rc<RefCell<Option<Result<Reply>>>>;
+
     #[test]
     fn a_global_ipv6_address() {
         let loopback = "00000000000000000000000000000001 01 80 10 80       lo\n";
@@ -1095,5 +1139,131 @@ mod tests {
             [v6.clone(), v4.clone()].concat()
         );
         assert_eq!(ordered(v6.clone(), v4.clone(), false), [v4, v6].concat());
+    }
+
+    fn stale_link(lp: &mut Loop) -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = listener.local_addr().unwrap();
+        let up: Rc<RefCell<Option<ConnId>>> = Rc::default();
+        let seen = Rc::clone(&up);
+        let framer: Framer = Box::new(tcp_frame);
+        lp.connect(tcp(server), ConnectOpts::default(), framer, move |_, result| {
+            *seen.borrow_mut() = result.ok();
+        })
+        .unwrap();
+        turn_until(lp, LIMIT, || up.borrow().is_some());
+        let conn = up.borrow().unwrap();
+        lp.close_now(conn);
+        turn_until_with(lp, LIMIT, |lp| !lp.is_open(conn));
+        state(lp).links.insert(
+            server,
+            Link {
+                conn,
+                up: true,
+                in_flight: HashMap::new(),
+                pending: VecDeque::new(),
+                idle: None,
+            },
+        );
+        (listener, server)
+    }
+
+    fn asked_a_stagger_ago(servers: Vec<SocketAddr>) -> (Query, Outcome, Vec<u8>) {
+        let mut config = Config::new(servers);
+        config.stagger = STAGGER;
+        config.timeout = LIMIT;
+        let begun = Instant::now().checked_sub(STAGGER).unwrap();
+        let mut walk = Walk::new(0x1234, "dc.example.test", TYPE_A, &config, begun).unwrap();
+        walk.poll(begun);
+        let query = walk.query().to_vec();
+        // The query's id, QR and TC, QDCOUNT 1 and no records, then its question without its OPT record.
+        let truncated = [
+            &query[..2],
+            &[0x82, 0x00, 0, 1, 0, 0, 0, 0, 0, 0],
+            &query[12..query.len() - 11],
+        ]
+        .concat();
+        let outcome: Outcome = Rc::default();
+        let put = Rc::clone(&outcome);
+        let need = walk.servers().len();
+        let running: Query = Rc::new(RefCell::new(Running {
+            walk,
+            admitted: true,
+            reserved: 0,
+            sockets: vec![None; need],
+            links: Vec::new(),
+            retried: false,
+            timer: None,
+            done: Some(Box::new(move |_, result| *put.borrow_mut() = Some(result))),
+        }));
+        (running, outcome, truncated)
+    }
+
+    /// RFC 7766 §5, under which a truncated reply is asked again over TCP, and the passage of `walk` that a
+    /// walk fails once every nameserver has failed.
+    #[test]
+    fn a_walk_that_ends_among_its_steps_runs_no_more_of_them() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let (_held, first) = stale_link(&mut lp);
+        let second: SocketAddr = "[fe80::1]:53".parse().unwrap();
+        let (running, outcome, truncated) = asked_a_stagger_ago(vec![first, second]);
+        on_datagram(&mut lp, &running, 0, Ok(truncated));
+        match outcome.take() {
+            Some(Err(Error::NoNameservers { errors })) => {
+                let failed: Vec<(SocketAddr, bool)> =
+                    errors.iter().map(|error| (error.server, error.tcp)).collect();
+                assert_eq!(failed, [(first, true), (second, false)]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// RFC 7766 §5, under which a truncated reply is asked again over TCP, and the passage of `walk` that a
+    /// nameserver that fails gives way to the next at once.
+    #[test]
+    fn a_send_that_fails_among_its_steps_asks_the_next_nameserver_once() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let (_held, first) = stale_link(&mut lp);
+        let second: SocketAddr = "[fe80::1]:53".parse().unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let third = socket.local_addr().unwrap();
+        let (count, asked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut queries = 0;
+            let mut buffer = [0; 512];
+            while let Ok((size, from)) = socket.recv_from(&mut buffer) {
+                if size == 1 {
+                    let _ = count.send(queries);
+                    return;
+                }
+                queries += 1;
+                let query = &buffer[..size];
+                // The query's id, QR, RD and RA, QDCOUNT 1, ANCOUNT 1 and no other records, then its question
+                // without its OPT record, and the answer's pointer to the question, TYPE A, CLASS IN, a TTL
+                // of 60, RDLENGTH 4 and 192.0.2.3.
+                let reply = [
+                    &query[..2],
+                    &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0],
+                    &query[12..size - 11],
+                    &[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 3],
+                ]
+                .concat();
+                let _ = socket.send_to(&reply, from);
+            }
+        });
+        let (running, outcome, truncated) = asked_a_stagger_ago(vec![first, second, third]);
+        on_datagram(&mut lp, &running, 0, Ok(truncated));
+        turn_until(&mut lp, LIMIT, || outcome.borrow().is_some());
+        match outcome.take() {
+            Some(Ok(reply)) => assert_eq!((reply.server, reply.tcp), (third, false)),
+            other => panic!("{other:?}"),
+        }
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        probe.send_to(&[0], third).unwrap();
+        assert_eq!(asked.recv_timeout(LIMIT).unwrap(), 1);
     }
 }

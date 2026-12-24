@@ -6,6 +6,11 @@
 //! A name is printable ASCII labels joined by dots. A label that holds a
 //! dot or any other byte is refused, both in a query and in a reply, so a
 //! name read back means what its text says.
+//!
+//! The mailbox of an SOA record is the one name whose labels may hold any byte, since RFC 1035 §8 puts the
+//! local part of an address, dots and all, in its first label. Its text writes a dot or a backslash within a
+//! label after a backslash and any other byte that is not printable ASCII as a backslash and three decimal
+//! digits, as RFC 1035 §5.1 does. An SOA record is encoded from the same text.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -169,7 +174,9 @@ pub struct Srv {
 pub struct Soa {
     /// The zone's primary nameserver, which takes its updates, RFC 2136 §4.
     pub mname: String,
-    /// The mailbox of the zone's owner, as a name.
+    /// The mailbox of the zone's owner, as a name whose first label is the local part of the address, RFC
+    /// 1035 §8. A dot or a backslash within a label is written after a backslash and any other byte that is
+    /// not printable ASCII as a backslash and three decimal digits, RFC 1035 §5.1.
     pub rname: String,
     /// The zone's version.
     pub serial: u32,
@@ -270,7 +277,7 @@ pub(crate) fn encode_data(out: &mut Vec<u8>, data: &Data) -> Result<()> {
         }
         Data::Soa(soa) => {
             encode_name(out, &soa.mname)?;
-            encode_name(out, &soa.rname)?;
+            encode_mailbox(out, &soa.rname)?;
             for value in [soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum] {
                 out.extend_from_slice(&value.to_be_bytes());
             }
@@ -342,18 +349,70 @@ pub(crate) fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
     }
     let start = out.len();
     for label in name.split('.') {
-        if label.is_empty() {
-            return Err(Error::Name("an empty label"));
-        }
-        if label.len() > MAX_LABEL {
-            return Err(Error::Name("a label of more than 63 bytes"));
-        }
+        put_label(out, label.as_bytes())?;
         if !label.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(Error::Name("a label that is not printable ASCII"));
         }
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
     }
+    end_name(out, start)
+}
+
+fn encode_mailbox(out: &mut Vec<u8>, name: &str) -> Result<()> {
+    let mut labels = Vec::new();
+    let mut label = Vec::new();
+    let mut bytes = name.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'.' => labels.push(std::mem::take(&mut label)),
+            b'\\' => label.push(unescape(&mut bytes)?),
+            byte if byte.is_ascii_graphic() => label.push(byte),
+            _ => return Err(Error::Name("a label that is not printable ASCII")),
+        }
+    }
+    if !label.is_empty() || labels.is_empty() {
+        labels.push(label);
+    }
+    if matches!(&labels[..], [only] if only.is_empty()) {
+        return Err(Error::Name("an empty name"));
+    }
+    let start = out.len();
+    for label in &labels {
+        put_label(out, label)?;
+    }
+    end_name(out, start)
+}
+
+fn unescape(bytes: &mut impl Iterator<Item = u8>) -> Result<u8> {
+    match bytes.next() {
+        Some(digit) if digit.is_ascii_digit() => {
+            let mut value = u32::from(digit - b'0');
+            for _ in 0..2 {
+                let digit = bytes
+                    .next()
+                    .filter(u8::is_ascii_digit)
+                    .ok_or(Error::Name("an escape of fewer than three digits"))?;
+                value = value * 10 + u32::from(digit - b'0');
+            }
+            u8::try_from(value).map_err(|_| Error::Name("an escape of more than 255"))
+        }
+        Some(quoted) if quoted.is_ascii_graphic() => Ok(quoted),
+        _ => Err(Error::Name("a backslash that quotes nothing")),
+    }
+}
+
+fn put_label(out: &mut Vec<u8>, label: &[u8]) -> Result<()> {
+    if label.is_empty() {
+        return Err(Error::Name("an empty label"));
+    }
+    if label.len() > MAX_LABEL {
+        return Err(Error::Name("a label of more than 63 bytes"));
+    }
+    out.push(label.len() as u8);
+    out.extend_from_slice(label);
+    Ok(())
+}
+
+fn end_name(out: &mut Vec<u8>, start: usize) -> Result<()> {
     out.push(0);
     if out.len() - start > MAX_NAME {
         return Err(Error::Name(LONG_NAME));
@@ -362,6 +421,36 @@ pub(crate) fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<()> {
 }
 
 pub(crate) fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize)> {
+    read_labels(bytes, start, |label, name| {
+        if !label.iter().all(|byte| byte.is_ascii_graphic() && *byte != b'.') {
+            return Err(Error::Malformed("a label not of printable ASCII"));
+        }
+        name.extend(label.iter().map(|byte| char::from(*byte)));
+        Ok(())
+    })
+}
+
+fn read_mailbox(bytes: &[u8], start: usize) -> Result<(String, usize)> {
+    read_labels(bytes, start, |label, name| {
+        for &byte in label {
+            match byte {
+                b'.' | b'\\' => {
+                    name.push('\\');
+                    name.push(char::from(byte));
+                }
+                byte if byte.is_ascii_graphic() => name.push(char::from(byte)),
+                byte => name.push_str(&format!("\\{byte:03}")),
+            }
+        }
+        Ok(())
+    })
+}
+
+fn read_labels(
+    bytes: &[u8],
+    start: usize,
+    mut put: impl FnMut(&[u8], &mut String) -> Result<()>,
+) -> Result<(String, usize)> {
     let mut name = String::new();
     let mut length = 0;
     let mut at = start;
@@ -380,18 +469,14 @@ pub(crate) fn read_name(bytes: &[u8], start: usize) -> Result<(String, usize)> {
                 let label = bytes
                     .get(at + 1..at + 1 + size)
                     .ok_or(Error::Malformed("a label cut short"))?;
-                let printable = label.iter().all(|byte| byte.is_ascii_graphic() && *byte != b'.');
-                if !printable {
-                    return Err(Error::Malformed("a label not of printable ASCII"));
+                if !name.is_empty() {
+                    name.push('.');
                 }
+                put(label, &mut name)?;
                 length += 1 + size;
                 if length > MAX_NAME {
                     return Err(Error::Malformed(LONG_NAME));
                 }
-                if !name.is_empty() {
-                    name.push('.');
-                }
-                name.extend(label.iter().map(|byte| char::from(*byte)));
                 at += 1 + size;
             }
             POINTER => {
@@ -471,7 +556,7 @@ impl<'a> Reader<'a> {
             TYPE_PTR => Data::Ptr(name_in_data(start)?),
             TYPE_SOA => {
                 let (mname, after) = read_name(self.bytes, start)?;
-                let (rname, after) = read_name(self.bytes, after)?;
+                let (rname, after) = read_mailbox(self.bytes, after)?;
                 let fields = self
                     .bytes
                     .get(after..end)

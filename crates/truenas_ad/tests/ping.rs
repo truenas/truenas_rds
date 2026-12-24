@@ -332,10 +332,15 @@ fn the_value_in_a_reply() {
     ));
 }
 
+/// [MS-ADTS] 6.3.1.9 and RFC 4511 §4.5.2: a reply that holds a changed byte of Sbz, of its flags, of the
+/// domain's GUID, of NtVersion or of a token still decodes, whatever the byte, and those are 30 bytes. A
+/// datagram whose `netlogon` value holds a changed byte still gives the value.
 #[test]
 fn nothing_panics() {
     let reply = netlogon_bytes(&[]);
     let message = datagram(3, Some(&reply), SUCCESS, true);
+    let values = [0x00, 0x3f, 0x40, 0xc0, 0xff];
+    let mut decoded = (0usize, 0usize);
     for (bytes, asked) in [
         (&reply, NT_VERSION_5EX),
         (
@@ -347,15 +352,22 @@ fn nothing_panics() {
             let _ = Netlogon::decode(&bytes[..end], asked);
         }
         for at in 0..bytes.len() {
-            for value in [0x00, 0x3f, 0x40, 0xc0, 0xff] {
+            for value in values {
                 let mut changed = bytes.clone();
                 changed[at] = value;
-                let _ = Netlogon::decode(&changed, asked);
+                decoded.0 += usize::from(Netlogon::decode(&changed, asked).is_ok());
             }
         }
     }
     for end in 0..message.len() {
         let _ = ping::netlogon(&message[..end], 3);
+    }
+    for at in 0..message.len() {
+        for value in values {
+            let mut changed = message.clone();
+            changed[at] = value;
+            decoded.1 += usize::from(matches!(ping::netlogon(&changed, 3), Ok(Some(_))));
+        }
     }
     let mut state = SEED;
     for _ in 0..ROUNDS {
@@ -366,7 +378,13 @@ fn nothing_panics() {
             bytes[at] = random.to_be_bytes()[0];
         }
         if let Ok(Some(value)) = ping::netlogon(&bytes, 3) {
-            let _ = Netlogon::decode(&value, NT_VERSION_5EX);
+            decoded.1 += 1;
+            decoded.0 += usize::from(Netlogon::decode(&value, NT_VERSION_5EX).is_ok());
         }
     }
+    let floor = (30 * values.len(), reply.len() * values.len());
+    assert!(
+        decoded.0 >= floor.0 && decoded.1 >= floor.1,
+        "{decoded:?} decoded, fewer than {floor:?}"
+    );
 }

@@ -17,9 +17,11 @@ libc = "0.2.155"
 bitflags = "2.6"
 
 [dev-dependencies]
+# The certificates of the PKINIT and KDC proxy checks, and the proxy's TLS.
+openssl = "0.10"
 tempfile = "3"
 # Names each step of the live suites in the log.
-truenas_testkit = { path = "../truenas_testkit" }
+truenas_testkit = { path = "../truenas_testkit", features = ["tls"] }
 
 [lints]
 workspace = true

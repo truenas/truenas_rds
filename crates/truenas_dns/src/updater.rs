@@ -5,34 +5,39 @@
 //! GSS-TSIG of RFC 3645.
 //!
 //! The update holds one TCP connection to the server for its whole exchange. It sets up a GSS-API context
-//! under Kerberos with the principal `DNS/<server>`, carrying each token in a TKEY query of RFC 2930 under a key name of
-//! its own, then sends the update signed with the context's MIC as the TSIG of RFC 8945, and verifies the
-//! answer's TSIG over the request's MAC. A context step runs on the loop's pool, since it may ask the KDC.
-//! The context asks for mutual authentication, integrity and replay detection.
+//! under Kerberos with the principal `DNS/<server>`, carrying each token in a TKEY query of RFC 2930 under a
+//! key name of its own, then sends the update signed with the context's MIC as the TSIG of RFC 8945, and
+//! verifies the answer's TSIG over the request's MAC. A context step runs on the loop's pool, since it may
+//! ask the KDC. The context asks for mutual authentication, integrity and replay detection.
 //!
 //! A server's last TKEY answer must be signed where the client finished its side first, RFC 3645 §3.1.3.1,
 //! and it is verified wherever it is signed. An answer is held to RFC 8945 §5.4. It must carry a TSIG under
 //! the same key and algorithm, whose MIC verifies and whose time lies within its fudge of the clock. An
 //! unsigned answer that reports an error gives the server's response code. The update's callback never runs
 //! before the call that started it returns.
+//!
+//! An update connects through `truenas_rds_common`'s `dial`, so one whose connect finds every connection of
+//! the loop in use waits for one within its time, behind the dials of the loop that came before it. A message
+//! longer than the two bytes of its length can count, RFC 1035 §4.2.2, is refused before it is sent.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use truenas_gssapi::{Context, ContextFlags, Initiator, InitiatorCred, Name, Oid, Step};
 use truenas_ros::net::client::{JoinError, Message, TimerId};
-use truenas_ros::net::{CloseReason, ConnId, ConnectOpts};
+use truenas_ros::net::{CloseReason, ConnId};
 
-use crate::client::{Framer, Loop, tcp_frame};
+use crate::client::{Framer, Loop, tcp_frame, tcp_pdu};
 use crate::error::{Error, Result};
 use crate::message::{self, RCODE_NOERROR};
 use crate::update::{
     self, Change, FUDGE, GSS_TSIG, OPCODE_UPDATE, Prerequisite, Signed, TKEY_MODE_GSSAPI, TYPE_TKEY, Tkey,
     Tsig,
 };
-use truenas_rds_common::event_loop::{later, random, tcp};
+use truenas_rds_common::event_loop::{self, Dial, Dialing, later, random, tcp};
 
 const KEY_LIFETIME: u32 = 86_400;
 
@@ -40,7 +45,7 @@ const KEY_LIFETIME: u32 = 86_400;
 pub struct Update {
     /// The server's address, port included.
     pub server: SocketAddr,
-    /// The server's host name, which names its GSS-API service as `DNS@<name>`.
+    /// The server's host name, which names its Kerberos service as the principal `DNS/<name>`.
     pub server_name: String,
     /// The zone to update.
     pub zone: String,
@@ -83,6 +88,7 @@ struct Exchange {
     last_signed: Option<Signed>,
     waiting: Option<(u16, Then)>,
     timer: Option<TimerId>,
+    dialing: Option<Dialing>,
     done: Option<Done>,
 }
 
@@ -112,6 +118,7 @@ pub fn update(lp: &mut Loop, request: Update, done: impl FnOnce(&mut Loop, Resul
         last_signed: None,
         waiting: None,
         timer: None,
+        dialing: None,
         done: Some(Box::new(done)),
     }));
     let started = start(lp, &exchange, server, &server_name, credential);
@@ -152,20 +159,30 @@ fn start(
         held.key_name = key;
         held.initiator = Some(initiator);
     }
-    let addr = tcp(server);
-    let framer: Framer = Box::new(tcp_frame);
-    let up = Rc::clone(exchange);
-    let conn = lp.connect(
-        addr,
-        ConnectOpts::default(),
-        framer,
-        move |lp, result| match result {
-            Ok(conn) => connected(lp, &up, conn),
-            Err(errno) => finish(lp, &up, Err(Error::Io(errno.into()))),
-        },
-    )?;
-    exchange.borrow_mut().conn = Some(conn);
+    dial(lp, exchange, server);
     Ok(())
+}
+
+fn dial(lp: &mut Loop, exchange: &Shared, server: SocketAddr) {
+    let request = Dial {
+        addresses: VecDeque::from([tcp(server)]),
+        ..Dial::default()
+    };
+    let (made, up) = (Rc::clone(exchange), Rc::clone(exchange));
+    let dialing = event_loop::dial(
+        lp,
+        request,
+        || -> Framer { Box::new(tcp_frame) },
+        move |_, conn| made.borrow_mut().conn = Some(conn),
+        move |lp, result| {
+            up.borrow_mut().dialing = None;
+            match result {
+                Ok((conn, _)) => connected(lp, &up, conn),
+                Err(error) => finish(lp, &up, Err(Error::Io(error))),
+            }
+        },
+    );
+    exchange.borrow_mut().dialing = Some(dialing);
 }
 
 fn connected(lp: &mut Loop, exchange: &Shared, conn: ConnId) {
@@ -408,8 +425,10 @@ fn send(lp: &mut Loop, exchange: &Shared, id: u16, message: Vec<u8>, then: Then)
     let Some(conn) = exchange.borrow().conn else {
         return;
     };
-    let length = u16::try_from(message.len()).unwrap_or(u16::MAX).to_be_bytes();
-    let pdu = [&length[..], &message].concat();
+    let pdu = match tcp_pdu(&message) {
+        Ok(pdu) => pdu,
+        Err(error) => return finish(lp, exchange, Err(error)),
+    };
     let sent = if lp.config().match_replies {
         let at = Rc::clone(exchange);
         lp.request(
@@ -453,16 +472,24 @@ fn closed(lp: &mut Loop, exchange: &Shared, reason: CloseReason) {
 }
 
 fn finish(lp: &mut Loop, exchange: &Shared, outcome: Result<()>) {
-    let (done, timer, conn) = {
+    let (done, timer, dialing, conn) = {
         let mut held = exchange.borrow_mut();
         held.waiting = None;
-        (held.done.take(), held.timer.take(), held.conn.take())
+        (
+            held.done.take(),
+            held.timer.take(),
+            held.dialing.take(),
+            held.conn.take(),
+        )
     };
     let Some(done) = done else {
         return;
     };
     if let Some(timer) = timer {
         lp.cancel_timer(timer);
+    }
+    if let Some(dialing) = dialing {
+        dialing.abandon(lp);
     }
     if let Some(conn) = conn {
         lp.close_now(conn);
@@ -474,4 +501,148 @@ fn seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use truenas_testkit::event_loop::{held_loop, new_loop, turn_for, turn_until, turn_until_with};
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+    const TURN: Duration = Duration::from_millis(20);
+
+    type Outcome = Rc<RefCell<Option<Result<()>>>>;
+
+    fn exchange() -> (Shared, Outcome) {
+        let outcome: Outcome = Rc::default();
+        let put = Rc::clone(&outcome);
+        let exchange = Rc::new(RefCell::new(Exchange {
+            conn: None,
+            key_name: String::new(),
+            zone: String::new(),
+            prerequisites: Vec::new(),
+            changes: Vec::new(),
+            initiator: None,
+            owed: None,
+            context: None,
+            last_signed: None,
+            waiting: None,
+            timer: None,
+            dialing: None,
+            done: Some(Box::new(move |_, result| *put.borrow_mut() = Some(result))),
+        }));
+        (exchange, outcome)
+    }
+
+    /// RFC 1035 §4.2.2, whose two-byte length goes before a message over TCP.
+    #[test]
+    fn a_message_longer_than_its_length_can_count_is_not_sent() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (exchange, outcome) = exchange();
+        dial(&mut lp, &exchange, listener.local_addr().unwrap());
+        let conn = exchange.borrow().conn.unwrap();
+        let mut accepted = None;
+        turn_until_with(&mut lp, LIMIT, |lp| {
+            accepted = accepted.take().or_else(|| listener.accept().ok());
+            accepted.is_some() && lp.is_open(conn)
+        });
+        let (mut stream, _) = accepted.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut first = vec![0; 2 + usize::from(u16::MAX)];
+            let first = stream.read_exact(&mut first).map(|()| first);
+            let _ = sent.send(first.unwrap_or_default());
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            let _ = sent.send(rest);
+        });
+        let longest = vec![0x5a; usize::from(u16::MAX)];
+        send(&mut lp, &exchange, 1, longest.clone(), Box::new(|_, _| {}));
+        let mut first = None;
+        turn_until(&mut lp, LIMIT, || {
+            first = received.try_recv().ok();
+            first.is_some()
+        });
+        assert_eq!(first.unwrap(), [&[0xff, 0xff][..], &longest].concat());
+        let longer = vec![0x5a; usize::from(u16::MAX) + 1];
+        send(&mut lp, &exchange, 2, longer, Box::new(|_, _| {}));
+        assert!(matches!(
+            outcome.take(),
+            Some(Err(Error::Name("a message of more than 65535 bytes")))
+        ));
+        let mut rest = None;
+        turn_until(&mut lp, LIMIT, || {
+            rest = received.try_recv().ok();
+            rest.is_some()
+        });
+        assert_eq!(rest.unwrap(), []);
+    }
+
+    /// The passage of `updater` that an update whose connect finds every connection of the loop in use waits
+    /// for one.
+    #[test]
+    fn a_connect_waits_for_a_connection_of_the_loop() {
+        let Some((mut lp, held, _holder)) = held_loop() else {
+            return;
+        };
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let (exchange, outcome) = exchange();
+        dial(&mut lp, &exchange, server.local_addr().unwrap());
+        turn_for(&mut lp, TURN * 10);
+        assert!(exchange.borrow().conn.is_none());
+        assert!(server.accept().is_err());
+        lp.close_now(held);
+        let mut accepted = None;
+        turn_until(&mut lp, LIMIT, || {
+            accepted = server.accept().ok();
+            accepted.is_some()
+        });
+        assert!(exchange.borrow().conn.is_some());
+        assert!(outcome.borrow().is_none());
+    }
+
+    /// The passage of `updater` that an update whose connect finds every connection of the loop in use waits
+    /// for one within its time.
+    #[test]
+    fn an_update_that_finds_no_connection_ends_at_its_time() {
+        let Some((mut lp, held, _holder)) = held_loop() else {
+            return;
+        };
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let time = TURN * 10;
+        let request = Update {
+            server: server.local_addr().unwrap(),
+            server_name: "dns.example.test".to_owned(),
+            zone: "example.test".to_owned(),
+            prerequisites: Vec::new(),
+            changes: Vec::new(),
+            credential: None,
+            timeout: time,
+        };
+        let outcome: Outcome = Rc::default();
+        let put = Rc::clone(&outcome);
+        let begun = Instant::now();
+        update(&mut lp, request, move |_, result| {
+            *put.borrow_mut() = Some(result)
+        });
+        turn_until(&mut lp, LIMIT, || outcome.borrow().is_some());
+        assert!(begun.elapsed() >= time, "{:?}", begun.elapsed());
+        assert!(matches!(outcome.take(), Some(Err(Error::Timeout { .. }))));
+        lp.close_now(held);
+        turn_for(&mut lp, TURN * 10);
+        assert!(server.accept().is_err());
+    }
 }

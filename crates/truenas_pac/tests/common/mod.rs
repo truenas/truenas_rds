@@ -115,6 +115,11 @@ impl Ndr {
         self.body.extend(value.to_le_bytes());
     }
 
+    pub fn u64(&mut self, value: u64) {
+        self.align(8);
+        self.body.extend(value.to_le_bytes());
+    }
+
     pub fn bytes(&mut self, bytes: &[u8]) {
         self.body.extend(bytes);
     }
@@ -145,6 +150,46 @@ impl Ndr {
         }
     }
 
+    /// [MS-DTYP] 2.3.10.
+    pub fn string_header(&mut self, value: Option<&str>) {
+        let length = value.map_or(0, |value| 2 * value.encode_utf16().count()) as u16;
+        self.u16(length);
+        self.u16(length);
+        self.pointer(value.is_some());
+    }
+
+    /// [MS-ADTS] 2.2.18.1.
+    pub fn terminated(&mut self, value: &str) {
+        let units: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        self.u32(units.len() as u32);
+        self.u32(0);
+        self.u32(units.len() as u32);
+        for unit in units {
+            self.u16(unit);
+        }
+    }
+
+    /// [MS-PAC] 2.2.2.
+    pub fn memberships(&mut self, groups: &[(u32, u32)]) {
+        self.u32(groups.len() as u32);
+        for (rid, attributes) in groups {
+            self.u32(*rid);
+            self.u32(*attributes);
+        }
+    }
+
+    /// [MS-PAC] 2.2.1.
+    pub fn extra_sids(&mut self, extra: &[(Option<Vec<u8>>, u32)]) {
+        self.u32(extra.len() as u32);
+        for (sid, attributes) in extra {
+            self.pointer(sid.is_some());
+            self.u32(*attributes);
+        }
+        for sid in extra.iter().filter_map(|(sid, _)| sid.as_ref()) {
+            self.rpc_sid(sid);
+        }
+    }
+
     /// [MS-RPCE] 2.2.6.1 and 2.2.6.2.
     pub fn serialized(mut self) -> Vec<u8> {
         self.align(8);
@@ -158,6 +203,8 @@ impl Ndr {
 
 #[derive(Clone, Default)]
 pub struct Logon {
+    pub logoff: u64,
+    pub kick_off: u64,
     pub effective_name: Option<String>,
     pub user_id: u32,
     pub primary_group_id: u32,
@@ -174,20 +221,20 @@ pub struct Logon {
 /// [MS-PAC] 2.5.
 pub fn logon(logon: &Logon) -> Vec<u8> {
     let mut n = Ndr::default();
-    let string = |n: &mut Ndr, value: &Option<String>| {
-        let length = value.as_ref().map_or(0, |value| 2 * value.encode_utf16().count()) as u16;
-        n.u16(length);
-        n.u16(length);
-        n.pointer(value.is_some());
-    };
     n.pointer(true);
-    // LogonTime to PasswordMustChange, six FILETIMEs.
-    for _ in 0..12 {
+    // LogonTime, LogoffTime and KickOffTime, then PasswordLastSet, PasswordCanChange and PasswordMustChange.
+    n.u32(0);
+    n.u32(0);
+    for time in [logon.logoff, logon.kick_off] {
+        n.u32(time as u32);
+        n.u32((time >> 32) as u32);
+    }
+    for _ in 0..6 {
         n.u32(0);
     }
-    string(&mut n, &logon.effective_name);
+    n.string_header(logon.effective_name.as_deref());
     for _ in 0..5 {
-        string(&mut n, &None);
+        n.string_header(None);
     }
     n.u16(0);
     n.u16(0);
@@ -198,8 +245,8 @@ pub fn logon(logon: &Logon) -> Vec<u8> {
     n.pointer(logon.groups.is_some());
     n.u32(logon.user_flags);
     n.bytes(&[0; 16]);
-    string(&mut n, &None);
-    string(&mut n, &logon.logon_domain_name);
+    n.string_header(None);
+    n.string_header(logon.logon_domain_name.as_deref());
     n.pointer(logon.domain.is_some());
     // Reserved1, UserAccountControl, SubAuthStatus, LastSuccessfulILogon, LastFailedILogon,
     // FailedILogonCount and Reserved3.
@@ -218,11 +265,7 @@ pub fn logon(logon: &Logon) -> Vec<u8> {
         n.text(name);
     }
     if logon.groups.is_some() {
-        n.u32(groups.len() as u32);
-        for (rid, attributes) in groups {
-            n.u32(*rid);
-            n.u32(*attributes);
-        }
+        n.memberships(groups);
     }
     if let Some(name) = &logon.logon_domain_name {
         n.text(name);
@@ -231,24 +274,268 @@ pub fn logon(logon: &Logon) -> Vec<u8> {
         n.rpc_sid(domain);
     }
     if logon.extra.is_some() {
-        n.u32(extra.len() as u32);
-        for (sid, attributes) in extra {
-            n.pointer(sid.is_some());
-            n.u32(*attributes);
-        }
-        for sid in extra.iter().filter_map(|(sid, _)| sid.as_ref()) {
-            n.rpc_sid(sid);
-        }
+        n.extra_sids(extra);
     }
     if let Some(domain) = &logon.resource_domain {
         n.rpc_sid(domain);
     }
     if logon.resources.is_some() {
-        n.u32(resources.len() as u32);
-        for (rid, attributes) in resources {
-            n.u32(*rid);
-            n.u32(*attributes);
+        n.memberships(resources);
+    }
+    n.serialized()
+}
+
+/// [MS-PAC] 2.9.
+pub fn delegation(target: Option<&str>, count: u32, transited: Option<&[&str]>) -> Vec<u8> {
+    let mut n = Ndr::default();
+    n.pointer(true);
+    n.string_header(target);
+    n.u32(count);
+    n.pointer(transited.is_some());
+    if let Some(target) = target {
+        n.text(target);
+    }
+    if let Some(transited) = transited {
+        n.u32(transited.len() as u32);
+        for service in transited {
+            n.string_header(Some(service));
+        }
+        for service in transited {
+            n.text(service);
         }
     }
     n.serialized()
+}
+
+pub type DomainGroups = Vec<(Option<Vec<u8>>, Vec<(u32, u32)>)>;
+
+#[derive(Clone, Default)]
+pub struct Device {
+    pub user_id: u32,
+    pub primary_group_id: u32,
+    pub domain: Option<Vec<u8>>,
+    pub groups: Option<Vec<(u32, u32)>>,
+    pub extra: Option<Vec<(Option<Vec<u8>>, u32)>>,
+    pub domain_groups: Option<DomainGroups>,
+}
+
+/// [MS-PAC] 2.12.
+pub fn device(device: &Device) -> Vec<u8> {
+    let mut n = Ndr::default();
+    n.pointer(true);
+    n.u32(device.user_id);
+    n.u32(device.primary_group_id);
+    n.pointer(device.domain.is_some());
+    let groups = device.groups.as_deref().unwrap_or_default();
+    n.u32(groups.len() as u32);
+    n.pointer(device.groups.is_some());
+    let extra = device.extra.as_deref().unwrap_or_default();
+    n.u32(extra.len() as u32);
+    n.pointer(device.extra.is_some());
+    let domain_groups = device.domain_groups.as_deref().unwrap_or_default();
+    n.u32(domain_groups.len() as u32);
+    n.pointer(device.domain_groups.is_some());
+    if let Some(domain) = &device.domain {
+        n.rpc_sid(domain);
+    }
+    if device.groups.is_some() {
+        n.memberships(groups);
+    }
+    if device.extra.is_some() {
+        n.extra_sids(extra);
+    }
+    if device.domain_groups.is_some() {
+        n.u32(domain_groups.len() as u32);
+        for (domain, groups) in domain_groups {
+            n.pointer(domain.is_some());
+            n.u32(groups.len() as u32);
+            n.pointer(true);
+        }
+        for (domain, groups) in domain_groups {
+            if let Some(domain) = domain {
+                n.rpc_sid(domain);
+            }
+            n.memberships(groups);
+        }
+    }
+    n.serialized()
+}
+
+/// [MS-ADTS] 2.2.18.2 and 2.2.18.5.
+pub enum Values<'a> {
+    Int64(Vec<i64>),
+    Uint64(Vec<u64>),
+    String(Vec<&'a str>),
+    Boolean(Vec<u64>),
+    Other(u16),
+}
+
+impl Values<'_> {
+    fn kind(&self) -> u16 {
+        match self {
+            Values::Int64(_) => 1,
+            Values::Uint64(_) => 2,
+            Values::String(_) => 3,
+            Values::Boolean(_) => 6,
+            Values::Other(kind) => *kind,
+        }
+    }
+
+    fn count(&self) -> Option<u32> {
+        match self {
+            Values::Int64(values) => Some(values.len() as u32),
+            Values::Uint64(values) | Values::Boolean(values) => Some(values.len() as u32),
+            Values::String(values) => Some(values.len() as u32),
+            Values::Other(_) => None,
+        }
+    }
+}
+
+/// [MS-ADTS] 2.2.18.7 and [MS-RPCE] 2.2.6.
+pub fn claims_set(arrays: &[(u16, Vec<(&str, Values)>)]) -> Vec<u8> {
+    let mut n = Ndr::default();
+    n.pointer(true);
+    n.u32(arrays.len() as u32);
+    n.pointer(!arrays.is_empty());
+    // usReservedType, ulReservedFieldSize and ReservedField.
+    n.u16(0);
+    n.u32(0);
+    n.pointer(false);
+    if !arrays.is_empty() {
+        n.u32(arrays.len() as u32);
+        for (source, claims) in arrays {
+            n.u16(*source);
+            n.u32(claims.len() as u32);
+            n.pointer(!claims.is_empty());
+        }
+    }
+    for (_, claims) in arrays.iter().filter(|(_, claims)| !claims.is_empty()) {
+        n.u32(claims.len() as u32);
+        for (_, values) in claims {
+            n.pointer(true);
+            n.u16(values.kind());
+            n.u16(values.kind());
+            if let Some(count) = values.count() {
+                n.u32(count);
+                n.pointer(true);
+            }
+        }
+        for (id, values) in claims {
+            n.terminated(id);
+            if let Some(count) = values.count() {
+                n.u32(count);
+            }
+            match values {
+                Values::Int64(values) => values.iter().for_each(|value| n.u64(*value as u64)),
+                Values::Uint64(values) | Values::Boolean(values) => {
+                    values.iter().for_each(|value| n.u64(*value))
+                }
+                Values::String(values) => {
+                    values.iter().for_each(|_| n.pointer(true));
+                    values.iter().for_each(|value| n.terminated(value));
+                }
+                Values::Other(_) => {}
+            }
+        }
+    }
+    n.serialized()
+}
+
+/// [MS-PAC] 2.11 and 2.13, [MS-ADTS] 2.2.18.8 and [MS-RPCE] 2.2.6.
+pub fn claims_info(format: u16, set: Option<&[u8]>, uncompressed: u32) -> Vec<u8> {
+    let mut n = Ndr::default();
+    n.pointer(true);
+    n.u32(set.map_or(0, |set| set.len() as u32));
+    n.pointer(set.is_some());
+    n.u16(format);
+    n.u32(uncompressed);
+    // usReservedType, ulReservedFieldSize and ReservedField.
+    n.u16(0);
+    n.u32(0);
+    n.pointer(false);
+    if let Some(set) = set {
+        n.u32(set.len() as u32);
+        n.bytes(set);
+    }
+    n.serialized()
+}
+
+/// [MS-XCA] 2.1 and 2.1.4.3.
+pub fn huffman_literals(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 65_536);
+    let mut writer = BitWriter {
+        out: vec![0x99; 256],
+        free: 16,
+        next: 0,
+        first: 256,
+        second: 258,
+    };
+    writer.out.resize(260, 0);
+    for byte in data {
+        writer.bits(9, u32::from(*byte));
+    }
+    writer.bits(9, 256);
+    writer.flush()
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    free: u32,
+    next: u32,
+    first: usize,
+    second: usize,
+}
+
+impl BitWriter {
+    fn bits(&mut self, count: u32, value: u32) {
+        if self.free >= count {
+            self.free -= count;
+            self.next = (self.next << count) | value;
+            return;
+        }
+        self.next = (self.next << self.free) | (value >> (count - self.free));
+        let word = (self.next as u16).to_le_bytes();
+        self.out[self.first..self.first + 2].copy_from_slice(&word);
+        self.first = self.second;
+        self.second = self.out.len();
+        self.out.extend([0, 0]);
+        self.free = self.free + 16 - count;
+        self.next = value;
+    }
+
+    fn flush(mut self) -> Vec<u8> {
+        self.next <<= self.free;
+        let word = (self.next as u16).to_le_bytes();
+        self.out[self.first..self.first + 2].copy_from_slice(&word);
+        self.out[self.second..self.second + 2].copy_from_slice(&[0, 0]);
+        self.out
+    }
+}
+
+/// [MS-XCA] 2.3 and 3.1.
+pub fn lz77_literals(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(32) {
+        let flags = if chunk.len() == 32 {
+            0
+        } else {
+            u32::MAX >> chunk.len()
+        };
+        out.extend(flags.to_le_bytes());
+        out.extend(chunk);
+    }
+    if data.len().is_multiple_of(32) {
+        out.extend(u32::MAX.to_le_bytes());
+    }
+    out
+}
+
+/// [MS-XCA] 2.5.1.2 and 2.5.3.
+pub fn lznt1_uncompressed(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4096) {
+        out.extend((0x3000 | (chunk.len() as u16 - 1)).to_le_bytes());
+        out.extend(chunk);
+    }
+    out
 }

@@ -3,7 +3,7 @@
 
 //! resolv.conf(5).
 
-use std::net::IpAddr;
+use std::net::{SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 use truenas_dns::{ResolvConf, nameservers};
@@ -23,10 +23,31 @@ nameserver   198.51.100.53   # trailing words
     assert_eq!(
         nameservers(text),
         [
-            "192.0.2.53".parse::<IpAddr>().unwrap(),
-            "2001:db8::53".parse().unwrap(),
-            "198.51.100.53".parse().unwrap(),
+            "192.0.2.53:53".parse::<SocketAddr>().unwrap(),
+            "[2001:db8::53]:53".parse().unwrap(),
+            "198.51.100.53:53".parse().unwrap(),
         ]
+    );
+}
+
+/// resolv.conf(5) and RFC 4007 §11, with the loopback interface, which is the first of every network
+/// namespace.
+#[test]
+fn a_nameserver_in_a_zone() {
+    let scoped =
+        |address: &str, scope| SocketAddr::V6(SocketAddrV6::new(address.parse().unwrap(), 53, 0, scope));
+    let text = "\
+nameserver fe80::1%2
+nameserver fe80::2%lo
+nameserver fe80::3%no-such-if0
+nameserver fe80::4%
+nameserver fe80::5%../net/lo
+nameserver 192.0.2.53%2
+nameserver fe80::6
+";
+    assert_eq!(
+        nameservers(text),
+        [scoped("fe80::1", 2), scoped("fe80::2", 1), scoped("fe80::6", 0)]
     );
 }
 
@@ -43,7 +64,7 @@ nameserver 192.0.2.53
     );
     assert_eq!(conf.search, ["three.test"]);
     assert_eq!(conf.ndots, 3);
-    assert_eq!(conf.nameservers, ["192.0.2.53".parse::<IpAddr>().unwrap()]);
+    assert_eq!(conf.nameservers, ["192.0.2.53:53".parse::<SocketAddr>().unwrap()]);
     let conf = ResolvConf::parse("domain three.test\nsearch one.test two.test\noptions ndots:40\n");
     assert_eq!(conf.search, ["one.test", "two.test"]);
     assert_eq!(conf.ndots, 15);

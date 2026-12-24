@@ -50,7 +50,7 @@ pub enum IdKind {
 pub struct UnixId {
     /// Which kind of id it is.
     pub kind: IdKind,
-    /// The id.
+    /// The number, a uid or a gid as `kind` says.
     pub id: u32,
 }
 

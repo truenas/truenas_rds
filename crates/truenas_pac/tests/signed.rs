@@ -125,7 +125,8 @@ fn the_types_of_a_signature() {
 
 /// [MS-PAC] 2.8 and 2.8.5, a KDC signature made under the KDC's own key, of the cmac-camellia256 of RFC
 /// 6803 section 9 or of a type this crate does not name, with the RODCIdentifier that only it carries, all
-/// zeroed after its SignatureType.
+/// zeroed after its SignatureType. The signature that [MS-APDS] 2.2.4.1 sends to the DC leaves the
+/// RODCIdentifier out, and a signature of a named type is of that type's length or two bytes longer.
 #[test]
 fn the_kdc_signature_is_of_the_kdc_s_own_type() {
     let mut kdc = signature(18, 16, 0xaa);
@@ -138,13 +139,31 @@ fn the_kdc_signature_is_of_the_kdc_s_own_type() {
         (0x7, signature(18, 18, 0)),
     ]);
     assert_eq!(signed.covered(), covered);
+    assert_eq!(signed.kdc_signature_type(), 18);
+    assert_eq!(signed.kdc_signature(), [0xaa; 16]);
 
     let unnamed = pac(&[
         (0xA, LZHU.to_vec()),
         (0x6, SERVER.to_vec()),
         (0x7, signature(0x7777, 5, 0xaa)),
     ]);
-    assert!(Signed::check(&unnamed, "lzhu", LZHU_AUTH_TIME).is_ok());
+    let signed = Signed::check(&unnamed, "lzhu", LZHU_AUTH_TIME).unwrap();
+    assert_eq!(signed.kdc_signature_type(), 0x7777);
+    assert_eq!(signed.kdc_signature(), [0xaa; 5]);
+
+    for wrong in [11, 13, 15] {
+        let bytes = pac(&[
+            (0xA, LZHU.to_vec()),
+            (0x6, SERVER.to_vec()),
+            (0x7, signature(16, wrong, 0xaa)),
+        ]);
+        let error = Signed::check(&bytes, "lzhu", LZHU_AUTH_TIME).unwrap_err();
+        assert_eq!(
+            error.what(),
+            "a KDC signature whose length is not its type's",
+            "{wrong}"
+        );
+    }
 
     let short = pac(&[
         (0xA, LZHU.to_vec()),
@@ -258,8 +277,8 @@ fn the_client_information_names_the_ticket() {
         "a client information of another time of authentication"
     );
 
-    // [MS-SFU] 3.2.5.1.1: `name@realm` is the form of a referral TGT's client information, and a service ticket
-    // names its client without the realm.
+    // [MS-SFU] 3.2.5.1.1: `name@realm` is the form of a referral TGT's client information, and a service
+    // ticket names its client without the realm.
     let referral = pac(&[
         (0xA, client_info(filetime(LZHU_AUTH_TIME), "lzhu@EXAMPLE.TEST")),
         (0x6, SERVER.to_vec()),

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::ldap::{Callback, later};
-use super::range::{Parts, Taken};
-use super::{Entry, Found, Ldap, Loop, Query};
+use super::range::{Parts, Taken, parse};
+use super::{Attribute, Entry, Found, Ldap, Loop, Query};
 use crate::error::{Error, Result};
 use crate::extended::PagedResults;
 use crate::{Control, Scope};
@@ -53,12 +53,15 @@ impl Ldap {
     /// walk. The walk asks for no further page until `page` hands the rest back through [`Next::more`] or
     /// [`Next::stop`], which it may do in a later pass of the loop, so no more than one page is held at a
     /// time. `done` runs once the walk ends, with the error that ended it where one did, and a walk whose
-    /// [`Next`] is dropped ends with `done` never run.
+    /// [`Next`] is dropped ends with `done` never run. Neither `page` nor `done` runs inside [`Next::more`]
+    /// or [`Next::stop`], so a caller may hold a borrow across either call.
     ///
-    /// The control is critical, so a server without it refuses the search. [`Next::stop`] ends the walk early
-    /// by asking for a page of no entries, which releases the server's place (RFC 2696 §3). A page of no
-    /// entries that hands back the cookie it was asked with ends the walk with an error, because the walk
-    /// would not move on. A last page that holds neither entries nor references is not given to `page`.
+    /// The control is critical, so a server without it refuses the search. A search whose size limit is
+    /// above 0 and no more than `size` may come back without the control, since RFC 2696 §3 has a server
+    /// ignore it then, and what comes back is the walk's one page. [`Next::stop`] ends the walk early by
+    /// asking for a page of no entries, which releases the server's place (RFC 2696 §3). A page of no entries
+    /// that hands back the cookie it was asked with ends the walk with an error, because the walk would not
+    /// move on. A last page that holds neither entries nor references is not given to `page`.
     pub fn pages(
         self,
         lp: &mut Loop,
@@ -119,9 +122,9 @@ impl Ldap {
 
     /// Run `done` with every value of the attribute `attribute` of `entry`, which a search returned with the
     /// attribute whole or with a part of it. The parts that the entry lacks are asked for from the value
-    /// after the part that it holds, as [`values`](Self::values) asks for them. Each of those searches carries
-    /// `controls`, which are to be the controls of the search that gave `entry`, so that every part is given
-    /// in the form that the first was.
+    /// after the part that it holds, as [`values`](Self::values) asks for them. Each of those searches
+    /// carries `controls`, which are to be the controls of the search that gave `entry`, so that every part
+    /// is given in the form that the first was.
     pub fn rest_of_values(
         self,
         lp: &mut Loop,
@@ -148,6 +151,37 @@ impl Ldap {
             .ask(lp),
             Err(error) => later(lp, done, Err(error)),
         }
+    }
+
+    pub(super) fn whole_attributes(
+        self,
+        lp: &mut Loop,
+        mut entry: Entry,
+        names: &'static [&'static str],
+        done: Callback<Entry>,
+    ) {
+        let Some(at) = names.iter().position(|name| entry.range(name).is_some()) else {
+            return done(lp, Ok(entry));
+        };
+        let (name, rest) = (names[at], &names[at + 1..]);
+        let (given, kept): (Vec<Attribute>, Vec<Attribute>) = std::mem::take(&mut entry.attributes)
+            .into_iter()
+            .partition(|given| given.name.eq_ignore_ascii_case(name) || parse(&given.name, name).is_some());
+        entry.attributes = kept;
+        let part = Entry {
+            dn: entry.dn.clone(),
+            attributes: given,
+        };
+        self.rest_of_values(lp, part, name, &[], move |lp, values| match values {
+            Ok(values) => {
+                entry.attributes.push(Attribute {
+                    name: name.to_owned(),
+                    values,
+                });
+                self.whole_attributes(lp, entry, rest, done);
+            }
+            Err(error) => done(lp, Err(error)),
+        });
     }
 
     fn read_parts(
@@ -193,7 +227,7 @@ impl Next {
     /// Ask for the next page, or end the walk where the page was the last.
     pub fn more(self, lp: &mut Loop) {
         if self.last {
-            return (self.walk.done)(lp, Ok(()));
+            return later(lp, self.walk.done, Ok(()));
         }
         let size = self.walk.size;
         self.walk.ask(lp, size);
@@ -203,7 +237,7 @@ impl Next {
     /// releases the server's place (RFC 2696 §3).
     pub fn stop(self, lp: &mut Loop) {
         if self.last {
-            return (self.walk.done)(lp, Ok(()));
+            return later(lp, self.walk.done, Ok(()));
         }
         self.walk.ask(lp, 0);
     }
@@ -249,6 +283,9 @@ impl Paging {
         let cookie = match PagedResults::find(&found.controls) {
             Some(Ok(paging)) => paging.cookie.into_owned(),
             Some(Err(error)) => return (self.done)(lp, Err(error)),
+            None if self.query.size_limit > 0 && i64::from(self.query.size_limit) <= i64::from(self.size) => {
+                Vec::new()
+            }
             None => {
                 return (self.done)(
                     lp,

@@ -17,3 +17,13 @@ pub fn is_plain_label(label: &str) -> bool {
 pub fn is_plain_name(name: &str) -> bool {
     name.len() <= 253 && name.split('.').all(is_plain_label)
 }
+
+/// Whether `name` is `domain` or a name under it, which ends with a dot and `domain` as RFC 1034 §3.1 has it.
+/// Letters compare whatever their case, as RFC 1035 §2.3.3 has names compare.
+pub fn is_in_domain(name: &str, domain: &str) -> bool {
+    let (name, domain) = (name.as_bytes(), domain.as_bytes());
+    name.eq_ignore_ascii_case(domain)
+        || (name.len() > domain.len()
+            && name[name.len() - domain.len() - 1] == b'.'
+            && name[name.len() - domain.len()..].eq_ignore_ascii_case(domain))
+}

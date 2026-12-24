@@ -9,6 +9,7 @@ use crate::principal::{Principal, RawPrincipal, read_principal};
 use crate::types::{EncType, KeyInfo, widen_timestamp};
 use std::fs::File;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
@@ -37,9 +38,9 @@ pub enum KeySpec<'a> {
     /// salt its keys with the principal's name, such as an Active Directory
     /// computer account.
     Salted {
-        /// The password.
+        /// The password that the key is derived from.
         password: &'a str,
-        /// The salt.
+        /// The salt, in place of the principal's default salt.
         salt: &'a [u8],
         /// The iteration count, or `None` for the enctype's default.
         iterations: Option<u32>,
@@ -69,7 +70,7 @@ impl std::fmt::Debug for KeySpec<'_> {
 pub struct Keytab {
     ctx: Context,
     handle: ffi::krb5_keytab,
-    mem: Option<OwnedFd>,
+    mem: Option<Memfd>,
 }
 
 // SAFETY: the context and the handle move together and are only used from the
@@ -127,7 +128,8 @@ impl Keytab {
     /// an anonymous `memfd`, resolved as a `FILE` key table through
     /// `/proc/self/fd`. Empty input is an empty table. The table's
     /// [`name`](Self::name) names the descriptor that this `Keytab` holds,
-    /// so it is valid only while the `Keytab` lives.
+    /// so it is valid only while the `Keytab` lives. The table is zeroed
+    /// before the descriptor closes.
     pub fn from_bytes(data: &[u8]) -> Result<Keytab> {
         let ctx = Context::new()?;
         let (mut file, fd) = memfd()?;
@@ -197,7 +199,10 @@ impl Keytab {
     /// remove their older ones. Entries of `kvno` that were there are
     /// replaced. A principal matches an entry by its realm and components,
     /// whatever name type the entry was written with, and the entries of other
-    /// principals stay. A table that does not exist yet is made.
+    /// principals stay, a principal that is not UTF-8 among them. A table that
+    /// does not exist yet is made. Every key is derived before any entry is
+    /// removed, so a key that the library refuses to derive leaves the table
+    /// as it was.
     pub fn rotate(
         &self,
         principals: &[&str],
@@ -205,65 +210,82 @@ impl Keytab {
         kvno: u32,
         key: KeySpec<'_>,
     ) -> Result<()> {
-        let previous = kvno.checked_sub(1);
-        let held: Vec<KeytabEntry> = match self.entries() {
-            Ok(entries) => entries.collect::<Result<_>>()?,
-            Err(err) if err.code() == libc::ENOENT => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        for name in principals {
-            let principal = Principal::parse(name)?;
-            let mut stale: Vec<u32> = held
-                .iter()
-                .filter(|entry| {
-                    entry.principal.realm == principal.realm
-                        && entry.principal.components == principal.components
-                        && Some(entry.vno) != previous
-                })
-                .map(|entry| entry.vno)
-                .collect();
-            stale.sort_unstable();
-            stale.dedup();
-            for vno in stale {
+        let targets = principals
+            .iter()
+            .map(|name| RawPrincipal::parse(&self.ctx, name))
+            .collect::<Result<Vec<_>>>()?;
+        let keys = targets
+            .iter()
+            .map(|target| {
+                enctypes
+                    .iter()
+                    .map(|enctype| self.entry_key(target, *enctype, key))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let stale = self.stale_versions(&targets, kvno.checked_sub(1))?;
+        for (name, versions) in principals.iter().zip(stale) {
+            for vno in versions {
                 self.remove_entry(name, None, Some(vno))?;
             }
-            for enctype in enctypes {
-                self.add_entry(name, *enctype, kvno, key)?;
+        }
+        for (target, keys) in targets.iter().zip(&keys) {
+            for key in keys {
+                self.add_key(target, kvno, key)?;
             }
         }
         Ok(())
+    }
+
+    fn stale_versions(&self, targets: &[RawPrincipal], previous: Option<u32>) -> Result<Vec<Vec<u32>>> {
+        let mut stale = vec![Vec::new(); targets.len()];
+        let mut entries = match self.entries() {
+            Ok(entries) => entries,
+            Err(err) if err.code() == libc::ENOENT => return Ok(stale),
+            Err(err) => return Err(err),
+        };
+        while let Some(found) = entries.next_raw()? {
+            for (target, versions) in targets.iter().zip(&mut stale) {
+                // SAFETY: both principals are live for this call.
+                let same = unsafe {
+                    ffi::krb5_principal_compare(self.ctx.raw(), found.entry.principal, target.raw())
+                } != 0;
+                let vno = found.entry.vno;
+                if same && Some(vno) != previous && !versions.contains(&vno) {
+                    versions.push(vno);
+                }
+            }
+        }
+        Ok(stale)
     }
 
     /// Add an entry for `principal` (parsed with the library's quoting
     /// rules), with the given enctype and key version.
     pub fn add_entry(&self, principal: &str, enctype: EncType, vno: u32, key: KeySpec<'_>) -> Result<()> {
         let target = RawPrincipal::parse(&self.ctx, principal)?;
-        let mut entry = ffi::krb5_keytab_entry {
-            magic: 0,
-            principal: target.raw(),
-            timestamp: 0,
-            vno,
-            key: ffi::krb5_keyblock {
-                magic: 0,
-                enctype: enctype.raw(),
-                length: 0,
-                contents: std::ptr::null_mut(),
-            },
-        };
-        match key {
+        let key = self.entry_key(&target, enctype, key)?;
+        self.add_key(&target, vno, &key)
+    }
+
+    fn entry_key<'a>(
+        &'a self,
+        target: &RawPrincipal,
+        enctype: EncType,
+        key: KeySpec<'a>,
+    ) -> Result<EntryKey<'a>> {
+        let (block, derived) = match key {
             KeySpec::Key(bytes) => {
-                entry.key.length = c_uint_len(bytes.len(), "key")?;
-                entry.key.contents = bytes.as_ptr().cast_mut();
-                // SAFETY: the handle is live, and the entry borrows the
-                // caller's key bytes and the parsed principal only for this
-                // call because the library copies what it stores.
-                let code = unsafe { ffi::krb5_kt_add_entry(self.ctx.raw(), self.handle, &mut entry) };
-                self.ctx.check(code)
+                let block = ffi::krb5_keyblock {
+                    magic: 0,
+                    enctype: enctype.raw(),
+                    length: c_uint_len(bytes.len(), "key")?,
+                    contents: bytes.as_ptr().cast_mut(),
+                };
+                (block, false)
             }
             KeySpec::Password(password) => {
-                let salt = PrincipalSalt::derive(&self.ctx, &target)?;
-                entry.key = derive(&self.ctx, enctype, password, salt.data(), None)?;
-                self.add_derived(&mut entry)
+                let salt = PrincipalSalt::derive(&self.ctx, target)?;
+                (derive(&self.ctx, enctype, password, salt.data(), None)?, true)
             }
             KeySpec::Salted {
                 password,
@@ -271,19 +293,33 @@ impl Keytab {
                 iterations,
             } => {
                 let salt = data(salt, "salt")?;
-                entry.key = derive(&self.ctx, enctype, password, &salt, iterations)?;
-                self.add_derived(&mut entry)
+                (derive(&self.ctx, enctype, password, &salt, iterations)?, true)
             }
-        }
+        };
+        Ok(EntryKey {
+            ctx: &self.ctx,
+            block,
+            derived,
+        })
     }
 
-    fn add_derived(&self, entry: &mut ffi::krb5_keytab_entry) -> Result<()> {
-        // SAFETY: The handle is live, and the entry's principal and key stay
-        // valid for the call because the library copies what it stores.
-        let code = unsafe { ffi::krb5_kt_add_entry(self.ctx.raw(), self.handle, entry) };
-        // SAFETY: The keyblock came from a successful string-to-key and is
-        // freed only here.
-        unsafe { ffi::krb5_free_keyblock_contents(self.ctx.raw(), &mut entry.key) };
+    fn add_key(&self, target: &RawPrincipal, vno: u32, key: &EntryKey<'_>) -> Result<()> {
+        let mut entry = ffi::krb5_keytab_entry {
+            magic: 0,
+            principal: target.raw(),
+            timestamp: 0,
+            vno,
+            key: ffi::krb5_keyblock {
+                magic: 0,
+                enctype: key.block.enctype,
+                length: key.block.length,
+                contents: key.block.contents,
+            },
+        };
+        // SAFETY: the handle is live, and the entry borrows the parsed
+        // principal and the key only for this call because the library
+        // copies what it stores.
+        let code = unsafe { ffi::krb5_kt_add_entry(self.ctx.raw(), self.handle, &mut entry) };
         self.ctx.check(code)
     }
 
@@ -347,8 +383,9 @@ impl Keytab {
     }
 
     /// Serialize: write every entry into a fresh `FILE` key table backed by
-    /// an anonymous `memfd` and return the file's bytes. Timestamps are the
-    /// write's, not the source entries' (see the module docs).
+    /// an anonymous `memfd` and return the file's bytes, which are the
+    /// caller's to burn. The `memfd` is zeroed before it closes. Timestamps are
+    /// the write's, not the source entries' (see the module docs).
     pub fn as_bytes(&self) -> Result<Vec<u8>> {
         let (mut file, fd) = memfd()?;
         file.write_all(EMPTY_KEYTAB).map_err(io_error)?;
@@ -402,6 +439,22 @@ impl Drop for KeytabGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: handle resolved on `ctx`, closed exactly once.
         unsafe { ffi::krb5_kt_close(self.ctx.raw(), self.handle) };
+    }
+}
+
+struct EntryKey<'a> {
+    ctx: &'a Context,
+    block: ffi::krb5_keyblock,
+    derived: bool,
+}
+
+impl Drop for EntryKey<'_> {
+    fn drop(&mut self) {
+        if self.derived {
+            // SAFETY: the keyblock came from a successful string-to-key on
+            // this context and is freed once.
+            unsafe { ffi::krb5_free_keyblock_contents(self.ctx.raw(), &mut self.block) };
+        }
     }
 }
 
@@ -614,7 +667,7 @@ impl Drop for PrincipalSalt<'_> {
 
 const EMPTY_KEYTAB: &[u8] = &[0x05, 0x02];
 
-fn memfd() -> Result<(File, OwnedFd)> {
+fn memfd() -> Result<(File, Memfd)> {
     // SAFETY: `memfd_create` gets a static NUL-terminated name, and the
     // returned descriptor is owned exactly once.
     let fd = unsafe { libc::memfd_create(c"truenas_krb5.keytab".as_ptr(), libc::MFD_CLOEXEC) };
@@ -623,13 +676,35 @@ fn memfd() -> Result<(File, OwnedFd)> {
         return Err(io_error(err));
     }
     // SAFETY: `fd` is a fresh descriptor this process owns.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let file = owned.try_clone().map(File::from).map_err(io_error)?;
+    let owned = Memfd(unsafe { OwnedFd::from_raw_fd(fd) });
+    let file = owned.0.try_clone().map(File::from).map_err(io_error)?;
     Ok((file, owned))
 }
 
-fn resolve_fd(ctx: &Context, fd: &OwnedFd) -> Result<ffi::krb5_keytab> {
-    let name = format!("FILE:/proc/self/fd/{}", fd.as_raw_fd());
+struct Memfd(OwnedFd);
+
+impl Drop for Memfd {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is this value's and stays open, since the file that borrows it is never
+        // dropped and so never closes it.
+        let file = ManuallyDrop::new(unsafe { File::from_raw_fd(self.0.as_raw_fd()) });
+        let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+            return;
+        };
+        let zeros = [0u8; 4096];
+        let mut at = 0;
+        while at < len {
+            let chunk = usize::try_from(len - at).map_or(zeros.len(), |left| left.min(zeros.len()));
+            if file.write_all_at(&zeros[..chunk], at).is_err() {
+                return;
+            }
+            at += chunk as u64;
+        }
+    }
+}
+
+fn resolve_fd(ctx: &Context, fd: &Memfd) -> Result<ffi::krb5_keytab> {
+    let name = format!("FILE:/proc/self/fd/{}", fd.0.as_raw_fd());
     let cname = cstring(&name, "keytab name")?;
     let mut handle: ffi::krb5_keytab = std::ptr::null_mut();
     // SAFETY: valid context, NUL-terminated name, out-parameter.

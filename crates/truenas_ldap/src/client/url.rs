@@ -6,7 +6,8 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
-/// Where a connection goes.
+/// Where a connection goes. An IPv6 address in a URL is written in brackets, as RFC 3986 §3.2.2 has it, so
+/// the first colon of a host without them begins the port.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Url {
@@ -14,14 +15,14 @@ pub enum Url {
     Ldap {
         /// The host name or address, without the brackets of an IPv6 literal.
         host: String,
-        /// The port.
+        /// The port, 389 unless the URL gives one.
         port: u16,
     },
     /// `ldaps://host:port`, over TLS from the start, on port 636 unless one is given.
     Ldaps {
         /// The host name or address, without the brackets of an IPv6 literal.
         host: String,
-        /// The port.
+        /// The port, 636 unless the URL gives one.
         port: u16,
     },
     /// `ldapi://path`, over a Unix socket whose path is percent-encoded in the URL.
@@ -98,7 +99,7 @@ fn host_port(authority: &str, start: usize) -> Result<(String, Option<u16>)> {
             ),
         }
     } else {
-        match authority.rsplit_once(':') {
+        match authority.split_once(':') {
             Some((host, port)) => (host, Some(port)),
             None => (authority, None),
         }
@@ -200,6 +201,22 @@ mod tests {
             }
         );
         assert_eq!(parse("ldapi://%2Frun%2Fldapi").unwrap().host(), None);
+    }
+
+    /// RFC 3986 §3.2.2, which writes an IPv6 address in brackets.
+    #[test]
+    fn rfc3986_3_2_2_an_ipv6_address_needs_its_brackets() {
+        for (url, stop) in [
+            ("ldap://fd00::10", 12),
+            ("ldaps://2001:db8::1:636", 13),
+            ("ldap://::1", 7),
+            ("ldap://dc:389:389", 10),
+        ] {
+            match parse(url) {
+                Err(Error::Syntax { at, .. }) => assert_eq!(at, stop, "{url}"),
+                other => panic!("{url}: {other:?}"),
+            }
+        }
     }
 
     #[test]

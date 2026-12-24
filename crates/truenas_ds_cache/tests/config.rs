@@ -32,6 +32,7 @@ fn every_option_of_every_kind() {
                 kind = ad\n\
                 enumerate = yes\n\
                 certificates = yes\n\
+                timeout = 30\n\
                 realm = AD.EXAMPLE\n\
                 netbios_name = ad\n\
                 servers = dc1.ad.example dc2.ad.example\n\
@@ -96,6 +97,8 @@ fn every_option_of_every_kind() {
     assert_eq!(ad.name, "ad.example");
     assert!(ad.enumerate);
     assert!(ad.certificates);
+    assert_eq!(ad.timeout, 30);
+    assert_eq!(config.domains[1].timeout, 60);
     assert_eq!(
         ad.credentials,
         Credentials {
@@ -188,6 +191,7 @@ fn the_defaults() {
     };
     assert!(config.domains[0].enumerate);
     assert!(!config.domains[0].certificates);
+    assert_eq!(config.domains[0].timeout, 60);
     assert_eq!(ad.realm, "AD.EXAMPLE");
     assert_eq!(ad.base, "dc=ad,dc=example");
     assert!(ad.servers.is_empty());
@@ -264,7 +268,8 @@ fn the_other_backends() {
         ),
     ] {
         let text = format!(
-            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\nidmap = {backend}\nrange = 5-9\n"
+            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\n\
+             idmap = {backend}\nrange = 5-9\n"
         );
         let config = Config::parse(&text).unwrap();
         let Kind::Ad(ad) = &config.domains[0].kind else {
@@ -281,57 +286,147 @@ fn mistakes_are_refused() {
     let ad = "domain ad.example";
     let ldap = "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n";
     for (text, expected) in [
-        ("[domain ad.example]\nkind = ipa\n".to_owned(), (Some("cache".to_owned()), None)),
+        (
+            "[domain ad.example]\nkind = ipa\n".to_owned(),
+            (Some("cache".to_owned()), None),
+        ),
         ("[cache]\n".to_owned(), at("cache", Some("path"))),
-        ("[cache]\npath = /c\ninterval = 60\n".to_owned(), at("cache", Some("interval"))),
-        ("[cache]\npath = /c\nverify = -1\n".to_owned(), at("cache", Some("verify"))),
-        ("[cache]\npath = /c\nverify = many\n".to_owned(), at("cache", Some("verify"))),
-        ("[DEFAULT]\nkind = ad\n[cache]\npath = /c\n".to_owned(), at("DEFAULT", Some("kind"))),
-        ("[cache]\npath = /c\n[users]\n".to_owned(), (Some("users".to_owned()), None)),
-        ("[cache]\npath = /c\n[domain -ad.example]\nkind = ad\n".to_owned(), (Some("domain -ad.example".to_owned()), None)),
-        ("[cache]\npath = /c\n[domain ad..example]\nkind = ad\n".to_owned(), (Some("domain ad..example".to_owned()), None)),
-        ("[cache]\npath = /c\n[domain ad.example]\n".to_owned(), at(ad, Some("kind"))),
-        ("[cache]\npath = /c\n[domain ad.example]\nkind = nis\n".to_owned(), at(ad, Some("kind"))),
+        (
+            "[cache]\npath = /c\ninterval = 60\n".to_owned(),
+            at("cache", Some("interval")),
+        ),
+        (
+            "[cache]\npath = /c\nverify = -1\n".to_owned(),
+            at("cache", Some("verify")),
+        ),
+        (
+            "[cache]\npath = /c\nverify = many\n".to_owned(),
+            at("cache", Some("verify")),
+        ),
+        (
+            "[DEFAULT]\nkind = ad\n[cache]\npath = /c\n".to_owned(),
+            at("DEFAULT", Some("kind")),
+        ),
+        (
+            "[cache]\npath = /c\n[users]\n".to_owned(),
+            (Some("users".to_owned()), None),
+        ),
+        (
+            "[cache]\npath = /c\n[domain -ad.example]\nkind = ad\n".to_owned(),
+            (Some("domain -ad.example".to_owned()), None),
+        ),
+        (
+            "[cache]\npath = /c\n[domain ad..example]\nkind = ad\n".to_owned(),
+            (Some("domain ad..example".to_owned()), None),
+        ),
+        (
+            "[cache]\npath = /c\n[domain ad.example]\n".to_owned(),
+            at(ad, Some("kind")),
+        ),
+        (
+            "[cache]\npath = /c\n[domain ad.example]\nkind = nis\n".to_owned(),
+            at(ad, Some("kind")),
+        ),
         (domain.to_owned(), at(ad, Some("range"))),
         (format!("{domain}range = 0-9\n"), at(ad, Some("range"))),
         (format!("{domain}range = 9-5\n"), at(ad, Some("range"))),
         (format!("{domain}range = 5\n"), at(ad, Some("range"))),
         (format!("{domain}range = 5-4294967296\n"), at(ad, Some("range"))),
         (
-            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\nidmap = autorid\nrange = 5-9\n"
+            format!("{domain}range = 10000-19999\ntimeout = 0\n"),
+            at(ad, Some("timeout")),
+        ),
+        (
+            format!("{domain}range = 10000-19999\ntimeout = soon\n"),
+            at(ad, Some("timeout")),
+        ),
+        (
+            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\n\
+             idmap = autorid\nrange = 5-9\n"
                 .to_owned(),
             at(ad, Some("idmap")),
         ),
         (
-            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\nidmap = sss\nrange = 5-9\n"
+            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = AD\n\
+             idmap = sss\nrange = 5-9\n"
                 .to_owned(),
             at(ad, Some("idmap")),
         ),
-        (format!("{domain}range = 5-9\nunix_nss_info = yes\n"), at(ad, Some("unix_nss_info"))),
-        (format!("{domain}range = 5-9\nschema_mode = posix\n"), at(ad, Some("schema_mode"))),
-        (format!("{domain}range = 5-9\nhomedir = /home/%G/%U\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nhomedir = /home/%%/%U\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nhomedir = /home/%D/%u\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nhomedir = /home\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nhomedir = homes/%D/%U\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nhomedir = /mnt/%U/%D/%U\n"), at(ad, Some("homedir"))),
-        (format!("{domain}range = 5-9\nseparator = +\n"), at(ad, Some("separator"))),
-        (format!("{domain}range = 5-9\nexpand_groups = 1\n"), at(ad, Some("expand_groups"))),
-        (format!("{domain}range = 5-9\nshell = /bin/sh\n"), at(ad, Some("shell"))),
-        (format!("{domain}range = 5-9\nbase = dc=ad,dc=example\n"), at(ad, Some("base"))),
-        (format!("{domain}range = 5-9\ndefault_domain = perhaps\n"), at(ad, Some("default_domain"))),
-        (format!("{domain}range = 5-9\nkeytab = /etc/krb5.keytab\n"), at(ad, Some("keytab"))),
-        (format!("{domain}range = 5-9\nusername = x\n"), at(ad, Some("username"))),
+        (
+            format!("{domain}range = 5-9\nunix_nss_info = yes\n"),
+            at(ad, Some("unix_nss_info")),
+        ),
+        (
+            format!("{domain}range = 5-9\nschema_mode = posix\n"),
+            at(ad, Some("schema_mode")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = /home/%G/%U\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = /home/%%/%U\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = /home/%D/%u\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = /home\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = homes/%D/%U\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nhomedir = /mnt/%U/%D/%U\n"),
+            at(ad, Some("homedir")),
+        ),
+        (
+            format!("{domain}range = 5-9\nseparator = +\n"),
+            at(ad, Some("separator")),
+        ),
+        (
+            format!("{domain}range = 5-9\nexpand_groups = 1\n"),
+            at(ad, Some("expand_groups")),
+        ),
+        (
+            format!("{domain}range = 5-9\nshell = /bin/sh\n"),
+            at(ad, Some("shell")),
+        ),
+        (
+            format!("{domain}range = 5-9\nbase = dc=ad,dc=example\n"),
+            at(ad, Some("base")),
+        ),
+        (
+            format!("{domain}range = 5-9\ndefault_domain = perhaps\n"),
+            at(ad, Some("default_domain")),
+        ),
+        (
+            format!("{domain}range = 5-9\nkeytab = /etc/krb5.keytab\n"),
+            at(ad, Some("keytab")),
+        ),
+        (
+            format!("{domain}range = 5-9\nusername = x\n"),
+            at(ad, Some("username")),
+        ),
         (
             "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nidmap = rid\nrange = 5-9\n".to_owned(),
             at(ad, Some("netbios_name")),
         ),
         (
-            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = ABCDEFGHIJKLMNOP\nidmap = rid\nrange = 5-9\n".to_owned(),
+            "[cache]\npath = /c\n[domain ad.example]\nkind = ad\nnetbios_name = ABCDEFGHIJKLMNOP\n\
+             idmap = rid\nrange = 5-9\n"
+                .to_owned(),
             at(ad, Some("netbios_name")),
         ),
         (
-            format!("{domain}range = 5-9\n[domain other.example]\nkind = ad\nnetbios_name = OTHER\nidmap = rid\nrange = 9-20\n"),
+            format!(
+                "{domain}range = 5-9\n[domain other.example]\nkind = ad\nnetbios_name = OTHER\n\
+                 idmap = rid\nrange = 9-20\n"
+            ),
             at("domain other.example", Some("range")),
         ),
         (
@@ -339,19 +434,25 @@ fn mistakes_are_refused() {
             (Some("domain AD.EXAMPLE".to_owned()), None),
         ),
         (
-            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\n".to_owned(),
-            at("domain l.example", Some("uris")),
+            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nbind = certificate\n\
+             client_certificate = /c.crt\nclient_key = /c.key\n"
+                .to_owned(),
+            at("domain l.example", Some("client_certificate")),
         ),
         (
             "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = http://x\n".to_owned(),
             at("domain l.example", Some("uris")),
         ),
         (
-            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\nbind = simple\n".to_owned(),
+            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n\
+             bind = simple\n"
+                .to_owned(),
             at("domain l.example", Some("bind_dn")),
         ),
         (
-            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\nbind_dn = cn=x\n".to_owned(),
+            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n\
+             bind_dn = cn=x\n"
+                .to_owned(),
             at("domain l.example", Some("bind_dn")),
         ),
         (
@@ -359,7 +460,9 @@ fn mistakes_are_refused() {
             at("domain l.example", Some("schema")),
         ),
         (
-            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\nname_format = %1$s\n".to_owned(),
+            "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n\
+             name_format = %1$s\n"
+                .to_owned(),
             at("domain l.example", Some("name_format")),
         ),
         (
@@ -388,17 +491,38 @@ fn mistakes_are_refused() {
             "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldapi:///\n".to_owned(),
             at("domain l.example", Some("uris")),
         ),
-        (format!("{ldap}client_key = /c.key\n"), at("domain l.example", Some("client_key"))),
+        (
+            format!("{ldap}client_key = /c.key\n"),
+            at("domain l.example", Some("client_key")),
+        ),
         (
             format!("{ldap}user_object_class = posixAccount)(uid=*\n"),
             at("domain l.example", Some("user_object_class")),
         ),
-        (format!("{ldap}group_member = 1.2..3\n"), at("domain l.example", Some("group_member"))),
-        (format!("{ldap}user_shell = -shell\n"), at("domain l.example", Some("user_shell"))),
-        (format!("{ldap}min_id = 0\n"), at("domain l.example", Some("min_id"))),
-        (format!("{ldap}max_id = 60000\n"), at("domain l.example", Some("max_id"))),
-        (format!("{ldap}ca_file = /etc/ssl/certs/ldap.pem\n"), at("domain l.example", Some("ca_file"))),
-        (format!("{ldap}sid_attribute = sambaSID\n"), at("domain l.example", Some("sid_attribute"))),
+        (
+            format!("{ldap}group_member = 1.2..3\n"),
+            at("domain l.example", Some("group_member")),
+        ),
+        (
+            format!("{ldap}user_shell = -shell\n"),
+            at("domain l.example", Some("user_shell")),
+        ),
+        (
+            format!("{ldap}min_id = 0\n"),
+            at("domain l.example", Some("min_id")),
+        ),
+        (
+            format!("{ldap}max_id = 60000\n"),
+            at("domain l.example", Some("max_id")),
+        ),
+        (
+            format!("{ldap}ca_file = /etc/ssl/certs/ldap.pem\n"),
+            at("domain l.example", Some("ca_file")),
+        ),
+        (
+            format!("{ldap}sid_attribute = sambaSID\n"),
+            at("domain l.example", Some("sid_attribute")),
+        ),
         (
             format!("{ldap}user_filter = (objectClass=person)\n"),
             at("domain l.example", Some("user_filter")),
@@ -410,6 +534,29 @@ fn mistakes_are_refused() {
     ] {
         assert_eq!(refusal(&text), expected, "{text}");
     }
+}
+
+/// `Domain::credentials`, which a generic LDAP domain takes only with a Kerberos bind.
+#[test]
+fn a_key_table_belongs_to_a_kerberos_bind() {
+    let ldap = "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n";
+    let at = |option: &str| (Some("domain l.example".to_owned()), Some(option.to_owned()));
+    assert_eq!(
+        refusal(&format!("{ldap}keytab = /k\nprincipal = p\n")),
+        at("keytab")
+    );
+    assert_eq!(
+        refusal(&format!("{ldap}bind = simple\nbind_dn = cn=x\nprincipal = p\n")),
+        at("principal")
+    );
+    let config = Config::parse(&format!("{ldap}bind = gssapi\nkeytab = /k\nprincipal = p\n")).unwrap();
+    assert_eq!(
+        config.domains[0].credentials,
+        Credentials {
+            keytab: Some(PathBuf::from("/k")),
+            principal: Some("p".to_owned()),
+        }
+    );
 }
 
 #[test]
@@ -568,4 +715,24 @@ fn trusted_domain_mistakes_are_refused() {
     ] {
         assert_eq!(refusal(&text), expected, "{text}");
     }
+}
+
+/// RFC 2782: a generic LDAP domain that names no servers finds them through DNS over `ldap://`, so a client
+/// certificate then needs StartTLS.
+#[test]
+fn a_generic_domain_that_names_no_servers() {
+    let text = "[cache]\npath = /c\n[domain l.example]\nkind = ldap\n";
+    let config = Config::parse(text).unwrap();
+    let Kind::Ldap(settings) = &config.domains[0].kind else {
+        panic!("not a generic domain");
+    };
+    assert!(settings.uris.is_empty());
+    let tls = format!(
+        "{text}bind = certificate\nclient_certificate = /c.crt\nclient_key = /c.key\nstart_tls = yes\n"
+    );
+    let config = Config::parse(&tls).unwrap();
+    let Kind::Ldap(settings) = &config.domains[0].kind else {
+        panic!("not a generic domain");
+    };
+    assert!(settings.uris.is_empty() && settings.start_tls);
 }

@@ -101,6 +101,8 @@ impl Syntax for Guid {
 truenas_ldap::attribute_types! {
     /// When the account expires, as a FILETIME. Both 0 and `i64::MAX` say never.
     ACCOUNT_EXPIRES: LargeInteger = "accountExpires";
+    /// The other DNS names of a computer, [MS-ADTS] 3.1.1.5.3.1.1.3.
+    ADDITIONAL_DNS_HOST_NAME: UnicodeString = "msDS-AdditionalDnsHostName";
     /// The account's display name.
     DISPLAY_NAME: UnicodeString = "displayName";
     /// The DNS name of a computer, [MS-ADA1] 2.185.
@@ -131,13 +133,19 @@ truenas_ldap::attribute_types! {
     SAM_ACCOUNT_NAME: UnicodeString = "sAMAccountName";
     /// A trusted domain's SID.
     SECURITY_IDENTIFIER: SidString = "securityIdentifier";
+    /// The SIDs that an account or a group held in the domains that it was migrated from, which a DC resolves
+    /// to it, [MS-LSAT] 3.1.1.1.7.
+    SID_HISTORY: SidString = "sIDHistory";
     /// The account's service principal names, [MS-ADA3] 2.253.
     SERVICE_PRINCIPAL_NAME: UnicodeString = "servicePrincipalName";
     /// The encryption types that the account's keys may be of, [MS-ADA2] 2.481 and [MS-KILE] 2.2.7.
     SUPPORTED_ENCRYPTION_TYPES: Integer = "msDS-SupportedEncryptionTypes";
     /// The SIDs of the groups that an object is in, [MS-ADTS] 3.1.1.4.5.19.
     TOKEN_GROUPS: SidString = "tokenGroups";
-    /// A trust's attributes.
+    /// The SIDs of the groups that an object is in, which a DC gives without a global catalog, [MS-ADTS]
+    /// 3.1.1.4.5.19.
+    TOKEN_GROUPS_NO_GC_ACCEPTABLE: SidString = "tokenGroupsNoGCAcceptable";
+    /// The flags of a trust, [MS-ADTS] 6.1.6.7.9.
     TRUST_ATTRIBUTES: Integer = "trustAttributes";
     /// The domains of the forest that a forest trust reaches, [MS-ADTS] 6.1.6.9.3.
     TRUST_FOREST_TRUST_INFO: Octets = "msDS-TrustForestTrustInfo";

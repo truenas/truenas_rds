@@ -5,12 +5,12 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
+use std::net::TcpListener;
 use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use truenas_testkit::under_memcheck;
+use truenas_testkit::{ber_message, under_memcheck};
 
 use truenas_ds_cache::config::{Config, Secrets};
 use truenas_ds_cache::{Cache, Case, Report};
@@ -26,25 +26,6 @@ const GROUP_COUNT: usize = 10;
 const PER_GROUP: usize = 1_000;
 
 const BUDGET: u64 = 120 << 20;
-
-fn receive(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut head = [0; 2];
-    stream.read_exact(&mut head).ok()?;
-    let mut bytes = head.to_vec();
-    let length = if head[1] < 0x80 {
-        usize::from(head[1])
-    } else {
-        let mut long = vec![0; usize::from(head[1] & 0x7f)];
-        stream.read_exact(&mut long).unwrap();
-        bytes.extend(&long);
-        long.iter()
-            .fold(0, |length, byte| length << 8 | usize::from(*byte))
-    };
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
-    bytes.extend(body);
-    Some(bytes)
-}
 
 fn attribute(name: &'static str, value: String) -> PartialAttribute<'static> {
     PartialAttribute {
@@ -93,7 +74,7 @@ fn group(at: usize) -> Op<'static> {
 fn directory(listener: TcpListener) -> JoinHandle<()> {
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        while let Some(bytes) = receive(&mut stream) {
+        while let Some(bytes) = ber_message(&mut stream) {
             let message = Message::decode(&bytes).unwrap();
             let Op::SearchRequest(search) = &message.op else {
                 assert!(matches!(message.op, Op::UnbindRequest), "{:?}", message.op);
@@ -156,7 +137,7 @@ fn anonymous() -> u64 {
 #[test]
 fn a_build_holds_no_whole_directory() {
     if under_memcheck() {
-        return;
+        return truenas_testkit::skipped("memcheck's own memory is in the figure that the test reads");
     }
     let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
         return;

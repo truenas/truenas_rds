@@ -280,13 +280,7 @@ fn sid_after(output: &str, label: &str) -> Sid {
 fn winbindd() {
     let rig = match tools().and_then(|tools| Winbindd::start(&tools).map(|rig| (rig, tools))) {
         Ok(rig) => rig,
-        Err(why) => {
-            if std::env::var_os(REQUIRE).is_some_and(|v| v == "1") {
-                panic!("{REQUIRE} is set and the suite cannot run: {why}");
-            }
-            truenas_testkit::ignored!(why);
-            return;
-        }
+        Err(why) => return truenas_testkit::skip!(REQUIRE, why),
     };
     let (rig, tools) = rig;
     let mut client = Client::connect(rig.sockets()).unwrap();
@@ -334,6 +328,13 @@ fn domains(client: &mut Client, sid: &Sid) {
     assert!(!info.active_directory);
     assert!(!client.domain_info("BUILTIN").unwrap().unwrap().primary);
     assert_eq!(client.domain_info("NOSUCHDOMAIN").unwrap(), None);
+    for (name, domain_sid) in [("BUILTIN", "S-1-5-32".parse().unwrap()), (DOMAIN, sid.clone())] {
+        let named = client.lookup_sid(&domain_sid).unwrap().unwrap();
+        assert_eq!(
+            (named.domain.as_str(), named.name.as_str(), named.kind),
+            (name, "", SidType::Domain)
+        );
+    }
 
     let dc = client.ping_dc(DOMAIN).unwrap();
     assert!(dc.to_ascii_uppercase().starts_with(HOST), "{dc}");

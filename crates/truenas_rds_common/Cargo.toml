@@ -24,6 +24,9 @@ optional = true
 
 [dev-dependencies]
 libc = "0.2"
+# The loop's suite runs real handshakes of kernel TLS against a userspace TLS server.
+openssl = "0.10"
+truenas_ktls = { workspace = true }
 
 [[test]]
 name = "event_loop"

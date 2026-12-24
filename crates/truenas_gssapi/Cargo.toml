@@ -3,7 +3,9 @@
 [package]
 name = "truenas_gssapi"
 version = "0.1.0"
-description = "GSSAPI over the system libgssapi_krb5: names, credentials, both sides of the context loop for SPNEGO and Kerberos, and the per message calls of an established context"
+description = """\
+    GSSAPI over the system libgssapi_krb5: names, credentials, both sides of the context loop for \
+    SPNEGO and Kerberos, and the per message calls of an established context"""
 categories = ["authentication", "api-bindings"]
 keywords = ["gssapi", "spnego", "kerberos", "negotiate", "truenas"]
 edition.workspace = true
@@ -17,6 +19,8 @@ bitflags = "2.6"
 truenas_pac = { path = "../truenas_pac" }
 
 [dev-dependencies]
+# The random key of an acceptor's key table.
+openssl = "0.10"
 tempfile = "3"
 # Builds the key tables the acceptor suites accept against, and acquires
 # the client tickets the live loop initiates with.

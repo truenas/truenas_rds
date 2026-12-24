@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use crate::accept::ContextFlags;
 use crate::buf::{OwnedBuffer, borrowed};
-use crate::error::{Error, Result, check, check_token};
+use crate::error::{Error, Result, RoutineError, check, check_token};
 use crate::ffi;
 use crate::name::Name;
 use crate::oid::Oid;
 use crate::pac::{self, Keytab};
-use crate::util::scrub;
+use crate::util::{burn, scrub};
 
 /// An established security context, taken out of an acceptor that
 /// completed with [`Acceptor::into_context`](crate::Acceptor::into_context)
@@ -174,16 +174,21 @@ impl Context {
 
     /// Opens a token GSS_Wrap made, as GSS_Unwrap does. A token that was
     /// not made under this context, or was changed, is an error whose
-    /// routine is `BAD_SIG` or `DEFECTIVE_TOKEN`.
+    /// routine is `BAD_SIG` or `DEFECTIVE_TOKEN`. `token` is left as it was,
+    /// since the library rewrites the token that it opens. It opens a copy,
+    /// which is burned before it is released.
     pub fn unwrap(&mut self, token: &[u8]) -> Result<Unwrapped> {
-        let mut input = borrowed(token);
+        let mut copy = token.to_vec();
+        let mut input = ffi::gss_buffer_desc {
+            length: copy.len(),
+            value: copy.as_mut_ptr().cast(),
+        };
         let mut out = OwnedBuffer::empty();
         let mut sealed: c_int = 0;
         let mut qop: ffi::gss_qop_t = 0;
         let mut minor: ffi::OM_uint32 = 0;
-        // SAFETY: live context, an input borrowing the caller's bytes for
-        // this call, two out-parameters, and an out buffer released by
-        // `OwnedBuffer`.
+        // SAFETY: live context, an input over a copy that this call owns and lets the library rewrite, two
+        // out-parameters, and an out buffer released by `OwnedBuffer`.
         let major = unsafe {
             ffi::gss_unwrap(
                 &mut minor,
@@ -194,6 +199,7 @@ impl Context {
                 &mut qop,
             )
         };
+        burn(&mut copy);
         check_token(major, minor, self.mech.as_ref())?;
         Ok(Unwrapped {
             message: out.to_vec(),
@@ -387,7 +393,8 @@ impl Context {
     /// message is made. The message then lies inside `token` at the range
     /// returned, and the rest of `token` is spent. A token that was not
     /// made under this context, or was changed, is an error whose routine
-    /// is `BAD_SIG` or `DEFECTIVE_TOKEN`.
+    /// is `BAD_SIG` or `DEFECTIVE_TOKEN`. A token that is refused is burned,
+    /// since the library may have opened it in place before it refused it.
     pub fn unwrap_in_place(&mut self, token: &mut [u8]) -> Result<Opened> {
         let mut iov = [
             iov(ffi::GSS_IOV_BUFFER_TYPE_STREAM, token.as_mut_ptr(), token.len()),
@@ -402,14 +409,17 @@ impl Context {
         // allocate, fills with a copy released below.
         let major =
             unsafe { ffi::gss_unwrap_iov(&mut minor, self.raw, &mut sealed, &mut qop, iov.as_mut_ptr(), 2) };
-        check_token(major, minor, self.mech.as_ref())?;
+        if let Err(error) = check_token(major, minor, self.mech.as_ref()) {
+            burn(token);
+            return Err(error);
+        }
         let data = &iov[1];
         let len = data.buffer.length;
         if data.buffer.value.is_null() {
             if len != 0 {
-                return Err(Error::synthetic(
-                    13 << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                    format!("the library opened a token to {len} bytes it did not place"),
+                return Err(Error::refused(
+                    RoutineError::FAILURE,
+                    &format!("the library opened a token to {len} bytes it did not place"),
                 ));
             }
             return Ok(Opened {

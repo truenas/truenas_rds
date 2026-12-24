@@ -6,9 +6,12 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::time::{Duration, Instant};
 
 use truenas_ad::locate::{Action, Next, Pings, Search};
-use truenas_ad::ping::{LOGON_SAM_LOGON_RESPONSE_EX, LOGON_SAM_PAUSE_RESPONSE_EX, NT_VERSION_5EX};
-use truenas_ad::{DcFlags, DomainController, Error, Netlogon, Ping};
+use truenas_ad::ping::{
+    LOGON_SAM_LOGON_RESPONSE_EX, LOGON_SAM_PAUSE_RESPONSE_EX, LOGON_SAM_USER_UNKNOWN_EX, NT_VERSION_5EX,
+};
+use truenas_ad::{DcFlags, DomainController, Error, Netlogon, Ping, Wanted};
 use truenas_ldap::{LdapResult, Message, Op, PartialAttribute, ResultCode, SearchResultEntry};
+use truenas_testkit::dns_name;
 
 const DOMAIN: &str = "ad.test";
 const SITE_DCS: &str = "_ldap._tcp.Here._sites.dc._msdcs.ad.test";
@@ -23,17 +26,6 @@ const TOKENS: [u8; 4] = [0xff; 4];
 
 fn address(last: u8) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 389))
-}
-
-/// RFC 1035 §3.1.
-fn name(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for label in text.split('.').filter(|label| !label.is_empty()) {
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label.as_bytes());
-    }
-    bytes.push(0);
-    bytes
 }
 
 fn netlogon(opcode: u16, flags: DcFlags, dc_site: &str, client_site: &str) -> Vec<u8> {
@@ -56,7 +48,7 @@ fn netlogon_for(domain: &str, opcode: u16, flags: DcFlags, dc_site: &str, client
         dc_site,
         client_site,
     ] {
-        bytes.extend(name(text));
+        bytes.extend(dns_name(text));
     }
     bytes.extend_from_slice(&VERSION);
     bytes.extend_from_slice(&TOKENS);
@@ -269,10 +261,65 @@ fn a_remembered_dc_that_does_not_settle_gives_way() {
     assert_eq!(failed.next(), Next::Resolve(SITE_DCS));
 }
 
+/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 6.3.3.2: a DC that does not hold the account that a ping names answers
+/// LOGON_SAM_USER_UNKNOWN_EX, which a round notes and does not take, and a search that then finds no DC ends
+/// with the account unknown rather than with no DC.
+#[test]
+fn an_account_that_a_dc_does_not_hold() {
+    let (a, b) = (address(1), address(2));
+    let wanted = Wanted {
+        needs: DcFlags::LDAP,
+        account: Some(("absent".into(), 0x10)),
+        ..Wanted::default()
+    };
+    let mut search = Search::wanting(DOMAIN, None, &wanted);
+    search.resolved(Ok(vec![a, b]));
+    let mut pings = Pings::new(&search.ping(), &[a, b], ID, Some(DcFlags::LDAP), STAGGER, TIMEOUT).unwrap();
+    let start = Instant::now();
+    assert!(matches!(pings.poll(start), Action::Send { .. }));
+    assert!(matches!(pings.poll(start + STAGGER), Action::Send { .. }));
+    let unknown = netlogon(LOGON_SAM_USER_UNKNOWN_EX, DcFlags::LDAP, "Here", "Here");
+    let elsewhere = netlogon_for(
+        "other.test",
+        LOGON_SAM_USER_UNKNOWN_EX,
+        DcFlags::LDAP,
+        "Here",
+        "Here",
+    );
+    pings.received(b, &reply(ID, &elsewhere));
+    assert!(!pings.answered_unknown());
+    pings.received(a, &reply(ID, &unknown));
+    assert!(pings.answered_unknown());
+    assert_eq!(pings.finish(), None);
+
+    search.answered_unknown();
+    search.pinged(None);
+    assert_eq!(search.next(), Next::Done);
+    assert!(matches!(search.finish(), Err(Error::UnknownAccount)));
+
+    let mut held = Search::wanting(DOMAIN, Some("Here"), &wanted);
+    held.resolved(Ok(vec![a]));
+    held.answered_unknown();
+    held.pinged(None);
+    held.resolved(Ok(vec![b]));
+    held.pinged(Some(dc(b, &writable())));
+    assert_eq!(held.finish().unwrap().address, b);
+}
+
+/// `Pings::silent`: a DC that could not be reached or answered with no reply to the round is silent at once,
+/// and one that sent nothing is silent once the round has waited the timeout after its ping.
 #[test]
 fn the_silent_dcs_of_a_round() {
     let dcs: Vec<SocketAddr> = (1..=5).map(address).collect();
-    let mut pings = Pings::new(DOMAIN, &dcs, ID, Some(DcFlags::WRITABLE), STAGGER, TIMEOUT).unwrap();
+    let mut pings = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &dcs,
+        ID,
+        Some(DcFlags::WRITABLE),
+        STAGGER,
+        TIMEOUT,
+    )
+    .unwrap();
     let start = Instant::now();
     for at in 0..4 {
         assert!(matches!(pings.poll(start + STAGGER * at), Action::Send { .. }));
@@ -281,13 +328,53 @@ fn the_silent_dcs_of_a_round() {
     pings.received(dcs[0], &reply(ID, &read_only));
     pings.send_failed(dcs[1]);
     pings.received(dcs[2], &reply(ID + 1, &read_only));
-    assert_eq!(pings.silent(), dcs[1..4]);
+    assert_eq!(pings.silent(), dcs[1..3]);
+    assert!(matches!(pings.poll(start + STAGGER * 4), Action::Send { .. }));
+    assert_eq!(pings.poll(start + STAGGER * 4 + TIMEOUT), Action::Done);
+    assert_eq!(pings.silent(), dcs[1..]);
+}
+
+/// `Pings::silent`: a DC whose wait another DC's reply cut short, as the round of the DCs that a cache gives
+/// ends, was only slower and is not silent, while one that had the timeout since its ping is.
+#[test]
+fn a_dc_that_was_only_slower_is_not_silent() {
+    let (joined, used) = (address(1), address(2));
+    let answer = netlogon(LOGON_SAM_LOGON_RESPONSE_EX, DcFlags::LDAP, "Here", "Here");
+    let start = Instant::now();
+    for (answered, silent) in [
+        (STAGGER + Duration::from_millis(2), vec![]),
+        (TIMEOUT + STAGGER / 2, vec![joined]),
+    ] {
+        let mut pings = Pings::new(
+            &Ping::for_domain(DOMAIN),
+            &[joined, used],
+            ID,
+            Some(DcFlags::LDAP),
+            STAGGER,
+            TIMEOUT,
+        )
+        .unwrap();
+        assert!(matches!(pings.poll(start), Action::Send { to, .. } if to == joined));
+        assert!(matches!(pings.poll(start + STAGGER), Action::Send { to, .. } if to == used));
+        pings.received(used, &reply(ID, &answer));
+        assert_eq!(pings.poll(start + answered), Action::Done);
+        assert_eq!(pings.silent(), silent);
+        assert_eq!(pings.finish().unwrap().address, used);
+    }
 }
 
 #[test]
 fn a_round_is_staggered() {
     let (a, b) = (address(1), address(2));
-    let mut pings = Pings::new(DOMAIN, &[a, b, a], ID, Some(DcFlags::LDAP), STAGGER, TIMEOUT).unwrap();
+    let mut pings = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a, b, a],
+        ID,
+        Some(DcFlags::LDAP),
+        STAGGER,
+        TIMEOUT,
+    )
+    .unwrap();
     let request = Ping::for_domain(DOMAIN).encode(ID).unwrap();
     let start = Instant::now();
     assert_eq!(
@@ -320,7 +407,15 @@ fn a_round_ends_once() {
     let (a, b) = (address(1), address(2));
     let stagger = Duration::from_secs(5);
     let timeout = Duration::from_secs(1);
-    let mut pings = Pings::new(DOMAIN, &[a, b], ID, Some(DcFlags::LDAP), stagger, timeout).unwrap();
+    let mut pings = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a, b],
+        ID,
+        Some(DcFlags::LDAP),
+        stagger,
+        timeout,
+    )
+    .unwrap();
     let start = Instant::now();
     assert!(matches!(pings.poll(start), Action::Send { to, .. } if to == a));
     assert_eq!(pings.poll(start + timeout), Action::Wait(Some(start + stagger)));
@@ -337,7 +432,7 @@ fn timings_past_the_clock() {
     let (a, b) = (address(1), address(2));
     let start = Instant::now();
     let mut pings = Pings::new(
-        DOMAIN,
+        &Ping::for_domain(DOMAIN),
         &[a, b],
         ID,
         Some(DcFlags::LDAP),
@@ -351,7 +446,15 @@ fn timings_past_the_clock() {
     assert_eq!(pings.poll(start), Action::Done);
     assert_eq!(pings.finish(), Some(dc(a, &writable())));
 
-    let mut last = Pings::new(DOMAIN, &[a], ID, Some(DcFlags::LDAP), STAGGER, Duration::MAX).unwrap();
+    let mut last = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a],
+        ID,
+        Some(DcFlags::LDAP),
+        STAGGER,
+        Duration::MAX,
+    )
+    .unwrap();
     assert!(matches!(last.poll(start), Action::Send { .. }));
     assert_eq!(last.poll(start), Action::Wait(None));
 }
@@ -360,7 +463,7 @@ fn timings_past_the_clock() {
 fn the_first_reply_as_asked() {
     let (a, b, c) = (address(1), address(2), address(3));
     let mut pings = Pings::new(
-        DOMAIN,
+        &Ping::for_domain(DOMAIN),
         &[a, b, c],
         ID,
         Some(DcFlags::WRITABLE),
@@ -391,7 +494,15 @@ fn the_first_reply_as_asked() {
 #[test]
 fn a_reply_for_another_domain_does_not_count() {
     let (a, b) = (address(1), address(2));
-    let mut pings = Pings::new(DOMAIN, &[a, b], ID, Some(DcFlags::LDAP), Duration::ZERO, TIMEOUT).unwrap();
+    let mut pings = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a, b],
+        ID,
+        Some(DcFlags::LDAP),
+        Duration::ZERO,
+        TIMEOUT,
+    )
+    .unwrap();
     let start = Instant::now();
     pings.poll(start);
     pings.poll(start);
@@ -408,7 +519,15 @@ fn a_reply_for_another_domain_does_not_count() {
 #[test]
 fn replies_that_do_not_count() {
     let (a, b) = (address(1), address(2));
-    let mut pings = Pings::new(DOMAIN, &[a, b], ID, Some(DcFlags::LDAP), Duration::ZERO, TIMEOUT).unwrap();
+    let mut pings = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a, b],
+        ID,
+        Some(DcFlags::LDAP),
+        Duration::ZERO,
+        TIMEOUT,
+    )
+    .unwrap();
     let start = Instant::now();
     pings.poll(start);
     pings.poll(start);
@@ -420,7 +539,15 @@ fn replies_that_do_not_count() {
     assert_eq!(pings.poll(start), Action::Done);
     assert_eq!(pings.finish(), None);
 
-    let mut unsent = Pings::new(DOMAIN, &[a], ID, Some(DcFlags::LDAP), STAGGER, TIMEOUT).unwrap();
+    let mut unsent = Pings::new(
+        &Ping::for_domain(DOMAIN),
+        &[a],
+        ID,
+        Some(DcFlags::LDAP),
+        STAGGER,
+        TIMEOUT,
+    )
+    .unwrap();
     unsent.poll(start);
     unsent.send_failed(a);
     assert_eq!(unsent.poll(start), Action::Done);
@@ -430,7 +557,7 @@ fn replies_that_do_not_count() {
 #[test]
 fn a_mapped_address_and_any_reply() {
     let a = address(1);
-    let mut pings = Pings::new(DOMAIN, &[a], ID, None, STAGGER, TIMEOUT).unwrap();
+    let mut pings = Pings::new(&Ping::for_domain(DOMAIN), &[a], ID, None, STAGGER, TIMEOUT).unwrap();
     let start = Instant::now();
     pings.poll(start);
     let mapped = SocketAddr::V6(SocketAddrV6::new(
@@ -450,7 +577,192 @@ fn what_is_refused() {
     let search = Search::new(DOMAIN, None, DcFlags::LDAP);
     assert!(matches!(search.finish(), Err(Error::Invalid(_))));
     assert!(matches!(
-        Pings::new(DOMAIN, &[address(1)], 0, None, STAGGER, TIMEOUT),
+        Pings::new(
+            &Ping::for_domain(DOMAIN),
+            &[address(1)],
+            0,
+            None,
+            STAGGER,
+            TIMEOUT
+        ),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 6.3.1.1: NETLOGON_NT_VERSION_5EX and AVOID_NT4EMUL, and
+/// WITH_CLOSEST_SITE where the next-closest site is tried, with the client's name as `Host` and the account
+/// and its bits as `User` and `AAC`.
+#[test]
+fn the_ping_of_a_search() {
+    let plain = Search::new(DOMAIN, None, DcFlags::LDAP);
+    assert_eq!(
+        plain.ping(),
+        Ping {
+            domain: Some(DOMAIN.into()),
+            nt_version: 0x0100_0004,
+            ..Ping::default()
+        }
+    );
+    let wanted = Wanted {
+        needs: DcFlags::LDAP,
+        prefers: DcFlags::GOOD_TIMESERV,
+        account: Some(("alice".into(), 0x10)),
+    };
+    let mut search = Search::wanting(DOMAIN, None, &wanted);
+    search.set_host("NAS1");
+    search.set_next_closest(true);
+    assert_eq!(
+        search.ping(),
+        Ping {
+            domain: Some(DOMAIN.into()),
+            host: Some("NAS1".into()),
+            user: Some("alice".into()),
+            account_control: Some(0x10),
+            nt_version: 0x0100_0014,
+            ..Ping::default()
+        }
+    );
+    assert_eq!(
+        (search.needs(), search.prefers()),
+        (DcFlags::LDAP, DcFlags::GOOD_TIMESERV)
+    );
+}
+
+/// [MS-NRPC] 3.5.4.3.1: with the P flag, the client's own site, then the next-closest site that the DC
+/// named, then any DC of the domain.
+#[test]
+fn the_next_closest_site() {
+    let elsewhere = netlogon(LOGON_SAM_LOGON_RESPONSE_EX, DcFlags::LDAP, "There", "Here");
+    let far = |next: &str| {
+        let mut far = dc(address(1), &elsewhere);
+        far.netlogon.next_closest_site = Some(next.into());
+        far
+    };
+    let near_dcs = "_ldap._tcp.Near._sites.dc._msdcs.ad.test";
+    let mut search = Search::new(DOMAIN, None, DcFlags::LDAP);
+    search.set_next_closest(true);
+    search.resolved(Ok(vec![address(1)]));
+    search.pinged(Some(far("Near")));
+    for name in [SITE_DCS, near_dcs, DOMAIN_DCS] {
+        assert_eq!(search.next(), Next::Resolve(name));
+        search.resolved(Ok(Vec::new()));
+    }
+    assert_eq!(search.finish().unwrap(), far("Near"));
+
+    for (next_closest, named) in [(false, "Near"), (true, "here")] {
+        let mut search = Search::new(DOMAIN, None, DcFlags::LDAP);
+        search.set_next_closest(next_closest);
+        search.resolved(Ok(vec![address(1)]));
+        search.pinged(Some(far(named)));
+        for name in [SITE_DCS, DOMAIN_DCS] {
+            assert_eq!(search.next(), Next::Resolve(name), "{next_closest} {named}");
+            search.resolved(Ok(Vec::new()));
+        }
+        assert_eq!(search.next(), Next::Done);
+    }
+}
+
+/// [MS-NRPC] 3.5.4.3.1, the preferred flags: a DC with them ends the round, and one with only the flags
+/// needed is taken where no DC of the round has them.
+#[test]
+fn a_preferred_dc() {
+    let (a, b) = (address(1), address(2));
+    let timeserv = netlogon(
+        LOGON_SAM_LOGON_RESPONSE_EX,
+        DcFlags::LDAP | DcFlags::TIMESERV,
+        "Here",
+        "Here",
+    );
+    let good = netlogon(
+        LOGON_SAM_LOGON_RESPONSE_EX,
+        DcFlags::LDAP | DcFlags::TIMESERV | DcFlags::GOOD_TIMESERV,
+        "Here",
+        "Here",
+    );
+    let round = || {
+        let ping = Ping::for_domain(DOMAIN);
+        let mut pings = Pings::new(
+            &ping,
+            &[a, b],
+            ID,
+            Some(DcFlags::TIMESERV),
+            Duration::ZERO,
+            TIMEOUT,
+        )
+        .unwrap();
+        pings.set_prefers(DcFlags::GOOD_TIMESERV);
+        let start = Instant::now();
+        pings.poll(start);
+        pings.poll(start);
+        (pings, start)
+    };
+    let (mut preferred, start) = round();
+    preferred.received(a, &reply(ID, &timeserv));
+    assert_eq!(preferred.poll(start), Action::Wait(Some(start + TIMEOUT)));
+    preferred.received(b, &reply(ID, &good));
+    assert_eq!(preferred.poll(start), Action::Done);
+    assert_eq!(preferred.finish(), Some(dc(b, &good)));
+
+    let (mut fallback, start) = round();
+    fallback.received(a, &reply(ID, &timeserv));
+    fallback.received(b, &reply(ID, &timeserv));
+    assert_eq!(fallback.poll(start), Action::Done);
+    assert_eq!(fallback.finish(), Some(dc(a, &timeserv)));
+}
+
+/// [MS-ADTS] 6.3.2.3 and its example record, and [MS-DTYP] 2.3.4.2 and 2.3.4.3: the GUID
+/// 52f6c43b-99ec-4040-a2b0-e9ebf2ec02b8, whose first three fields are little-endian. The pings name the GUID,
+/// a reply counts only where it gives the same GUID, and the search does not turn to a site.
+#[test]
+fn a_search_by_guid() {
+    let guid = [
+        0x3b, 0xc4, 0xf6, 0x52, 0xec, 0x99, 0x40, 0x40, 0xa2, 0xb0, 0xe9, 0xeb, 0xf2, 0xec, 0x02, 0xb8,
+    ];
+    let wanted = Wanted {
+        needs: DcFlags::LDAP,
+        ..Wanted::default()
+    };
+    let mut search = Search::by_guid(guid, "fabrikam.com", &wanted);
+    assert_eq!(
+        search.next(),
+        Next::Resolve("_ldap._tcp.52f6c43b-99ec-4040-a2b0-e9ebf2ec02b8.domains._msdcs.fabrikam.com")
+    );
+    let ping = search.ping();
+    assert_eq!((ping.domain.as_deref(), ping.domain_guid), (None, Some(guid)));
+
+    let (a, b) = (address(1), address(2));
+    let mut pings = Pings::new(&ping, &[a, b], ID, Some(DcFlags::LDAP), Duration::ZERO, TIMEOUT).unwrap();
+    let start = Instant::now();
+    pings.poll(start);
+    pings.poll(start);
+    let elsewhere = netlogon_for(
+        "renamed.test",
+        LOGON_SAM_LOGON_RESPONSE_EX,
+        DcFlags::LDAP,
+        "There",
+        "Here",
+    );
+    pings.received(a, &reply(ID, &elsewhere));
+    assert_eq!(pings.poll(start), Action::Wait(Some(start + TIMEOUT)));
+    let mut same = elsewhere.clone();
+    // The domain's GUID, after the opcode, Sbz and the flags.
+    same[8..24].copy_from_slice(&guid);
+    pings.received(b, &reply(ID, &same));
+    assert_eq!(pings.poll(start), Action::Done);
+    let found = pings.finish().unwrap();
+    assert_eq!(
+        (found.address, found.netlogon.domain.as_str()),
+        (b, "renamed.test")
+    );
+
+    search.resolved(Ok(vec![b]));
+    search.pinged(Some(found.clone()));
+    assert_eq!(search.next(), Next::Done);
+    assert_eq!(search.finish().unwrap(), found);
+
+    let nameless = Ping::default();
+    assert!(matches!(
+        Pings::new(&nameless, &[a], ID, None, STAGGER, TIMEOUT),
         Err(Error::Invalid(_))
     ));
 }

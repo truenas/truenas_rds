@@ -57,21 +57,25 @@ impl Ccache {
     /// Resolve a cache by name, e.g. `FILE:/tmp/krb5cc_0` or
     /// `KEYRING:persistent:0`.
     pub fn open(name: &str) -> Result<Ccache> {
-        let ctx = Context::new()?;
-        let cname = cstring(name, "ccache name")?;
-        let mut handle: ffi::krb5_ccache = std::ptr::null_mut();
-        // SAFETY: valid context, NUL-terminated name, out-parameter.
-        let code = unsafe { ffi::krb5_cc_resolve(ctx.raw(), cname.as_ptr(), &mut handle) };
-        ctx.check(code)?;
-        Ok(Ccache { ctx, handle })
+        Ccache::resolve(Context::new()?, Some(name))
     }
 
     /// Resolve the default cache (`KRB5CCNAME`, or the host default).
     pub fn system_default() -> Result<Ccache> {
-        let ctx = Context::new()?;
+        Ccache::resolve(Context::new()?, None)
+    }
+
+    fn resolve(ctx: Context, name: Option<&str>) -> Result<Ccache> {
         let mut handle: ffi::krb5_ccache = std::ptr::null_mut();
-        // SAFETY: valid context and out-parameter.
-        let code = unsafe { ffi::krb5_cc_default(ctx.raw(), &mut handle) };
+        let code = match name {
+            Some(name) => {
+                let cname = cstring(name, "ccache name")?;
+                // SAFETY: valid context, NUL-terminated name, out-parameter.
+                unsafe { ffi::krb5_cc_resolve(ctx.raw(), cname.as_ptr(), &mut handle) }
+            }
+            // SAFETY: valid context and out-parameter.
+            None => unsafe { ffi::krb5_cc_default(ctx.raw(), &mut handle) },
+        };
         ctx.check(code)?;
         Ok(Ccache { ctx, handle })
     }
@@ -98,16 +102,7 @@ impl Ccache {
     /// The cache's default principal, which is the client its credentials
     /// were acquired for. This fails on a cache that does not exist yet.
     pub fn principal(&self) -> Result<Principal> {
-        let mut raw: ffi::krb5_principal = std::ptr::null_mut();
-        // SAFETY: The handle is live and `raw` is an out-parameter.
-        let code = unsafe { ffi::krb5_cc_get_principal(self.ctx.raw(), self.handle, &mut raw) };
-        self.ctx.check(code)?;
-        // SAFETY: The library just returned this principal.
-        let principal = unsafe { read_principal(raw) };
-        // SAFETY: The principal came from the library and is freed only
-        // here.
-        unsafe { ffi::krb5_free_principal(self.ctx.raw(), raw) };
-        principal
+        RawPrincipal::of_cache(&self.ctx, self.handle)?.to_owned(&self.ctx)
     }
 
     /// Iterate the credentials. Fails up front on a cache that does not
@@ -138,18 +133,26 @@ impl Ccache {
     /// The ticket is returned and not stored, so every call asks the KDC
     /// unless the cache already holds such a ticket from elsewhere.
     pub fn s4u2self(&self, user: &str) -> Result<Credential> {
-        let user = RawPrincipal::parse(&self.ctx, user)?;
-        let mut service: ffi::krb5_principal = std::ptr::null_mut();
-        // SAFETY: the handle and the out-parameter are valid, and a returned
-        // principal is freed below.
-        let code = unsafe { ffi::krb5_cc_get_principal(self.ctx.raw(), self.handle, &mut service) };
-        self.ctx.check(code)?;
+        self.s4u2self_as(user, false)
+    }
+
+    /// [`Ccache::s4u2self`] for `user` as an enterprise name of RFC 6806 §5, as
+    /// [`Principal::parse_enterprise`](crate::Principal::parse_enterprise) parses it, such as a user
+    /// principal name. The library finds the user's realm with requests for initial tickets, [MS-SFU]
+    /// 3.1.5.1.1.2, and the ticket names the user as asked, 3.2.5.1.2.
+    pub fn s4u2self_enterprise(&self, user: &str) -> Result<Credential> {
+        self.s4u2self_as(user, true)
+    }
+
+    fn s4u2self_as(&self, user: &str, enterprise: bool) -> Result<Credential> {
+        let user = RawPrincipal::parse_as(&self.ctx, user, enterprise)?;
+        let service = RawPrincipal::of_cache(&self.ctx, self.handle)?;
 
         // SAFETY: all-zero is a valid `krb5_creds`: null pointers, zero
         // lengths.
         let mut request: ffi::krb5_creds = unsafe { std::mem::zeroed() };
         request.client = user.raw();
-        request.server = service;
+        request.server = service.raw();
         let mut granted: *mut ffi::krb5_creds = std::ptr::null_mut();
         // SAFETY: the cache and both principals are live on this context and
         // only read. No certificate is passed, and `granted` is an
@@ -164,10 +167,7 @@ impl Ccache {
                 &mut granted,
             )
         };
-        let result = self.ctx.check(code);
-        // SAFETY: from `krb5_cc_get_principal` above, freed exactly once.
-        unsafe { ffi::krb5_free_principal(self.ctx.raw(), service) };
-        result?;
+        self.ctx.check(code)?;
         // SAFETY: success filled `granted`, which is read before it is
         // freed.
         let credential = convert(unsafe { &*granted });
@@ -175,6 +175,109 @@ impl Ccache {
         // once, after the read above.
         unsafe { ffi::krb5_free_creds(self.ctx.raw(), granted) };
         credential
+    }
+
+    /// Renew the cache's ticket-granting ticket, RFC 4120 §3.3.3 (`kinit
+    /// -R`), and put the renewed ticket in the cache in place of every ticket
+    /// that it held, keeping its configuration entries. The new contents are
+    /// written apart and moved over the cache whole, so a renewal that fails
+    /// leaves the cache as it was. The KDC refuses a ticket that is not
+    /// renewable or whose renewable lifetime has passed.
+    pub fn renew(&self) -> Result<()> {
+        let client = RawPrincipal::of_cache(&self.ctx, self.handle)?;
+        // SAFETY: all-zero is a valid `krb5_creds`, which the call fills.
+        let mut renewed: ffi::krb5_creds = unsafe { std::mem::zeroed() };
+        // SAFETY: the cache and the principal are live on this context, and a
+        // null service is the ticket-granting service of the client's realm.
+        let code = unsafe {
+            ffi::krb5_get_renewed_creds(
+                self.ctx.raw(),
+                &mut renewed,
+                client.raw(),
+                self.handle,
+                std::ptr::null(),
+            )
+        };
+        self.ctx.check(code)?;
+        let replaced = self.replace(client.raw(), &mut renewed);
+        // SAFETY: the renewal filled these contents, which the staging
+        // cache has copied, so they are freed exactly once.
+        unsafe { ffi::krb5_free_cred_contents(self.ctx.raw(), &mut renewed) };
+        replaced
+    }
+
+    fn replace(&self, client: ffi::krb5_principal, renewed: &mut ffi::krb5_creds) -> Result<()> {
+        let mut handle: ffi::krb5_ccache = std::ptr::null_mut();
+        // SAFETY: the context is live, the type is NUL-terminated, a null hint
+        // asks for a fresh name, and `handle` is an out-parameter.
+        let code = unsafe {
+            ffi::krb5_cc_new_unique(self.ctx.raw(), c"MEMORY".as_ptr(), std::ptr::null(), &mut handle)
+        };
+        self.ctx.check(code)?;
+        let mut staging = Staging {
+            ctx: &self.ctx,
+            handle,
+        };
+        // SAFETY: the staging cache and the principal are live on this
+        // context, and the call copies the principal.
+        let code = unsafe { ffi::krb5_cc_initialize(self.ctx.raw(), staging.handle, client) };
+        self.ctx.check(code)?;
+        self.copy_config(staging.handle)?;
+        // SAFETY: the staging cache is live, and the call copies the renewed
+        // credentials, which the caller frees.
+        let code = unsafe { ffi::krb5_cc_store_cred(self.ctx.raw(), staging.handle, renewed) };
+        self.ctx.check(code)?;
+        // SAFETY: both caches are live on this context. A success has
+        // destroyed the staging cache, and a failure comes before that, since
+        // destroying a memory cache cannot fail, so the guard destroys it.
+        let code = unsafe { ffi::krb5_cc_move(self.ctx.raw(), staging.handle, self.handle) };
+        if code == 0 {
+            staging.handle = std::ptr::null_mut();
+        }
+        self.ctx.check(code)
+    }
+
+    fn copy_config(&self, to: ffi::krb5_ccache) -> Result<()> {
+        let mut cursor: ffi::krb5_cc_cursor = std::ptr::null_mut();
+        // SAFETY: the handle and the cursor are valid, and the success is
+        // paired with `krb5_cc_end_seq_get` below.
+        let code = unsafe { ffi::krb5_cc_start_seq_get(self.ctx.raw(), self.handle, &mut cursor) };
+        self.ctx.check(code)?;
+        let copied = loop {
+            let mut creds = std::mem::MaybeUninit::<ffi::krb5_creds>::zeroed();
+            // SAFETY: the handle and the cursor are live. A return of 0 fills
+            // the credentials, which are then owed a `krb5_free_cred_contents`,
+            // and any other return writes nothing.
+            let code = unsafe {
+                ffi::krb5_cc_next_cred(self.ctx.raw(), self.handle, &mut cursor, creds.as_mut_ptr())
+            };
+            if code == ffi::KRB5_CC_END {
+                break Ok(());
+            }
+            if let Err(error) = self.ctx.check(code) {
+                break Err(error);
+            }
+            // SAFETY: the successful call filled it.
+            let mut creds = unsafe { creds.assume_init() };
+            // SAFETY: both caches are live on this context, `creds.server` is a
+            // live principal, and the store copies the credentials.
+            let code = unsafe {
+                if ffi::krb5_is_config_principal(self.ctx.raw(), creds.server) != 0 {
+                    ffi::krb5_cc_store_cred(self.ctx.raw(), to, &mut creds)
+                } else {
+                    0
+                }
+            };
+            // SAFETY: filled above, freed exactly once.
+            unsafe { ffi::krb5_free_cred_contents(self.ctx.raw(), &mut creds) };
+            if let Err(error) = self.ctx.check(code) {
+                break Err(error);
+            }
+        };
+        // SAFETY: the cursor came from the successful start above and is
+        // released exactly once.
+        unsafe { ffi::krb5_cc_end_seq_get(self.ctx.raw(), self.handle, &mut cursor) };
+        copied
     }
 
     /// Destroy the cache: remove its backing store and release the handle
@@ -186,6 +289,54 @@ impl Ccache {
         let result = self.ctx.check(code);
         self.handle = std::ptr::null_mut();
         result
+    }
+}
+
+/// Get a ticket to `service` with the ticket-granting ticket in the cache `ccache`, or in the default one for
+/// `None`, from the KDC `kdc`, and store it in the cache, RFC 4120 §3.3. `kdc` names the KDC as
+/// [`InitOptions::kdc`](crate::InitOptions::kdc) does, and it takes the place of the KDCs that `krb5.conf`
+/// and DNS give for the realm of the cache's principal. A KDC proxy's certificate must chain to the system's
+/// certificate authorities. A later request for the service with the cache, such as a GSS-API initiator's,
+/// finds the ticket there and asks no KDC. A ticket to the service that the cache holds already is given back
+/// without asking the KDC.
+pub fn service_ticket_at(ccache: Option<&str>, service: &str, kdc: &str) -> Result<Credential> {
+    let realm = Ccache::resolve(Context::new()?, ccache)?.principal()?.realm;
+    let cache = Ccache::resolve(Context::with_kdc(&realm, kdc, None)?, ccache)?;
+    let ctx = cache.context();
+    let server = RawPrincipal::parse(ctx, service)?;
+    let client = RawPrincipal::of_cache(ctx, cache.raw())?;
+    // SAFETY: all-zero is a valid `krb5_creds`: null pointers, zero
+    // lengths.
+    let mut request: ffi::krb5_creds = unsafe { std::mem::zeroed() };
+    request.client = client.raw();
+    request.server = server.raw();
+    let mut granted: *mut ffi::krb5_creds = std::ptr::null_mut();
+    // SAFETY: the cache and both principals are live on this context and
+    // only read, and `granted` is an out-parameter that only a success
+    // writes.
+    let code = unsafe { ffi::krb5_get_credentials(ctx.raw(), 0, cache.raw(), &mut request, &mut granted) };
+    ctx.check(code)?;
+    // SAFETY: success filled `granted`, which is read before it is freed.
+    let credential = convert(unsafe { &*granted });
+    // SAFETY: `granted` came from the library and is freed exactly once,
+    // after the read above.
+    unsafe { ffi::krb5_free_creds(ctx.raw(), granted) };
+    credential
+}
+
+struct Staging<'ctx> {
+    ctx: &'ctx Context,
+    handle: ffi::krb5_ccache,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        // SAFETY: the handle came from `krb5_cc_new_unique` on this context
+        // and is destroyed exactly once.
+        unsafe { ffi::krb5_cc_destroy(self.ctx.raw(), self.handle) };
     }
 }
 
@@ -310,7 +461,8 @@ unsafe fn bytes(ptr: *mut u8, length: std::os::raw::c_uint) -> Vec<u8> {
     if ptr.is_null() || length == 0 {
         return Vec::new();
     }
-    // SAFETY: caller's contract.
+    // SAFETY: each caller passes the pointer and the length of one structure that the library filled, which
+    // hold `length` readable bytes.
     unsafe { std::slice::from_raw_parts(ptr, length as usize) }.to_vec()
 }
 

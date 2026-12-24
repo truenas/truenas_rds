@@ -64,7 +64,7 @@ fn only_the_daemons_socket_is_trusted() {
     let err = Client::connect_as(&link, uid).unwrap_err();
     assert!(matches!(err, Error::Untrusted("socket directory")), "{err:?}");
 
-    let plain = tempfile::tempdir().unwrap();
+    let plain = common::socket_dir();
     std::fs::write(plain.path().join("pipe"), b"").unwrap();
     let err = Client::connect_as(plain.path(), uid).unwrap_err();
     assert!(matches!(err, Error::Untrusted("socket")), "{err:?}");
@@ -90,7 +90,7 @@ fn set_mode(dir: &std::path::Path, mode: u32) {
 
 #[test]
 fn a_daemon_that_is_not_running() {
-    let empty = tempfile::tempdir().unwrap();
+    let empty = common::socket_dir();
     let uid = Fake::answering(|_| ok(b"")).uid();
     let err = Client::connect_as(empty.path(), uid).unwrap_err();
     assert!(
@@ -98,7 +98,7 @@ fn a_daemon_that_is_not_running() {
         "{err:?}"
     );
 
-    let stale = tempfile::tempdir().unwrap();
+    let stale = common::socket_dir();
     drop(UnixListener::bind(stale.path().join("pipe")).unwrap());
     let err = Client::connect_as(stale.path(), uid).unwrap_err();
     assert!(
@@ -106,6 +106,21 @@ fn a_daemon_that_is_not_running() {
             if io.kind() == ErrorKind::ConnectionRefused),
         "{err:?}"
     );
+}
+
+/// `winbind::Client::set_timeout`: a wait that the clock cannot add to the time has no limit, so a connection
+/// that the daemon closed is replaced under it.
+#[test]
+fn a_wait_past_the_clock_has_no_limit() {
+    let fake = Fake::answering(|request| match request.command() {
+        32 => Answer::Last(response(2, b"")),
+        other => panic!("unexpected command {other}"),
+    });
+    let mut client = fake.connect();
+    client.set_timeout(Some(Duration::MAX)).unwrap();
+    client.ping().unwrap();
+    client.ping().unwrap();
+    assert_eq!(fake.connections(), 2);
 }
 
 #[test]

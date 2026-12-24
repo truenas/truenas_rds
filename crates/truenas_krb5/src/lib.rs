@@ -9,9 +9,16 @@
 //! them key tables held wholly in memory, so key material never has to touch a
 //! filesystem path. [`Ccache`] reads credential caches, and [`kinit_keytab`]
 //! and [`kinit_password`] acquire initial credentials into one, with the
-//! lifetime that [`InitOptions`] asks for. [`Ccache::s4u2self`] asks the KDC
+//! lifetime that [`InitOptions`] asks for. [`kinit_certificate`] acquires
+//! them with a certificate, and [`Ccache::renew`] renews a renewable ticket.
+//! [`InitOptions`] may name a KDC proxy of [MS-KKDCP] in place of the KDCs
+//! of `krb5.conf`, take the principal as an enterprise name of RFC 6806, such
+//! as a user principal name, and armour the request with FAST, RFC 6113.
+//! [`Ccache::s4u2self`] asks the KDC
 //! for a ticket to a service in a user's name, which a KDC refuses for an
-//! account it would issue no tickets to. [`string_to_key`] derives a key from a
+//! account it would issue no tickets to. [`service_ticket_at`] gets a ticket to a service with a cache's
+//! ticket-granting ticket from a KDC that the caller names, and stores it in that cache. [`string_to_key`]
+//! derives a key from a
 //! password with a salt and an iteration count that the caller chooses.
 //!
 //! ```
@@ -62,9 +69,11 @@
 //! # Requirements
 //!
 //! Building needs `libkrb5-dev`, and running needs `libkrb5-3` and
-//! `libk5crypto3`. The crate is checked against MIT Kerberos 1.21.3. The host's
-//! Kerberos configuration, `/etc/krb5.conf` or `KRB5_CONFIG`, is read only by
-//! the operations that need a realm or a KDC.
+//! `libk5crypto3`. A certificate needs the library's PKINIT plugin
+//! (`krb5-pkinit`), and a KDC proxy its TLS plugin (`krb5-k5tls`). The crate
+//! is checked against MIT Kerberos 1.21.3. The host's Kerberos configuration,
+//! `/etc/krb5.conf` or `KRB5_CONFIG`, is read only by the operations that need
+//! a realm or a KDC.
 
 mod ccache;
 mod context;
@@ -76,14 +85,18 @@ mod password;
 mod principal;
 mod types;
 
-pub use ccache::{Ccache, Credential, Credentials};
+pub use ccache::{Ccache, Credential, Credentials, service_ticket_at};
 pub use error::{ErrCode, Error, Result};
-pub use init::{InitOptions, kinit_keytab, kinit_keytab_with, kinit_password, kinit_password_with};
+pub use init::{
+    Armor, Certificate, EtypeInfo, InitOptions, etype_info, kinit_certificate, kinit_keytab,
+    kinit_keytab_with, kinit_password, kinit_password_with,
+};
 pub use keytab::{Entries, KeySpec, Keytab, KeytabEntry, string_to_key};
 pub use password::{
     KRB5_KPASSWD_ACCESSDENIED, KRB5_KPASSWD_AUTHERROR, KRB5_KPASSWD_BAD_VERSION, KRB5_KPASSWD_HARDERROR,
     KRB5_KPASSWD_INITIAL_FLAG_NEEDED, KRB5_KPASSWD_MALFORMED, KRB5_KPASSWD_SOFTERROR, KRB5_KPASSWD_SUCCESS,
     PasswordError, change_password, change_password_at, change_password_keytab, change_password_keytab_at,
+    change_password_with,
 };
 pub use principal::Principal;
 pub use types::{Address, AuthData, EncType, KeyInfo, PrincipalType, TicketFlags, TicketTimes};

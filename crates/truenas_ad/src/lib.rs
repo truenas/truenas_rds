@@ -71,11 +71,12 @@ pub mod ping;
 pub mod schema;
 
 pub use directory::{
-    Account, ForestDomain, ForestMember, Group, TRUST_ATTRIBUTE_FOREST_TRANSITIVE,
-    TRUST_ATTRIBUTE_WITHIN_FOREST, TRUST_DIRECTION_INBOUND, TRUST_DIRECTION_OUTBOUND, TRUST_TYPE_UPLEVEL,
-    Trust, control, domain_scope, escape, forest_domains, token_groups,
+    Account, DIRSYNC, DirSync, ForestDomain, ForestMember, Group, NOTIFICATION,
+    TRUST_ATTRIBUTE_FOREST_TRANSITIVE, TRUST_ATTRIBUTE_WITHIN_FOREST, TRUST_DIRECTION_INBOUND,
+    TRUST_DIRECTION_OUTBOUND, TRUST_TYPE_UPLEVEL, Trust, control, current_time, dirsync, dirsync_flags,
+    dns_name, domain_scope, escape, forest_domains, notification, token_groups,
 };
 pub use error::{Error, Result};
-pub use locate::DomainController;
+pub use locate::{DomainController, Wanted};
 pub use ping::{DcFlags, Netlogon, Ping};
 pub use truenas_rds_common::sid::Sid;

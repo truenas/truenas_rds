@@ -16,6 +16,7 @@ pub struct Error {
     major: u32,
     minor: u32,
     message: Box<str>,
+    token: Box<[u8]>,
 }
 
 impl Error {
@@ -24,7 +25,29 @@ impl Error {
             major,
             minor: 0,
             message: message.into_boxed_str(),
+            token: Box::default(),
         }
+    }
+
+    pub(crate) fn refused(routine: RoutineError, message: &str) -> Error {
+        Error::synthetic(
+            (routine as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
+            message.to_owned(),
+        )
+    }
+
+    pub(crate) fn with_token(mut self, token: Vec<u8>) -> Error {
+        self.token = token.into_boxed_slice();
+        self
+    }
+
+    /// The token that a failed step of an acceptor owes the initiator, which
+    /// is empty unless the library wrote one. A Kerberos acceptor writes the
+    /// KRB-ERROR of RFC 4121 §4.1 for an initiator that asked for mutual
+    /// authentication. It carries the server's time, so an initiator whose
+    /// clock is skewed can correct it and try again.
+    pub fn token(&self) -> &[u8] {
+        &self.token
     }
 
     /// The raw major status.
@@ -186,6 +209,7 @@ pub(crate) fn capture(major: u32, minor: u32, mech: Option<&Oid>) -> Error {
         major,
         minor,
         message: message.into_boxed_str(),
+        token: Box::default(),
     }
 }
 
@@ -199,8 +223,8 @@ fn render(code: u32, kind: std::os::raw::c_int, mech: Option<&Oid>) -> String {
             length: 0,
             value: std::ptr::null_mut(),
         };
-        // SAFETY: out-parameters and a descriptor borrowed for the call;
-        // the returned buffer is released with the paired call below.
+        // SAFETY: the out-parameters and the descriptor live through the call,
+        // and the paired call below releases the buffer that it returns.
         let major = unsafe {
             ffi::gss_display_status(
                 &mut minor,

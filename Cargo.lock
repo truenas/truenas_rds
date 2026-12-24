@@ -93,6 +93,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -299,6 +305,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -419,6 +438,7 @@ dependencies = [
  "openssl",
  "tempfile",
  "truenas_dns",
+ "truenas_gssapi",
  "truenas_krb5",
  "truenas_ldap",
  "truenas_rds_common",
@@ -473,6 +493,7 @@ dependencies = [
  "truenas_gssapi",
  "truenas_krb5",
  "truenas_ldap",
+ "truenas_netlogon",
  "truenas_pac",
  "truenas_rds_common",
  "truenas_testkit",
@@ -483,6 +504,7 @@ name = "truenas_gssapi"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "openssl",
  "tempfile",
  "truenas_krb5",
  "truenas_pac",
@@ -494,11 +516,14 @@ name = "truenas_ipa"
 version = "0.1.0"
 dependencies = [
  "openssl",
+ "serde_json",
  "tempfile",
+ "truenas_dns",
  "truenas_ds_cache",
  "truenas_ds_client",
  "truenas_gssapi",
  "truenas_krb5",
+ "truenas_ktls",
  "truenas_ldap",
  "truenas_pac",
  "truenas_rds_common",
@@ -512,6 +537,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "libc",
+ "openssl",
  "tempfile",
  "truenas_testkit",
 ]
@@ -552,6 +578,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "truenas_netlogon"
+version = "0.1.0"
+dependencies = [
+ "openssl",
+ "truenas_dns",
+ "truenas_pac",
+ "truenas_rds_common",
+ "truenas_ros",
+ "truenas_testkit",
+]
+
+[[package]]
 name = "truenas_nss"
 version = "0.1.0"
 source = "git+https://github.com/truenas/truenas_ros_utils?rev=2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa#2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
@@ -572,6 +610,8 @@ name = "truenas_rds_common"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "openssl",
+ "truenas_ktls",
  "truenas_ros",
 ]
 
@@ -593,6 +633,7 @@ dependencies = [
  "openssl",
  "tempfile",
  "truenas_rds_common",
+ "truenas_ros",
 ]
 
 [[package]]
@@ -652,3 +693,9 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

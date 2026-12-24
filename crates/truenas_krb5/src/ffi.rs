@@ -3,7 +3,7 @@
 #![allow(non_camel_case_types)]
 #![allow(unsafe_code)]
 
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 
 pub type krb5_octet = u8;
 pub type krb5_int32 = i32;
@@ -109,6 +109,41 @@ pub const KRB5_CC_END: krb5_error_code = -1765328242;
 
 pub const KRB5_GC_NO_STORE: krb5_flags = 8;
 
+pub const KRB5_PRINCIPAL_PARSE_ENTERPRISE: c_int = 0x4;
+
+pub const KRB5_FAST_REQUIRED: krb5_flags = 0x0001;
+
+pub enum profile_struct {}
+pub type profile_t = *mut profile_struct;
+
+pub const PROF_NO_SECTION: c_long = -1_429_577_726;
+pub const PROF_NO_RELATION: c_long = -1_429_577_725;
+pub const PROFILE_ITER_LIST_SECTION: c_int = 0x0001;
+
+unsafe extern "C" {
+    pub fn krb5_get_profile(context: krb5_context, profile: *mut profile_t) -> krb5_error_code;
+    pub fn profile_release(profile: profile_t);
+    pub fn profile_get_values(
+        profile: profile_t,
+        names: *const *const c_char,
+        values: *mut *mut *mut c_char,
+    ) -> c_long;
+    pub fn profile_free_list(list: *mut *mut c_char);
+    pub fn profile_iterator_create(
+        profile: profile_t,
+        names: *const *const c_char,
+        flags: c_int,
+        iterator: *mut *mut c_void,
+    ) -> c_long;
+    pub fn profile_iterator(
+        iterator: *mut *mut c_void,
+        name: *mut *mut c_char,
+        value: *mut *mut c_char,
+    ) -> c_long;
+    pub fn profile_iterator_free(iterator: *mut *mut c_void);
+    pub fn profile_release_string(string: *mut c_char);
+}
+
 unsafe extern "C" {
     pub fn krb5_init_context(context: *mut krb5_context) -> krb5_error_code;
     pub fn krb5_get_default_config_files(filenames: *mut *mut *mut c_char) -> krb5_error_code;
@@ -119,9 +154,10 @@ unsafe extern "C" {
     pub fn krb5_get_error_message(ctx: krb5_context, code: krb5_error_code) -> *const c_char;
     pub fn krb5_free_error_message(ctx: krb5_context, msg: *const c_char);
 
-    pub fn krb5_parse_name(
+    pub fn krb5_parse_name_flags(
         context: krb5_context,
         name: *const c_char,
+        flags: c_int,
         principal_out: *mut krb5_principal,
     ) -> krb5_error_code;
     pub fn krb5_unparse_name(
@@ -207,6 +243,13 @@ unsafe extern "C" {
     pub fn krb5_cc_default(context: krb5_context, ccache: *mut krb5_ccache) -> krb5_error_code;
     pub fn krb5_cc_get_name(context: krb5_context, cache: krb5_ccache) -> *const c_char;
     pub fn krb5_cc_get_type(context: krb5_context, cache: krb5_ccache) -> *const c_char;
+    pub fn krb5_cc_new_unique(
+        context: krb5_context,
+        type_: *const c_char,
+        hint: *const c_char,
+        id: *mut krb5_ccache,
+    ) -> krb5_error_code;
+    pub fn krb5_cc_move(context: krb5_context, src: krb5_ccache, dst: krb5_ccache) -> krb5_error_code;
     pub fn krb5_cc_close(context: krb5_context, cache: krb5_ccache) -> krb5_error_code;
     pub fn krb5_cc_destroy(context: krb5_context, cache: krb5_ccache) -> krb5_error_code;
     pub fn krb5_cc_start_seq_get(
@@ -233,6 +276,38 @@ unsafe extern "C" {
         cache: krb5_ccache,
         principal: *mut krb5_principal,
     ) -> krb5_error_code;
+    pub fn krb5_cc_initialize(
+        context: krb5_context,
+        cache: krb5_ccache,
+        principal: krb5_principal,
+    ) -> krb5_error_code;
+    pub fn krb5_cc_store_cred(
+        context: krb5_context,
+        cache: krb5_ccache,
+        creds: *mut krb5_creds,
+    ) -> krb5_error_code;
+    pub fn krb5_get_etype_info(
+        context: krb5_context,
+        principal: krb5_principal,
+        opt: *mut krb5_get_init_creds_opt,
+        enctype_out: *mut krb5_enctype,
+        salt_out: *mut krb5_data,
+        s2kparams_out: *mut krb5_data,
+    ) -> krb5_error_code;
+    pub fn krb5_get_renewed_creds(
+        context: krb5_context,
+        creds: *mut krb5_creds,
+        client: krb5_principal,
+        ccache: krb5_ccache,
+        in_tkt_service: *const c_char,
+    ) -> krb5_error_code;
+    pub fn krb5_get_credentials(
+        context: krb5_context,
+        options: krb5_flags,
+        ccache: krb5_ccache,
+        in_creds: *mut krb5_creds,
+        out_creds: *mut *mut krb5_creds,
+    ) -> krb5_error_code;
 
     pub fn krb5_get_credentials_for_user(
         context: krb5_context,
@@ -255,7 +330,25 @@ unsafe extern "C" {
     ) -> krb5_error_code;
     pub fn krb5_get_init_creds_opt_set_tkt_life(opt: *mut krb5_get_init_creds_opt, tkt_life: krb5_deltat);
     pub fn krb5_get_init_creds_opt_set_forwardable(opt: *mut krb5_get_init_creds_opt, forwardable: c_int);
+    pub fn krb5_get_init_creds_opt_set_renew_life(opt: *mut krb5_get_init_creds_opt, renew_life: krb5_deltat);
+    pub fn krb5_get_init_creds_opt_set_pa(
+        context: krb5_context,
+        opt: *mut krb5_get_init_creds_opt,
+        attr: *const c_char,
+        value: *const c_char,
+    ) -> krb5_error_code;
     pub fn krb5_get_init_creds_opt_set_proxiable(opt: *mut krb5_get_init_creds_opt, proxiable: c_int);
+    pub fn krb5_get_init_creds_opt_set_canonicalize(opt: *mut krb5_get_init_creds_opt, canonicalize: c_int);
+    pub fn krb5_get_init_creds_opt_set_fast_ccache_name(
+        context: krb5_context,
+        opt: *mut krb5_get_init_creds_opt,
+        fast_ccache_name: *const c_char,
+    ) -> krb5_error_code;
+    pub fn krb5_get_init_creds_opt_set_fast_flags(
+        context: krb5_context,
+        opt: *mut krb5_get_init_creds_opt,
+        flags: krb5_flags,
+    ) -> krb5_error_code;
     pub fn krb5_change_password(
         context: krb5_context,
         creds: *mut krb5_creds,

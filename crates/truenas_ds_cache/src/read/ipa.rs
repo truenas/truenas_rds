@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,14 +14,14 @@ use truenas_rds_common::sid::Sid;
 use truenas_xdr::Strictness;
 
 use super::{
-    Callback, Fetched, Slot, certificate_keys, dn_key, each_batch, follow_renames, into_mirror, later,
-    mappings, mirrored, number, of, present, stream, text, texts,
+    Callback, Fetched, PAGE, Served, Slot, Store, aliases, certificate_keys, dn_key, each_batch, entry_name,
+    follow_renames, into_mirror, later, mappings, mirrored, number, of, present, staged, stream, text, texts,
 };
 use crate::config::{Domain, Kind};
 use crate::error::{Error, Result};
-use crate::mirror::{Class, Mirror};
+use crate::mirror::{Class, Mirror, Mirrored, Override};
 use crate::model::{Group, Identity, User};
-use crate::store::{Member, Staged, Staging};
+use crate::store::{Account, Member, Staged, Staging};
 
 pub(super) fn read(
     lp: &mut Loop,
@@ -41,19 +43,169 @@ pub(super) fn read(
         Ok(since) => since.map(|mark| mark.usn),
         Err(error) => return later(lp, done, Err(error)),
     };
-    if !domain.certificates {
-        return read_users(lp, domain, ldap, slot, since, position, Vec::new(), done);
-    }
     let base = ipa.base.clone();
-    trusted_cas(
+    let (name, viewing) = (domain.name.clone(), Rc::clone(&slot));
+    view(
         lp,
         ldap,
-        &base,
-        Box::new(move |lp, cas| match cas {
-            Ok(cas) => read_users(lp, domain, ldap, slot, since, position, cas, done),
-            Err(error) => done(lp, Err(error)),
+        name,
+        viewing,
+        Box::new(move |lp, viewed| {
+            if let Err(error) = viewed {
+                return done(lp, Err(error));
+            }
+            if !domain.certificates {
+                return read_users(lp, domain, ldap, slot, since, position, Vec::new(), done);
+            }
+            trusted_cas(
+                lp,
+                ldap,
+                &base,
+                Box::new(move |lp, cas| match cas {
+                    Ok(cas) => read_users(lp, domain, ldap, slot, since, position, cas, done),
+                    Err(error) => done(lp, Err(error)),
+                }),
+            );
         }),
     );
+}
+
+const OVERRIDES: [&str; 9] = [
+    "ipaAnchorUUID",
+    "objectClass",
+    "uid",
+    "uidNumber",
+    "gidNumber",
+    "gecos",
+    "homeDirectory",
+    "loginShell",
+    "cn",
+];
+
+fn view(lp: &mut Loop, ldap: Ldap, domain: String, slot: Slot, done: Callback<()>) {
+    let (name, kept) = (domain.clone(), Rc::clone(&slot));
+    staged(
+        lp,
+        &slot,
+        "the clearing of an ID view",
+        move |staging| staging.mirror().clear_view(&name),
+        move |lp, cleared| match cleared {
+            Ok(()) => assigned_view(lp, ldap, domain, kept, done),
+            Err(error) => done(lp, Err(error)),
+        },
+    );
+}
+
+fn assigned_view(lp: &mut Loop, ldap: Ldap, domain: String, slot: Slot, done: Callback<()>) {
+    ldap.whoami(lp, move |lp, who| {
+        let bound = match who {
+            Ok(who) => who.strip_prefix("dn:").map(|dn| dn.trim_start().to_owned()),
+            Err(error) => return done(lp, Err(Error::Ldap(error))),
+        };
+        let Some(bound) = bound else {
+            return done(lp, Ok(()));
+        };
+        let query = Query {
+            attributes: &["ipaAssignedIDView"],
+            ..Query::new(&bound, Scope::Base, "(objectClass=*)")
+        };
+        ldap.search(lp, &query, move |lp, found| {
+            let view = match found {
+                Ok(found) => found
+                    .entries
+                    .first()
+                    .and_then(|entry| text(entry, "ipaAssignedIDView")),
+                Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => None,
+                Err(error) => return done(lp, Err(Error::Ldap(error))),
+            };
+            let Some(view) = view else {
+                return done(lp, Ok(()));
+            };
+            let query = Query {
+                attributes: &OVERRIDES,
+                ..Query::new(&view, Scope::OneLevel, "(objectClass=ipaOverrideAnchor)")
+            };
+            let failed: Rc<RefCell<Option<Error>>> = Rc::default();
+            let (into, pages, named) = (Rc::clone(&failed), Rc::clone(&slot), domain.clone());
+            ldap.pages(
+                lp,
+                &query,
+                PAGE,
+                move |lp, found, next| {
+                    if let Some(uri) = found.references.first().and_then(|uris| uris.first()) {
+                        into.borrow_mut().get_or_insert(Error::Referred(uri.clone()));
+                        return next.stop(lp);
+                    }
+                    let (page, failing, of) =
+                        (overrides(&named, &found.entries), Rc::clone(&into), named.clone());
+                    staged(
+                        lp,
+                        &pages,
+                        "the store of a page of an ID view",
+                        move |staging| staging.mirror().put_view(&of, &page),
+                        move |lp, put| match put {
+                            Ok(()) => next.more(lp),
+                            Err(error) => {
+                                failing.borrow_mut().get_or_insert(error);
+                                next.stop(lp);
+                            }
+                        },
+                    );
+                },
+                move |lp, walked| match (walked, failed.take()) {
+                    (_, Some(error)) => done(lp, Err(error)),
+                    (Ok(()), None) => done(lp, Ok(())),
+                    (Err(error), None) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => staged(
+                        lp,
+                        &slot,
+                        "the clearing of an ID view",
+                        move |staging| staging.mirror().clear_view(&domain),
+                        done,
+                    ),
+                    (Err(error), None) => done(lp, Err(Error::Ldap(error))),
+                },
+            );
+        });
+    });
+}
+
+fn overrides(domain: &str, entries: &[Entry]) -> Vec<Override> {
+    let mut found = Vec::new();
+    for entry in entries {
+        let Some(anchor) = text(entry, "ipaAnchorUUID") else {
+            continue;
+        };
+        let Some(rest) = anchor.strip_prefix(":IPA:") else {
+            continue;
+        };
+        let Some((of, unique_id)) = rest.split_once(':') else {
+            continue;
+        };
+        if !of.eq_ignore_ascii_case(domain) {
+            continue;
+        }
+        let classes = texts(entry, "objectClass");
+        let group = classes
+            .iter()
+            .any(|class| class.eq_ignore_ascii_case("ipaGroupOverride"));
+        let user = classes
+            .iter()
+            .any(|class| class.eq_ignore_ascii_case("ipaUserOverride"));
+        if group == user {
+            continue;
+        }
+        found.push(Override {
+            anchor: unique_id.to_owned(),
+            group,
+            name: text(entry, if group { "cn" } else { "uid" }),
+            id: number(entry, if group { "gidNumber" } else { "uidNumber" }),
+            gid: if group { None } else { number(entry, "gidNumber") },
+            gecos: if group { None } else { text(entry, "gecos") },
+            home: if group { None } else { text(entry, "homeDirectory") },
+            shell: if group { None } else { text(entry, "loginShell") },
+        });
+    }
+    found
 }
 
 fn trusted_cas(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<Vec<u8>>>) {
@@ -63,29 +215,28 @@ fn trusted_cas(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<Vec<u8>
         ..Query::new(&store, Scope::OneLevel, "(objectClass=ipaCertificate)")
     };
     let single = format!("cn=CAcert,cn=ipa,cn=etc,{base}");
-    ldap.search(lp, &query, move |lp, found| {
-        let cas: Vec<Vec<u8>> = match found {
-            Ok(found) => found
+    ldap.search(lp, &query, move |lp, found| match found {
+        Ok(found) => {
+            let cas = found
                 .entries
                 .iter()
                 .filter(|entry| trusted_for_clients(entry))
                 .flat_map(ca_certificates)
-                .collect(),
-            Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => Vec::new(),
-            Err(error) => return done(lp, Err(Error::Ldap(error))),
-        };
-        if !cas.is_empty() {
-            return done(lp, Ok(cas));
+                .collect();
+            done(lp, Ok(cas))
         }
-        let query = Query {
-            attributes: &["cACertificate;binary"],
-            ..Query::new(&single, Scope::Base, "(objectClass=*)")
-        };
-        ldap.search(lp, &query, move |lp, found| match found {
-            Ok(found) => done(lp, Ok(found.entries.iter().flat_map(ca_certificates).collect())),
-            Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => done(lp, Ok(Vec::new())),
-            Err(error) => done(lp, Err(Error::Ldap(error))),
-        });
+        Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => {
+            let query = Query {
+                attributes: &["cACertificate;binary"],
+                ..Query::new(&single, Scope::Base, "(objectClass=*)")
+            };
+            ldap.search(lp, &query, move |lp, found| match found {
+                Ok(found) => done(lp, Ok(found.entries.iter().flat_map(ca_certificates).collect())),
+                Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => done(lp, Ok(Vec::new())),
+                Err(error) => done(lp, Err(Error::Ldap(error))),
+            });
+        }
+        Err(error) => done(lp, Err(Error::Ldap(error))),
     });
 }
 
@@ -133,6 +284,8 @@ fn read_users(
         "ipaNTSecurityIdentifier",
         "ipaUniqueID",
         "displayName",
+        "krbCanonicalName",
+        "krbPrincipalName",
     ];
     if domain.certificates {
         attributes.push("userCertificate;binary");
@@ -143,6 +296,7 @@ fn read_users(
     };
     let name: Arc<str> = Arc::from(domain.name.as_str());
     let making = Arc::clone(&name);
+    let store = into_mirror(&domain);
     let groups_slot = Rc::clone(&slot);
     stream(
         lp,
@@ -152,13 +306,14 @@ fn read_users(
         None,
         &slot,
         move |accounts| Ok(mirrored(&making, Class::Account, accounts, unique_id)),
-        into_mirror,
+        store,
         Box::new(move |lp, read| {
             if let Err(error) = read {
                 return done(lp, Err(error));
             }
             let groups = Groups {
                 name,
+                store,
                 base: groups_base,
                 since,
                 position,
@@ -171,6 +326,7 @@ fn read_users(
 
 struct Groups {
     name: Arc<str>,
+    store: Store<Mirrored>,
     base: String,
     since: Option<u64>,
     position: Vec<u8>,
@@ -182,6 +338,7 @@ const GROUPS: &str = "(|(objectClass=ipaUserGroup)(objectClass=posixGroup))";
 fn read_groups(lp: &mut Loop, groups: Groups, ldap: Ldap, groups_slot: &Slot, done: Callback<Fetched>) {
     let Groups {
         name,
+        store,
         base,
         since,
         position,
@@ -206,7 +363,7 @@ fn read_groups(lp: &mut Loop, groups: Groups, ldap: Ldap, groups_slot: &Slot, do
         Some(Rc::from("member")),
         groups_slot,
         move |entries| Ok(mirrored(&name, Class::Group, entries, unique_id)),
-        into_mirror,
+        store,
         Box::new(move |lp, read| {
             done(
                 lp,
@@ -284,6 +441,10 @@ pub(super) fn position(lp: &mut Loop, ldap: Ldap, server: String, done: Callback
     });
 }
 
+pub(super) fn marked_server(mark: &[u8]) -> Option<String> {
+    decode_mark(mark).ok().map(|mark| mark.server)
+}
+
 pub(super) fn continues(mark: &[u8], position: &[u8]) -> bool {
     match (decode_mark(mark), decode_mark(position)) {
         (Ok(mark), Ok(position)) => mark.server == position.server && position.usn >= mark.usn,
@@ -349,26 +510,45 @@ pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain) ->
         } else {
             Default::default()
         };
-        let users = users(domain, &accounts)?;
-        let mapped = mappings(&keys, users.iter().map(|(dn, user)| (dn, &user.name)));
-        staging.add_users(&users)?;
+        let anchors = accounts.iter().filter_map(|account| account.first("ipaUniqueID"));
+        let views = mirror.view_of(&domain.name, Class::Account, anchors)?;
+        let (users, unserved) = users(domain, &accounts, &views)?;
+        let named = users
+            .iter()
+            .filter_map(|account| account.user.as_ref().map(|user| (&account.dn, &user.name)));
+        let mapped = mappings(&keys, named);
+        staging.add_accounts(&users, &unserved)?;
         staging.add_certificates(&mapped)
     })?;
     staging.index_users()?;
     each_batch(mirror, &domain.name, Class::Group, |mut entries| {
         follow_renames(mirror, &domain.name, &mut entries, "member")?;
-        staging.add_groups(&groups(domain, &entries)?)
+        let anchors = entries.iter().filter_map(|entry| entry.first("ipaUniqueID"));
+        let views = mirror.view_of(&domain.name, Class::Group, anchors)?;
+        let (staged, unserved) = groups(domain, &entries, &views)?;
+        staging.add_groups(&staged, &unserved)
     })
 }
 
-fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<(String, User)>> {
+fn users(domain: &Domain, accounts: &[Entry], views: &Views) -> Result<Served<Account>> {
     let mut users = Vec::new();
+    let mut unserved = Vec::new();
     for account in accounts {
+        let view = overridden(account, views);
+        let chosen = entry_name(account, "uid");
+        let aliases = chosen
+            .as_deref()
+            .map_or_else(Vec::new, |chosen| aliases(account, "uid", chosen));
         let (Some(name), Some(uid), Some(gid)) = (
-            text(account, "uid"),
-            id(account, "uidNumber"),
-            id(account, "gidNumber"),
+            view.and_then(|view| view.name.clone()).or(chosen),
+            view.and_then(|view| view.id)
+                .or_else(|| number(account, "uidNumber"))
+                .filter(|id| *id != 0),
+            view.and_then(|view| view.gid)
+                .or_else(|| number(account, "gidNumber"))
+                .filter(|id| *id != 0),
         ) else {
+            unserved.extend(nt_sid(account));
             continue;
         };
         let user = User {
@@ -376,23 +556,70 @@ fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<(String, User)>> {
             name,
             uid,
             gid,
-            gecos: text(account, "gecos")
+            gecos: view
+                .and_then(|view| view.gecos.clone())
+                .or_else(|| text(account, "gecos"))
                 .or_else(|| text(account, "cn"))
                 .unwrap_or_default(),
-            home: text(account, "homeDirectory").unwrap_or_default(),
-            shell: text(account, "loginShell").unwrap_or_default(),
+            home: view
+                .and_then(|view| view.home.clone())
+                .or_else(|| text(account, "homeDirectory"))
+                .unwrap_or_default(),
+            shell: view
+                .and_then(|view| view.shell.clone())
+                .or_else(|| text(account, "loginShell"))
+                .unwrap_or_default(),
             display_name: text(account, "displayName"),
+            principal: principal(account),
             identity: identity(domain, account)?,
         };
-        users.push((dn_key(&account.dn), user));
+        users.push(Account {
+            dn: dn_key(&account.dn),
+            name: user.name.clone(),
+            user: Some(user),
+            member: true,
+            primary: None,
+            aliases,
+        });
     }
-    Ok(users)
+    Ok((users, unserved))
 }
 
-fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
+fn principal(account: &Entry) -> Option<String> {
+    text(account, "krbCanonicalName").or_else(|| match texts(account, "krbPrincipalName").as_slice() {
+        [principal] => Some(principal.clone()),
+        _ => None,
+    })
+}
+
+fn nt_sid(entry: &Entry) -> Option<Sid> {
+    text(entry, "ipaNTSecurityIdentifier").and_then(|value| value.parse().ok())
+}
+
+type Views = HashMap<String, Override>;
+
+fn overridden<'v>(entry: &Entry, views: &'v Views) -> Option<&'v Override> {
+    if views.is_empty() {
+        return None;
+    }
+    views.get(&entry.first("ipaUniqueID")?.to_ascii_lowercase())
+}
+
+fn groups(domain: &Domain, entries: &[Entry], views: &Views) -> Result<Served<Staged>> {
     let mut staged = Vec::new();
+    let mut unserved = Vec::new();
     for entry in entries {
-        let group = match (text(entry, "cn"), id(entry, "gidNumber")) {
+        let view = overridden(entry, views);
+        let chosen = entry_name(entry, "cn");
+        let aliases = chosen
+            .as_deref()
+            .map_or_else(Vec::new, |chosen| aliases(entry, "cn", chosen));
+        let name = view.and_then(|view| view.name.clone()).or(chosen);
+        let gid = view
+            .and_then(|view| view.id)
+            .or_else(|| number(entry, "gidNumber"))
+            .filter(|id| *id != 0);
+        let group = match (name, gid) {
             (Some(name), Some(gid)) => Some(Group {
                 domain: domain.name.clone(),
                 name,
@@ -402,6 +629,9 @@ fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
             }),
             _ => None,
         };
+        if group.is_none() {
+            unserved.extend(nt_sid(entry));
+        }
         staged.push(Staged {
             dn: dn_key(&entry.dn),
             group,
@@ -410,13 +640,10 @@ fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
                 .map(|member| Member::Dn(dn_key(member)))
                 .collect(),
             primaries_of: None,
+            aliases,
         });
     }
-    Ok(staged)
-}
-
-fn id(entry: &Entry, name: &str) -> Option<u32> {
-    number(entry, name).filter(|id| *id != 0)
+    Ok((staged, unserved))
 }
 
 fn identity(domain: &Domain, entry: &Entry) -> Result<Identity> {
@@ -436,10 +663,42 @@ fn identity(domain: &Domain, entry: &Entry) -> Result<Identity> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mark, changed, continues, decode_mark, encode_mark, groups, users};
+    use std::borrow::Cow;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use truenas_ldap::client::{Attribute, Entry, Ldap, Loop, Resolver, Url};
+    use truenas_ldap::{
+        ExtendedResponse, LdapResult, Message, Op, PagedResults, PartialAttribute, ResultCode, Scope,
+        SearchResultEntry,
+    };
+    use truenas_testkit::event_loop::{new_loop, turn_until, wait};
+
+    use super::{
+        Mark, Views, changed, continues, decode_mark, encode_mark, groups, overrides, trusted_cas, users,
+        view,
+    };
+    use truenas_rds_common::sid::Sid;
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use crate::config::Config;
-    use crate::store::Member;
-    use truenas_ldap::client::{Attribute, Entry};
+    use crate::mirror::{Class, Mirror, Override};
+    use crate::read::tests::entry_of;
+    use crate::store::{Member, Staging};
+
+    fn views(overrides: &[&Override], group: bool) -> Views {
+        let mut views = Views::new();
+        for view in overrides.iter().filter(|view| view.group == group) {
+            views
+                .entry(view.anchor.to_ascii_lowercase())
+                .or_insert_with(|| (*view).clone());
+        }
+        views
+    }
 
     fn entry(dn: &str, attributes: &[(&str, &str)]) -> Entry {
         Entry {
@@ -465,30 +724,588 @@ mod tests {
             ),
             entry(
                 "uid=b,dc=x",
-                &[("uid", "b"), ("uidNumber", "0"), ("gidNumber", "1001")],
+                &[
+                    ("uid", "b"),
+                    ("uidNumber", "0"),
+                    ("gidNumber", "1001"),
+                    ("ipaNTSecurityIdentifier", "S-1-5-21-4-5-6-1002"),
+                ],
             ),
             entry(
                 "uid=c,dc=x",
                 &[("uid", "c"), ("uidNumber", "1002"), ("gidNumber", "0")],
             ),
         ];
-        let found = users(domain, &accounts).unwrap();
+        let (found, unserved) = users(domain, &accounts, &views(&[], false)).unwrap();
+        assert_eq!(unserved, ["S-1-5-21-4-5-6-1002".parse::<Sid>().unwrap()]);
         let names: Vec<(&str, &str)> = found
             .iter()
-            .map(|(dn, user)| (dn.as_str(), user.name.as_str()))
+            .map(|account| (account.dn.as_str(), account.name.as_str()))
             .collect();
         assert_eq!(names, [("uid=a,dc=x", "a")]);
-        let staged = groups(
+        let (staged, unserved) = groups(
             domain,
             &[entry(
                 "cn=g,dc=x",
-                &[("cn", "g"), ("gidNumber", "0"), ("member", "uid=a,dc=x")],
+                &[
+                    ("cn", "g"),
+                    ("gidNumber", "0"),
+                    ("member", "uid=a,dc=x"),
+                    ("ipaNTSecurityIdentifier", "S-1-5-21-4-5-6-1003"),
+                ],
             )],
+            &views(&[], true),
         )
         .unwrap();
+        assert_eq!(unserved, ["S-1-5-21-4-5-6-1003".parse::<Sid>().unwrap()]);
         assert_eq!(staged.len(), 1);
         assert!(staged[0].group.is_none());
         assert_eq!(staged[0].members, [Member::Dn("uid=a,dc=x".to_owned())]);
+    }
+
+    /// The `id_override` record in the crate doc: an override of the host's view holds `:IPA:`, the domain
+    /// and the entry's `ipaUniqueID` in its `ipaAnchorUUID`, and one of another domain or of an AD entry,
+    /// `:SID:`, is passed over.
+    #[test]
+    fn the_overrides_of_a_view() {
+        let user = (
+            "objectClass",
+            &["top", "ipaOverrideAnchor", "ipaUserOverride"][..],
+        );
+        let group = (
+            "objectClass",
+            &["top", "ipaOverrideAnchor", "ipaGroupOverride"][..],
+        );
+        let entries = [
+            entry_of(
+                "ipaanchoruuid=a",
+                &[
+                    ("ipaAnchorUUID", &[":IPA:IPA.example:u1"]),
+                    user,
+                    ("uidNumber", &["5001"]),
+                    ("gidNumber", &["5002"]),
+                    ("loginShell", &["/bin/zsh"]),
+                    ("homeDirectory", &["/home/viewed"]),
+                    ("gecos", &["Viewed"]),
+                    ("uid", &["renamed"]),
+                ],
+            ),
+            entry_of(
+                "ipaanchoruuid=b",
+                &[
+                    ("ipaAnchorUUID", &[":IPA:ipa.example:g1"]),
+                    group,
+                    ("gidNumber", &["6001"]),
+                    ("cn", &["staff"]),
+                ],
+            ),
+            entry_of(
+                "ipaanchoruuid=c",
+                &[("ipaAnchorUUID", &[":SID:S-1-5-21-1-2-3-1104"]), user],
+            ),
+            entry_of(
+                "ipaanchoruuid=d",
+                &[("ipaAnchorUUID", &[":IPA:other.example:u1"]), user],
+            ),
+        ];
+        assert_eq!(
+            overrides("ipa.example", &entries),
+            [
+                Override {
+                    anchor: "u1".to_owned(),
+                    group: false,
+                    name: Some("renamed".to_owned()),
+                    id: Some(5001),
+                    gid: Some(5002),
+                    gecos: Some("Viewed".to_owned()),
+                    home: Some("/home/viewed".to_owned()),
+                    shell: Some("/bin/zsh".to_owned()),
+                },
+                Override {
+                    anchor: "g1".to_owned(),
+                    group: true,
+                    name: Some("staff".to_owned()),
+                    id: Some(6001),
+                    ..Override::default()
+                },
+            ]
+        );
+    }
+
+    /// The `id_override` record in the crate doc: an override replaces what it gives of the entry whose
+    /// `ipaUniqueID` it names, and the rest is the directory's.
+    #[test]
+    fn a_view_applied() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let domain = &config.domains[0];
+        let accounts = [
+            entry_of(
+                "uid=a,dc=x",
+                &[
+                    ("uid", &["a"]),
+                    ("uidNumber", &["1001"]),
+                    ("gidNumber", &["1001"]),
+                    ("loginShell", &["/bin/sh"]),
+                    ("cn", &["A"]),
+                    ("ipaUniqueID", &["u1"]),
+                ],
+            ),
+            entry_of(
+                "uid=b,dc=x",
+                &[
+                    ("uid", &["b"]),
+                    ("uidNumber", &["1002"]),
+                    ("gidNumber", &["1002"]),
+                    ("ipaUniqueID", &["u2"]),
+                ],
+            ),
+        ];
+        let overrides = [
+            Override {
+                anchor: "U1".to_owned(),
+                name: Some("renamed".to_owned()),
+                id: Some(5001),
+                shell: Some("/bin/zsh".to_owned()),
+                ..Override::default()
+            },
+            Override {
+                anchor: "u2".to_owned(),
+                group: true,
+                id: Some(7),
+                ..Override::default()
+            },
+            Override {
+                anchor: "g1".to_owned(),
+                group: true,
+                name: Some("staff".to_owned()),
+                id: Some(6001),
+                ..Override::default()
+            },
+        ];
+        let (found, _) = users(domain, &accounts, &views(&overrides.each_ref(), false)).unwrap();
+        let shown: Vec<(&str, u32, u32, &str, &str)> = found
+            .iter()
+            .filter_map(|account| account.user.as_ref())
+            .map(|user| {
+                (
+                    user.name.as_str(),
+                    user.uid,
+                    user.gid,
+                    user.shell.as_str(),
+                    user.gecos.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("renamed", 5001, 1001, "/bin/zsh", "A"),
+                ("b", 1002, 1002, "", "")
+            ]
+        );
+        let (staged, _) = groups(
+            domain,
+            &[
+                entry_of(
+                    "cn=g,dc=x",
+                    &[("cn", &["g"]), ("gidNumber", &["1500"]), ("ipaUniqueID", &["g1"])],
+                ),
+                entry_of(
+                    "cn=h,dc=x",
+                    &[("cn", &["h"]), ("gidNumber", &["1501"]), ("ipaUniqueID", &["u1"])],
+                ),
+            ],
+            &views(&overrides.each_ref(), true),
+        )
+        .unwrap();
+        let named: Vec<(&str, u32)> = staged
+            .iter()
+            .filter_map(|staged| staged.group.as_ref())
+            .map(|group| (group.name.as_str(), group.gid))
+            .collect();
+        assert_eq!(named, [("staff", 6001), ("h", 1501)]);
+    }
+
+    /// RFC 4512 §2.3.1, under which an entry's RDN holds one of the entry's own values of each attribute that
+    /// it names: of a FreeIPA user's several values of `uid` and a group's several values of `cn`, the one in
+    /// the RDN is the entry's name.
+    #[test]
+    fn of_several_names_the_one_in_the_rdn() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let domain = &config.domains[0];
+        let account = entry_of(
+            "uid=jsmith,cn=users,cn=accounts,dc=x",
+            &[
+                ("uid", &["jdoe", "jsmith"]),
+                ("uidNumber", &["2000"]),
+                ("gidNumber", &["2000"]),
+            ],
+        );
+        let (found, _) = users(domain, &[account], &views(&[], false)).unwrap();
+        let names: Vec<&str> = found.iter().map(|account| account.name.as_str()).collect();
+        assert_eq!(names, ["jsmith"]);
+        let group = entry_of(
+            "cn=admins,cn=groups,cn=accounts,dc=x",
+            &[("cn", &["staff", "admins"]), ("gidNumber", &["3000"])],
+        );
+        let (staged, _) = groups(domain, &[group], &views(&[], true)).unwrap();
+        let named = staged[0].group.as_ref().map(|group| group.name.as_str());
+        assert_eq!(named, Some("admins"));
+    }
+
+    /// RFC 4512 §2.3.1 and the readers in the crate doc: the values of a FreeIPA user's `uid` or a group's
+    /// `cn` other than the one in its RDN are its aliases, and an ID view's name for the entry changes none
+    /// of them.
+    #[test]
+    fn the_other_values_of_a_name_are_aliases() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let domain = &config.domains[0];
+        let account = |unique_id: &str| {
+            entry_of(
+                "uid=jsmith,cn=users,cn=accounts,dc=x",
+                &[
+                    ("uid", &["jdoe", "jsmith"]),
+                    ("uidNumber", &["2000"]),
+                    ("gidNumber", &["2000"]),
+                    ("ipaUniqueID", &[unique_id]),
+                ],
+            )
+        };
+        let renamed = Override {
+            anchor: "u1".to_owned(),
+            name: Some("renamed".to_owned()),
+            ..Override::default()
+        };
+        let (found, _) = users(
+            domain,
+            &[account("u1"), account("u2")],
+            &views(&[&renamed], false),
+        )
+        .unwrap();
+        let named: Vec<(&str, &[String])> = found
+            .iter()
+            .map(|account| (account.name.as_str(), &account.aliases[..]))
+            .collect();
+        let jdoe = ["jdoe".to_owned()];
+        assert_eq!(named, [("renamed", &jdoe[..]), ("jsmith", &jdoe[..])]);
+        let group = entry_of(
+            "cn=admins,cn=groups,cn=accounts,dc=x",
+            &[("cn", &["staff", "admins"]), ("gidNumber", &["3000"])],
+        );
+        let (staged, _) = groups(domain, &[group], &views(&[], true)).unwrap();
+        assert_eq!(staged[0].aliases, ["staff"]);
+    }
+
+    /// The `krbCanonicalName` and `krbPrincipalName` of FreeIPA's schema: a user's principal is its canonical
+    /// name where it has one, or else its one principal name, and it has none where it has several principal
+    /// names and no canonical one, since a server may give them in any order.
+    #[test]
+    fn a_users_principal() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let account = |uid: &str, principals: &[(&str, &[&str])]| {
+            let ids = [
+                ("uid", &[uid][..]),
+                ("uidNumber", &["2000"]),
+                ("gidNumber", &["2000"]),
+            ];
+            entry_of(&format!("uid={uid},dc=x"), &[&ids[..], principals].concat())
+        };
+        let accounts = [
+            account(
+                "a",
+                &[
+                    ("krbCanonicalName", &["a@IPA.EXAMPLE"]),
+                    ("krbPrincipalName", &["alias@IPA.EXAMPLE", "a@IPA.EXAMPLE"]),
+                ],
+            ),
+            account("b", &[("krbPrincipalName", &["b@IPA.EXAMPLE"])]),
+            account(
+                "c",
+                &[("krbPrincipalName", &["c@IPA.EXAMPLE", "cee@IPA.EXAMPLE"])],
+            ),
+            account("d", &[]),
+        ];
+        let (found, _) = users(&config.domains[0], &accounts, &views(&[], false)).unwrap();
+        let principals: Vec<Option<&str>> = found
+            .iter()
+            .filter_map(|account| account.user.as_ref())
+            .map(|user| user.principal.as_deref())
+            .collect();
+        assert_eq!(
+            principals,
+            [Some("a@IPA.EXAMPLE"), Some("b@IPA.EXAMPLE"), None, None]
+        );
+    }
+
+    fn found<'a>(dn: &'a str, attributes: &[(&'a str, &[&'a str])]) -> Op<'a> {
+        Op::SearchResultEntry(SearchResultEntry {
+            dn: Cow::Borrowed(dn),
+            attributes: attributes
+                .iter()
+                .map(|(name, values)| PartialAttribute {
+                    name: Cow::Borrowed(*name),
+                    values: values
+                        .iter()
+                        .map(|value| Cow::Borrowed(value.as_bytes()))
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    /// RFC 2696 §3: the overrides of the host's view go into the mirror a page at a time, once the view that
+    /// it held is cleared, and RFC 4511 §4.1.9 and Appendix A.1, `noSuchObject` for a view that is gone,
+    /// which holds no overrides. RFC 4532 §2.2: the host's entry is searched from the DN of the "Who am I?"
+    /// answer, which follows `dn:` at once or after a space.
+    #[test]
+    fn the_overrides_of_a_view_come_a_page_at_a_time() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Staging::begin(dir.path()).unwrap();
+        let mirror = staging.mirror().clone();
+        let old = Override {
+            anchor: "old".to_owned(),
+            id: Some(1),
+            ..Override::default()
+        };
+        mirror.put_view("ipa.example", &[old]).unwrap();
+        let slot = Rc::new(RefCell::new(Some(staging)));
+        let held = |mirror: &Mirror, class: Class, anchor: &str| {
+            let found = mirror.view_of("ipa.example", class, [anchor]).unwrap();
+            found.get(anchor).cloned()
+        };
+        let watched = mirror.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let user = ["ipaOverrideAnchor", "ipaUserOverride"];
+            let group = ["ipaOverrideAnchor", "ipaGroupOverride"];
+            let (mut views, mut asked) = (["cn=v,dc=x", "cn=gone,dc=x"].into_iter(), Vec::new());
+            let mut whoami = [&b"dn:fqdn=h.ipa.example,dc=x"[..], b"dn: fqdn=h.ipa.example,dc=x"].into_iter();
+            while let Some(bytes) = truenas_testkit::ber_message(&mut stream) {
+                let message = Message::decode(&bytes).unwrap();
+                let done = |code, cookie: Option<&'static [u8]>| Message {
+                    id: message.id,
+                    op: Op::SearchResultDone(LdapResult::new(code)),
+                    controls: cookie
+                        .map(|cookie| {
+                            PagedResults {
+                                size: 0,
+                                cookie: Cow::Borrowed(cookie),
+                            }
+                            .control(false)
+                        })
+                        .into_iter()
+                        .collect(),
+                };
+                let answer = |op| Message {
+                    id: message.id,
+                    op,
+                    controls: Vec::new(),
+                };
+                let out = match &message.op {
+                    Op::ExtendedRequest(_) => vec![answer(Op::ExtendedResponse(ExtendedResponse {
+                        result: LdapResult::new(ResultCode::SUCCESS),
+                        name: None,
+                        value: Some(Cow::Borrowed(whoami.next().unwrap())),
+                    }))],
+                    Op::SearchRequest(request) if request.scope == Scope::Base => {
+                        assert_eq!(request.base.as_ref(), "fqdn=h.ipa.example,dc=x");
+                        vec![
+                            answer(found(
+                                "fqdn=h.ipa.example,dc=x",
+                                &[("ipaAssignedIDView", &[views.next().unwrap()])],
+                            )),
+                            done(ResultCode::SUCCESS, None),
+                        ]
+                    }
+                    Op::SearchRequest(request) => {
+                        let cookie = PagedResults::find(&message.controls).unwrap().unwrap().cookie;
+                        let page = (
+                            held(&watched, Class::Account, "u1").is_some(),
+                            held(&watched, Class::Account, "old").is_some(),
+                        );
+                        asked.push((request.base.to_string(), cookie.to_vec(), page));
+                        match (request.base.as_ref(), &cookie[..]) {
+                            ("cn=gone,dc=x", _) => vec![done(ResultCode::NO_SUCH_OBJECT, None)],
+                            (_, b"") => vec![
+                                answer(found(
+                                    "ipaanchoruuid=a,cn=v,dc=x",
+                                    &[
+                                        ("ipaAnchorUUID", &[":IPA:ipa.example:u1"]),
+                                        ("objectClass", &user),
+                                        ("uidNumber", &["5001"]),
+                                    ],
+                                )),
+                                done(ResultCode::SUCCESS, Some(b"1")),
+                            ],
+                            _ => vec![
+                                answer(found(
+                                    "ipaanchoruuid=b,cn=v,dc=x",
+                                    &[
+                                        ("ipaAnchorUUID", &[":IPA:ipa.example:g1"]),
+                                        ("objectClass", &group),
+                                        ("gidNumber", &["6001"]),
+                                        ("cn", &["staff"]),
+                                    ],
+                                )),
+                                done(ResultCode::SUCCESS, Some(b"")),
+                            ],
+                        }
+                    }
+                    _ => break,
+                };
+                for message in out {
+                    stream.write_all(&message.encode()).unwrap();
+                }
+            }
+            asked
+        });
+        let url: Url = format!("ldap://127.0.0.1:{port}").parse().unwrap();
+        let ldap: Ldap = wait(&mut lp, |lp, answer| {
+            Ldap::connect(lp, &Resolver::new(Vec::new()), &url, None, move |lp, ldap| {
+                answer(lp, ldap.unwrap())
+            });
+        });
+        let read = |lp: &mut Loop| {
+            wait(lp, |lp, answer| {
+                view(
+                    lp,
+                    ldap,
+                    "ipa.example".to_owned(),
+                    Rc::clone(&slot),
+                    Box::new(move |lp, viewed| answer(lp, viewed)),
+                )
+            })
+        };
+        read(&mut lp).unwrap();
+        let u1 = Override {
+            anchor: "u1".to_owned(),
+            id: Some(5001),
+            ..Override::default()
+        };
+        let g1 = Override {
+            anchor: "g1".to_owned(),
+            group: true,
+            name: Some("staff".to_owned()),
+            id: Some(6001),
+            ..Override::default()
+        };
+        assert_eq!(held(&mirror, Class::Account, "u1"), Some(u1));
+        assert_eq!(held(&mirror, Class::Group, "g1"), Some(g1));
+        assert_eq!(held(&mirror, Class::Account, "old"), None);
+        read(&mut lp).unwrap();
+        assert_eq!(held(&mirror, Class::Account, "u1"), None);
+        assert_eq!(held(&mirror, Class::Group, "g1"), None);
+        ldap.unbind(&mut lp);
+        turn_until(&mut lp, Duration::from_secs(60), || server.is_finished());
+        let asked = server.join().unwrap();
+        let asked: Vec<(&str, &[u8], (bool, bool))> = asked
+            .iter()
+            .map(|(base, cookie, page)| (base.as_str(), &cookie[..], *page))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("cn=v,dc=x", &b""[..], (false, false)),
+                ("cn=v,dc=x", &b"1"[..], (true, false)),
+                ("cn=gone,dc=x", &b""[..], (false, false))
+            ]
+        );
+    }
+
+    /// `Cache::trusted_cas` of a FreeIPA domain: the CAs of the certificate store that are trusted for client
+    /// authentication, and the CA of `cn=CAcert` only where the store is not there, which is `noSuchObject`
+    /// of RFC 4511 §4.1.9 and Appendix A.1.
+    #[test]
+    fn the_cas_trusted_for_logon() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut asked = Vec::new();
+            while let Some(bytes) = truenas_testkit::ber_message(&mut stream) {
+                let message = Message::decode(&bytes).unwrap();
+                let Op::SearchRequest(request) = &message.op else {
+                    break;
+                };
+                let base = request.base.to_string();
+                let answer = |op| Message {
+                    id: message.id,
+                    op,
+                    controls: Vec::new(),
+                };
+                let done = |code| answer(Op::SearchResultDone(LdapResult::new(code)));
+                let held = |usage: &'static str, der: &'static str| {
+                    answer(found(
+                        "cn=ca,cn=certificates,cn=ipa,cn=etc,dc=x",
+                        &[
+                            ("ipaKeyTrust", &["trusted"]),
+                            ("ipaKeyExtUsage", &[usage]),
+                            ("cACertificate;binary", &[der]),
+                        ],
+                    ))
+                };
+                let out = match base.as_str() {
+                    "cn=certificates,cn=ipa,cn=etc,dc=a" => {
+                        vec![
+                            held("1.3.6.1.5.5.7.3.1", "for servers"),
+                            done(ResultCode::SUCCESS),
+                        ]
+                    }
+                    "cn=certificates,cn=ipa,cn=etc,dc=b" => vec![done(ResultCode::NO_SUCH_OBJECT)],
+                    "cn=certificates,cn=ipa,cn=etc,dc=c" => {
+                        vec![
+                            held("1.3.6.1.5.5.7.3.2", "for clients"),
+                            done(ResultCode::SUCCESS),
+                        ]
+                    }
+                    _ => vec![
+                        answer(found(&base, &[("cACertificate;binary", &["the CA"])])),
+                        done(ResultCode::SUCCESS),
+                    ],
+                };
+                asked.push(base.clone());
+                for message in out {
+                    stream.write_all(&message.encode()).unwrap();
+                }
+            }
+            asked
+        });
+        let url: Url = format!("ldap://127.0.0.1:{port}").parse().unwrap();
+        let ldap: Ldap = wait(&mut lp, |lp, answer| {
+            Ldap::connect(lp, &Resolver::new(Vec::new()), &url, None, move |lp, ldap| {
+                answer(lp, ldap.unwrap())
+            });
+        });
+        let read = |lp: &mut Loop, base: &'static str| {
+            wait(lp, |lp, answer| {
+                trusted_cas(lp, ldap, base, Box::new(move |lp, cas| answer(lp, cas)))
+            })
+            .unwrap()
+        };
+        assert_eq!(read(&mut lp, "dc=a"), Vec::<Vec<u8>>::new());
+        assert_eq!(read(&mut lp, "dc=b"), [b"the CA".to_vec()]);
+        assert_eq!(read(&mut lp, "dc=c"), [b"for clients".to_vec()]);
+        ldap.unbind(&mut lp);
+        turn_until(&mut lp, Duration::from_secs(60), || server.is_finished());
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "cn=certificates,cn=ipa,cn=etc,dc=a",
+                "cn=certificates,cn=ipa,cn=etc,dc=b",
+                "cn=CAcert,cn=ipa,cn=etc,dc=b",
+                "cn=certificates,cn=ipa,cn=etc,dc=c",
+            ]
+        );
     }
 
     /// The store's layout in the crate doc.

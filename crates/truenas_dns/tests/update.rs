@@ -5,10 +5,10 @@
 
 use std::net::Ipv4Addr;
 
-use truenas_dns::Data;
 use truenas_dns::update::{
     Change, GSS_TSIG, Prerequisite, Tkey, Tsig, answer, mac_input, message, signed, tkey_query,
 };
+use truenas_dns::{Data, Error, Soa};
 
 const ZONE: &[u8] = &[
     7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 4, b't', b'e', b's', b't', 0,
@@ -140,6 +140,65 @@ fn record_data_of_names() {
         ZONE,
     ]);
     assert_eq!(built, expected);
+}
+
+/// RFC 2136 §2.5.1 and RFC 1035 §3.3.13, §5.1 and §8.
+#[test]
+fn record_data_of_an_soa() {
+    let built = |rname: &str| {
+        let soa = Soa {
+            mname: "example.test".to_owned(),
+            rname: rname.to_owned(),
+            serial: 1,
+            refresh: 2,
+            retry: 3,
+            expire: 4,
+            minimum: 5,
+        };
+        let add = Change::Add {
+            name: "example.test".to_owned(),
+            ttl: 60,
+            data: Data::Soa(soa),
+        };
+        message(1, "example.test", &[], &[add])
+    };
+    let expected = |rdlength: u8, local: &[u8]| {
+        concat(&[
+            &[0, 1, 0x28, 0x00, 0, 1, 0, 0, 0, 1, 0, 0],
+            ZONE,
+            &[0, 6, 0, 1],
+            // TYPE SOA, CLASS IN, TTL 60, RDLENGTH, then MNAME.
+            ZONE,
+            &[0, 6, 0, 1, 0, 0, 0, 60, 0, rdlength],
+            ZONE,
+            // RNAME, its local part as one label.
+            local,
+            ZONE,
+            // SERIAL 1, REFRESH 2, RETRY 3, EXPIRE 4, MINIMUM 5.
+            &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5],
+        ])
+    };
+    assert_eq!(
+        built(r"Action\.domains.example.test").unwrap(),
+        expected(63, b"\x0eAction.domains")
+    );
+    assert_eq!(
+        built(r"a\\\032b.example.test.").unwrap(),
+        expected(53, b"\x04a\\ b")
+    );
+    for (rname, why) in [
+        (r"a\", "a backslash that quotes nothing"),
+        (r"\12.example.test", "an escape of fewer than three digits"),
+        (r"\256.example.test", "an escape of more than 255"),
+        ("a b.example.test", "a label that is not printable ASCII"),
+        ("a..example.test", "an empty label"),
+        (".", "an empty name"),
+    ] {
+        match built(rname) {
+            Err(Error::Name(refused)) => assert_eq!(refused, why, "{rname:?}"),
+            other => panic!("{rname:?}: {other:?}"),
+        }
+    }
 }
 
 fn tkey() -> Tkey {

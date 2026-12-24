@@ -7,10 +7,11 @@
 //! - **GSSAPI** (RFC 4752) runs the Kerberos mechanism and then negotiates the layer. The server offers its
 //!   layers and its largest buffer in a wrapped token, and the client answers with the layer it chose, its
 //!   own largest buffer and an authorization identity. The context asks for integrity always, and for
-//!   confidentiality only when that layer is wanted (§3.1). Its channel bindings are null (§5).
+//!   confidentiality only when that layer is wanted (§3.1). Over TLS the context may carry the TLS channel
+//!   bindings, which §3.1 leaves null and which a directory may require of a bind over TLS.
 //! - **GSS-SPNEGO** runs SPNEGO and negotiates nothing after it. The layer is the protection the context
-//!   asked for, which the server reads from the context, and it must be among what the context reports
-//!   available. Over TLS the context may carry the TLS channel bindings in place of a layer.
+//!   asked for, which the server reads from the context, so the context claims exactly that protection. Over
+//!   TLS the context may carry the TLS channel bindings in place of a layer.
 //!
 //! A layer frames the LDAP stream into buffers of a four-byte big-endian length and a wrapped token (RFC 4422
 //! §3.7). A buffer the client sends holds no more than what GSSAPI negotiated, or [`SPNEGO_SEND_MAX`] under
@@ -153,9 +154,9 @@ impl GssMechanism {
     }
 }
 
-/// An initiator for the principal `ldap/host` under `mechanism`, from the credential cache `ccache` or the default one,
-/// that asks for what `protection` needs. Under GSS-SPNEGO it offers Kerberos alone. `channel_bindings`, the
-/// application data of a TLS binding, apply to GSS-SPNEGO alone.
+/// An initiator for the principal `ldap/host` under `mechanism`, from the credential cache `ccache` or the
+/// default one, that asks for what `protection` needs. Under GSS-SPNEGO it offers Kerberos alone and claims
+/// no protection beyond what it asks for. `channel_bindings` are the application data of a TLS binding.
 pub fn initiator(
     host: &str,
     mechanism: GssMechanism,
@@ -163,9 +164,6 @@ pub fn initiator(
     ccache: Option<&str>,
     channel_bindings: Option<&[u8]>,
 ) -> Result<Box<dyn GssInitiator>> {
-    if mechanism == GssMechanism::Gssapi && channel_bindings.is_some() {
-        return Err(Error::Refused("GSSAPI takes no channel bindings (RFC 4752 §5)"));
-    }
     let target = Name::service(SERVICE, host)?;
     let base = ContextFlags::MUTUAL | ContextFlags::REPLAY | ContextFlags::SEQUENCE;
     let (mech, flags) = match mechanism {
@@ -178,6 +176,7 @@ pub fn initiator(
     };
     if mechanism == GssMechanism::Spnego {
         cred.set_negotiable(&[Oid::krb5()])?;
+        cred.claim_only_requested_protection()?;
     }
     let mut initiator = Initiator::new(target, &mech)
         .with_credential(cred)
@@ -291,6 +290,12 @@ impl GssBind {
         if !flags.contains(need) {
             return Err(Error::Refused(
                 "the GSS-API context lacks the protection asked for",
+            ));
+        }
+        let claimed = flags & (ContextFlags::CONF | ContextFlags::INTEG);
+        if self.mechanism == GssMechanism::Spnego && claimed != need {
+            return Err(Error::Refused(
+                "the GSS-API context claims a protection that was not asked for",
             ));
         }
         Ok(())

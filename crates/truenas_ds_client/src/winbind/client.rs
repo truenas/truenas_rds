@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::link::Link;
 use crate::types::{Group, Passwd, Sid, UnixId};
 
-/// The directory of winbindd's socket on TrueNAS and Debian.
+/// The directory of winbindd's socket in Debian's build of Samba.
 pub const DEFAULT_DIR: &str = "/run/samba/winbindd";
 
 const SOCKET_NAME: &str = "pipe";
@@ -69,7 +69,8 @@ impl Client {
 
     /// The wait for the daemon to take a request or send a reply, which is
     /// thirty seconds by default. `None` waits without limit. A lookup that has
-    /// to reach a domain controller can take that long.
+    /// to reach a domain controller can take that long. A wait of zero is
+    /// refused.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
         self.link.set_timeout(timeout)
     }

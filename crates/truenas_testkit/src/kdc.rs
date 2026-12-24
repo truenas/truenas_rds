@@ -4,7 +4,9 @@
 //! A realm of MIT Kerberos of a test's own, with its database under a directory and its daemons on free ports
 //! of 127.0.0.1.
 
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +17,10 @@ pub const REALM: &str = "EXAMPLE.TEST";
 const READY: Duration = Duration::from_secs(30);
 
 const POLL: Duration = Duration::from_millis(50);
+
+const BEYOND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+const REFUSAL: Duration = Duration::from_secs(2);
 
 /// The programs of MIT Kerberos that a realm needs.
 #[derive(Clone, Debug)]
@@ -67,13 +73,12 @@ impl Realm {
     /// A realm with an empty database under `dir`. `enctypes` is the realm's `supported_enctypes` where it
     /// is given.
     pub fn build(tools: &Tools, dir: &Path, enctypes: Option<&str>) -> Realm {
-        let free = || {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .and_then(|listener| listener.local_addr())
-                .expect("a free port")
-                .port()
-        };
-        let (port, kpasswd_port, kadmind_port) = (free(), free(), free());
+        let held: [TcpListener; 3] =
+            std::array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port"));
+        let [port, kpasswd_port, kadmind_port] = held
+            .each_ref()
+            .map(|listener| listener.local_addr().expect("a free port").port());
+        drop(held);
         let krb5_conf = dir.join("krb5.conf");
         std::fs::write(
             &krb5_conf,
@@ -109,10 +114,11 @@ impl Realm {
                  \x20       database_name = {dir}/principal\n\
                  \x20       key_stash_file = {dir}/stash\n\
                  \x20       acl_file = {dir}/kadm5.acl\n\
-                 \x20       kdc_ports = {port}\n\
-                 \x20       kdc_tcp_ports = {port}\n\
+                 \x20       kdc_listen = 127.0.0.1:{port}\n\
+                 \x20       kdc_tcp_listen = 127.0.0.1:{port}\n\
                  \x20       kpasswd_listen = 127.0.0.1:{kpasswd_port}\n\
                  \x20       kadmind_listen = 127.0.0.1:{kadmind_port}\n\
+                 \x20       max_renewable_life = 7d\n\
                  {enctypes}\
                  \x20   }}\n\
                  [logging]\n\
@@ -161,12 +167,12 @@ impl Realm {
         self.run(&self.tools.kadmin_local, &["-r", REALM, "-q", query]);
     }
 
-    /// Start the KDC and wait until it takes connections.
+    /// Start the KDC and wait until it takes connections at 127.0.0.1. It must refuse them at 127.0.0.2.
     pub fn start_kdc(&self) -> Daemon {
         self.start(&self.tools.krb5kdc, &["-r", REALM, "-n"], self.port, "kdc.log")
     }
 
-    /// Start kadmind and wait until it takes password changes.
+    /// Start kadmind and wait until it takes password changes at 127.0.0.1. It must refuse them at 127.0.0.2.
     pub fn start_kadmind(&self) -> Daemon {
         self.start(
             &self.tools.kadmind,
@@ -181,9 +187,49 @@ impl Realm {
         format!("{}:{}", Ipv4Addr::LOCALHOST, self.port)
     }
 
-    /// The KDC's log.
+    /// What the KDC has logged, or nothing where it has written no log.
     pub fn kdc_log(&self) -> String {
         std::fs::read_to_string(self.dir.join("kdc.log")).unwrap_or_default()
+    }
+
+    /// Run the test `test` of the calling binary again, alone in a child, under the realm's `krb5.conf`, a
+    /// credential cache of the child's own and no `KRB5_KTNAME`, with `env` set over those. The variable
+    /// `marker` holds the path of a file in the realm's directory for the child to write once its test has
+    /// run, and that path is given back. The child must succeed, and what the KDC logged is shown where it
+    /// does not.
+    pub fn run_child(&self, test: &str, marker: &str, env: &[(&str, &OsStr)]) -> PathBuf {
+        let done = self.dir.join(format!("{marker}.done"));
+        let cache = self.dir.join(format!("{marker}.cc"));
+        let status = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(marker, &done)
+            .env("KRB5_CONFIG", &self.krb5_conf)
+            .env("KRB5CCNAME", format!("FILE:{}", cache.display()))
+            .env_remove("KRB5_KTNAME")
+            .envs(env.iter().copied())
+            .status()
+            .unwrap_or_else(|err| panic!("the child of {marker}: {err}"));
+        assert!(
+            status.success(),
+            "{test} failed in the child of {marker} ({status}), and the KDC logged:\n{}",
+            self.kdc_log()
+        );
+        done
+    }
+
+    /// A copy of the realm's `krb5.conf` whose KDC is a port of 127.0.0.1 where nothing listens, given with
+    /// that port's address. A request sent there is refused.
+    pub fn silent_conf(&self) -> (PathBuf, SocketAddr) {
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let named = format!("kdc = {}", self.kdc());
+        let conf = std::fs::read_to_string(&self.krb5_conf).expect("the realm's krb5.conf");
+        assert!(conf.contains(&named), "{conf}");
+        let path = self.dir.join("silent.conf");
+        std::fs::write(&path, conf.replace(&named, &format!("kdc = {silent}")))
+            .expect("the silent krb5.conf");
+        (path, silent)
     }
 
     fn start(&self, tool: &Path, args: &[&str], port: u16, log: &str) -> Daemon {
@@ -208,8 +254,23 @@ impl Realm {
             );
             std::thread::sleep(POLL);
         }
+        assert!(
+            TcpStream::connect((BEYOND, port)).is_err() && refused_over_udp(port),
+            "{} listens beyond 127.0.0.1",
+            tool.display()
+        );
         daemon
     }
+}
+
+fn refused_over_udp(port: u16) -> bool {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a UDP socket");
+    socket.connect((BEYOND, port)).expect("a UDP socket's peer");
+    socket
+        .set_read_timeout(Some(REFUSAL))
+        .expect("a UDP socket's timeout");
+    socket.send(&[0]).expect("a datagram");
+    matches!(socket.recv(&mut [0]), Err(err) if err.kind() == ErrorKind::ConnectionRefused)
 }
 
 /// A daemon of a [`Realm`], which is killed when this is dropped.

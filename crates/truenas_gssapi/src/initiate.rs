@@ -88,9 +88,17 @@ impl Initiator {
     }
 
     /// Give the first token, for an empty `token`, or take the acceptor's
-    /// next one. Calling again after [`Step::Complete`] is an error that
-    /// the library reports.
+    /// next one. An empty token after the first step and any step once the
+    /// context is established are refused with the routine error
+    /// `DEFECTIVE_TOKEN`, and the library never sees them.
     pub fn step(&mut self, token: &[u8]) -> Result<Step> {
+        let refused = |what: &str| Err(Error::refused(RoutineError::DEFECTIVE_TOKEN, what));
+        if self.established {
+            return refused("a token once the context is established");
+        }
+        if token.is_empty() && !self.context.is_null() {
+            return refused("an empty token from the acceptor");
+        }
         let mut input = borrowed(token);
         let input = if token.is_empty() {
             std::ptr::null_mut()
@@ -166,9 +174,9 @@ impl Initiator {
     /// refused with the routine error `NO_CONTEXT`.
     pub fn into_context(mut self) -> Result<Context> {
         if !self.established {
-            return Err(Error::synthetic(
-                (RoutineError::NO_CONTEXT as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "the context is not established".to_string(),
+            return Err(Error::refused(
+                RoutineError::NO_CONTEXT,
+                "the context is not established",
             ));
         }
         let raw = std::mem::replace(&mut self.context, std::ptr::null_mut());

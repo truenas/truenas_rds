@@ -3,7 +3,9 @@
 [package]
 name = "truenas_pac"
 version = "0.1.0"
-description = "A decoder of the PAC of a Kerberos ticket: the SIDs of the client's token, its UPN and DNS domain, and its name and authentication time"
+description = """\
+    A decoder of the PAC of a Kerberos ticket: the SIDs of the client's and its device's tokens, \
+    their claims, the delegation, the UPN and DNS domain, and the name and authentication time"""
 categories = ["authentication", "parser-implementations"]
 keywords = ["pac", "kerberos", "sid", "active-directory", "truenas"]
 edition.workspace = true
@@ -18,6 +20,10 @@ bitflags = "2.6"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "claims"
+path = "tests/claims.rs"
 
 [[test]]
 name = "pac"

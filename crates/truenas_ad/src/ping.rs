@@ -26,6 +26,9 @@ pub const NT_VERSION_5EX_WITH_IP: u32 = 0x0000_0008;
 /// NETLOGON_NT_VERSION_WITH_CLOSEST_SITE, which also asks for the site
 /// closest to the client's.
 pub const NT_VERSION_WITH_CLOSEST_SITE: u32 = 0x0000_0010;
+/// NETLOGON_NT_VERSION_AVOID_NT4EMUL, which has a DC answer an LDAP ping
+/// that it would otherwise ignore.
+pub const NT_VERSION_AVOID_NT4EMUL: u32 = 0x0100_0000;
 
 /// The reply's operation codes of [MS-ADTS] 6.3.1.3.
 pub const LOGON_SAM_LOGON_RESPONSE_EX: u16 = 23;
@@ -42,7 +45,7 @@ const NETLOGON: &str = "netlogon";
 
 const NO_LIMIT: i32 = 0;
 
-const GUID_LEN: usize = 16;
+pub(crate) const GUID_LEN: usize = 16;
 
 const NAMES: usize = 8;
 
@@ -134,8 +137,8 @@ pub struct Ping {
     pub host: Option<String>,
     /// `User`, an account whose presence the DC is to confirm.
     pub user: Option<String>,
-    /// `AAC`, the `userAccountControl` bits that the account must have one
-    /// of.
+    /// `AAC`, the account bits of [MS-SAMR] 2.2.1.12 of which the account
+    /// must have one.
     pub account_control: Option<u32>,
     /// `DomainSid`, the domain's SID.
     pub domain_sid: Option<Sid>,

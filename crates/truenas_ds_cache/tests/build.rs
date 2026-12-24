@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! [MS-ADTS] 3.1.1.3.1.3.3.
 
+mod common;
+
 use std::borrow::Cow;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use truenas_testkit::event_loop::new_loop;
+use truenas_testkit::event_loop::{new_loop, wait};
+use truenas_testkit::{ber_message, dns_name};
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +26,8 @@ use truenas_ldap::{
     SearchResultEntry,
 };
 
+use common::send;
+
 const BASE: &str = "dc=ds,dc=test";
 const ALICE: &str = "uid=alice,dc=ds,dc=test";
 const BOB: &str = "uid=bob,dc=ds,dc=test";
@@ -32,29 +35,6 @@ const BIG: &str = "cn=big,dc=ds,dc=test";
 const SMALL: &str = "cn=small,dc=ds,dc=test";
 const READER: &str = "cn=reader,dc=ds,dc=test";
 const PASSWORD: &str = "the reader's password";
-
-fn receive(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut head = [0; 2];
-    stream.read_exact(&mut head).ok()?;
-    let mut bytes = head.to_vec();
-    let length = if head[1] < 0x80 {
-        usize::from(head[1])
-    } else {
-        let mut long = vec![0; usize::from(head[1] & 0x7f)];
-        stream.read_exact(&mut long).unwrap();
-        bytes.extend(&long);
-        long.iter()
-            .fold(0, |length, byte| length << 8 | usize::from(*byte))
-    };
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
-    bytes.extend(body);
-    Some(bytes)
-}
-
-fn send(stream: &mut TcpStream, id: i32, op: Op<'_>, controls: Vec<Control<'_>>) {
-    stream.write_all(&Message { id, op, controls }.encode()).unwrap();
-}
 
 fn attribute<'a>(name: &'a str, values: &[&'a str]) -> PartialAttribute<'a> {
     PartialAttribute {
@@ -92,7 +72,7 @@ fn directory(listener: TcpListener) -> JoinHandle<Vec<(String, Vec<String>)>> {
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut asked = Vec::new();
-        while let Some(bytes) = receive(&mut stream) {
+        while let Some(bytes) = ber_message(&mut stream) {
             let message = Message::decode(&bytes).unwrap();
             if let Op::BindRequest(bind) = &message.op {
                 assert_eq!(bind.name, READER);
@@ -190,8 +170,6 @@ fn a_member_list_given_in_parts_is_read_whole() {
     let Some(mut lp) = truenas_testkit::event_loop::new_loop() else {
         return;
     };
-    let kept: Rc<RefCell<Option<truenas_ds_cache::Result<Report>>>> = Rc::default();
-    let put = Rc::clone(&kept);
     let secrets_file = dir.path().join("secrets");
     std::fs::write(
         &secrets_file,
@@ -199,22 +177,7 @@ fn a_member_list_given_in_parts_is_read_whole() {
     )
     .unwrap();
     let secrets = Rc::new(Secrets::read(&secrets_file).unwrap());
-    truenas_ds_cache::build(&mut lp, &settings, secrets, move |_, report| {
-        *put.borrow_mut() = Some(report);
-    });
-    assert!(
-        kept.borrow().is_none(),
-        "the build's callback ran before its call returned"
-    );
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while kept.borrow().is_none() {
-        assert!(Instant::now() < deadline, "the build did not end");
-        lp.turn(Some(Duration::from_millis(100))).unwrap();
-    }
-    let report = kept
-        .take()
-        .unwrap()
-        .unwrap_or_else(|err| panic!("the build: {err}"));
+    let report = built(&mut lp, &settings, secrets).unwrap_or_else(|err| panic!("the build: {err}"));
     assert_eq!(report.domains.len(), 1);
     assert_eq!((report.domains[0].users, report.domains[0].groups), (2, 2));
     let asked = server.join().unwrap();
@@ -250,17 +213,9 @@ fn a_member_list_given_in_parts_is_read_whole() {
 }
 
 fn built(lp: &mut Loop, settings: &Config, secrets: Rc<Secrets>) -> truenas_ds_cache::Result<Report> {
-    let kept: Rc<RefCell<Option<truenas_ds_cache::Result<Report>>>> = Rc::default();
-    let put = Rc::clone(&kept);
-    truenas_ds_cache::build(lp, settings, secrets, move |_, report| {
-        *put.borrow_mut() = Some(report);
-    });
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while kept.borrow().is_none() {
-        assert!(Instant::now() < deadline, "the build did not end");
-        lp.turn(Some(Duration::from_millis(50))).unwrap();
-    }
-    kept.take().unwrap()
+    wait(lp, |lp, done| {
+        truenas_ds_cache::build(lp, settings, secrets, done)
+    })
 }
 
 fn loopback(host: &str) -> HostAnswers {
@@ -352,15 +307,27 @@ fn a_cache_of_lookups_that_cannot_be_opened_stops_the_build() {
     assert!(!dir.path().join("cache").exists());
 }
 
-/// RFC 1035 §3.1.
-fn labels(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for label in text.split('.').filter(|label| !label.is_empty()) {
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label.as_bytes());
-    }
-    bytes.push(0);
-    bytes
+/// [`Report::passed_over`]: the trusted domains of a joined domain that is not read are passed over, since
+/// its trusts are not known, and one that the configuration gives a section of its own is not.
+#[test]
+fn the_trusted_domains_of_a_joined_domain_that_is_not_read() {
+    let Some(mut lp) = new_loop() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "[cache]\npath = {}\nverify = 0\n\n\
+         [domain ad.cache.test]\nkind = ad\nnetbios_name = ADCACHE\nidmap = rid\nrange = 100000-199999\n\
+         trusted_domains = yes\nenumerate = no\n\n\
+         [domain brook.cache.test]\nkind = ad\nnetbios_name = BROOK\nidmap = rid\nrange = 300000-399999\n\
+         enumerate = no\n\n\
+         [trusted OTHER]\nidmap = rid\nrange = 200000-299999\n\n\
+         [trusted BROOK]\nidmap = rid\nrange = 400000-499999\n",
+        dir.path().join("cache").display(),
+    );
+    let settings = Config::parse(&text).unwrap();
+    let report = built(&mut lp, &settings, Rc::new(Secrets::default()))
+        .unwrap_or_else(|err| panic!("the build: {err}"));
+    assert_eq!(report.passed_over, ["OTHER"]);
+    assert!(report.domains.is_empty());
 }
 
 /// [MS-ADTS] 6.3.1.9.
@@ -378,7 +345,7 @@ fn netlogon() -> Vec<u8> {
         "Here",
         "Here",
     ] {
-        bytes.extend(labels(name));
+        bytes.extend(dns_name(name));
     }
     // NETLOGON_NT_VERSION_1 and NETLOGON_NT_VERSION_5EX, and the two tokens.
     bytes.extend_from_slice(&[5, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
@@ -443,4 +410,36 @@ fn the_locator_pings_the_dcs_that_the_cache_keeps() {
     let stopped = built(&mut lp, &settings, Rc::new(Secrets::default()));
     assert!(matches!(&stopped, Err(Error::Ldap(_))), "{stopped:?}");
     assert_eq!(pinged.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_directory_that_stops_answering_ends_the_read_at_the_timeout() {
+    let Some(mut lp) = new_loop() else { return };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let bytes = ber_message(&mut stream).unwrap();
+        let search = Message::decode(&bytes).unwrap();
+        assert!(matches!(search.op, Op::SearchRequest(_)), "{:?}", search.op);
+        ber_message(&mut stream)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let text = format!(
+        "[cache]\npath = {}\nverify = 0\n\n\
+         [domain ds.test]\nkind = ldap\nuris = ldap://127.0.0.1:{port}\nbase = {BASE}\ntimeout = 1\n",
+        dir.path().join("cache").display(),
+    );
+    let settings = Config::parse(&text).unwrap();
+    let started = Instant::now();
+    let ended = built(&mut lp, &settings, Rc::new(Secrets::default()));
+    let took = started.elapsed();
+    assert!(
+        matches!(&ended, Err(Error::Ldap(truenas_ldap::Error::Io(error)))
+            if error.kind() == std::io::ErrorKind::TimedOut),
+        "{ended:?}"
+    );
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(server.join().unwrap(), None);
 }

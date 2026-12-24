@@ -36,10 +36,7 @@ fn samba_ad() {
         return;
     }
     if let Err(why) = samba::available() {
-        let required = std::env::var_os(REQUIRE).is_some_and(|v| v == "1");
-        assert!(!required, "{REQUIRE} is set and the suite cannot run: {why}");
-        truenas_testkit::ignored!(why);
-        return;
+        return truenas_testkit::skip!(REQUIRE, why);
     }
     let fill = format!(
         "tool domain passwordsettings set --account-lockout-threshold=1\n\

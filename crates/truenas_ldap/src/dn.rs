@@ -5,8 +5,10 @@
 //! [`Dn::parse`] reads the grammar of §3 and nothing looser, so RDNs are separated by commas and the values
 //! of a multi-valued RDN by plus signs, with no spaces around either, and an attribute type is a name or a
 //! numeric OID. A value is a string, with escapes as a backslash and a special character or two hexadecimal
-//! digits, or `#` and the hexadecimal digits of its BER encoding. [`Dn`] writes itself back as §2 says.
-//! [`escape`] writes one value, for a DN put together from a caller's input.
+//! digits, or `#` and the hexadecimal digits of its BER encoding. [`Dn::parse_received`] reads a DN that a
+//! server sent, in which a backslash may also stand before a character that needs no escape, since §3 lets a
+//! reader take forms other than its own. [`Dn`] writes itself back as §2 says. [`escape`] writes one value,
+//! for a DN put together from a caller's input.
 //!
 //! Comparing two DNs needs the matching rules of their attribute types, which only the server holds, so a
 //! [`Dn`] compares as written.
@@ -45,6 +47,17 @@ pub struct AttributeValue<'a> {
 impl<'a> Dn<'a> {
     /// The DN that `s` holds whole. The empty string is the DN with no RDNs.
     pub fn parse(s: &'a str) -> Result<Dn<'a>> {
+        Dn::read(s, false)
+    }
+
+    /// The DN that `s` holds whole, read as [`Dn::parse`] reads it, except that a backslash before a byte
+    /// other than NUL that is neither special nor a hexadecimal digit stands for that byte. It is for a DN
+    /// that a server sent, which may escape a character that RFC 4514 leaves plain, such as `?`.
+    pub fn parse_received(s: &'a str) -> Result<Dn<'a>> {
+        Dn::read(s, true)
+    }
+
+    fn read(s: &'a str, received: bool) -> Result<Dn<'a>> {
         let mut rdns = Vec::new();
         if s.is_empty() {
             return Ok(Dn { rdns });
@@ -53,7 +66,7 @@ impl<'a> Dn<'a> {
         let mut at = 0;
         let mut values = Vec::new();
         loop {
-            let (value, end) = attribute_value(s, at)?;
+            let (value, end) = attribute_value(s, at, received)?;
             values.push(value);
             match bytes.get(end) {
                 None => {
@@ -97,7 +110,7 @@ impl<'a> Dn<'a> {
     }
 }
 
-fn attribute_value(s: &str, at: usize) -> Result<(AttributeValue<'_>, usize)> {
+fn attribute_value(s: &str, at: usize, received: bool) -> Result<(AttributeValue<'_>, usize)> {
     let bytes = s.as_bytes();
     let eq = s[at..]
         .find('=')
@@ -148,7 +161,7 @@ fn attribute_value(s: &str, at: usize) -> Result<(AttributeValue<'_>, usize)> {
                     what: "a DN's escape",
                     at: i,
                 })?;
-                if b"\\\"+,;<> #=".contains(&next) {
+                if b"\\\"+,;<> #=".contains(&next) || (received && next != 0 && !next.is_ascii_hexdigit()) {
                     value.push(next);
                     i += 2;
                 } else {

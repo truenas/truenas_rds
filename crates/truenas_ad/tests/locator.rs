@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use truenas_ad::client::Locator;
 use truenas_ad::locate::DomainController;
-use truenas_ad::ping::{LOGON_SAM_LOGON_RESPONSE_EX, LOGON_SAM_PAUSE_RESPONSE_EX};
-use truenas_ad::{DcFlags, Error, Netlogon};
+use truenas_ad::ping::{LOGON_SAM_LOGON_RESPONSE_EX, LOGON_SAM_PAUSE_RESPONSE_EX, LOGON_SAM_USER_UNKNOWN_EX};
+use truenas_ad::{DcFlags, Error, Netlogon, Wanted};
 use truenas_dns::client::Resolver;
 use truenas_dns::message::{CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_SRV};
 use truenas_ldap::client::Loop;
 use truenas_rds_common::event_loop::{ClientConfig, Options, config};
+use truenas_testkit::dns_name;
 use truenas_testkit::event_loop::{new_loop, new_loop_configured, wait};
 
 const DOMAIN: &str = "ad.test";
@@ -76,17 +77,6 @@ struct Dc {
     client_site: &'static str,
 }
 
-/// RFC 1035 §3.1.
-fn name(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for label in text.split('.').filter(|label| !label.is_empty()) {
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label.as_bytes());
-    }
-    bytes.push(0);
-    bytes
-}
-
 /// [MS-ADTS] 6.3.1.9.
 fn netlogon(dc: &Dc) -> Vec<u8> {
     let mut bytes = dc.opcode.to_le_bytes().to_vec();
@@ -104,7 +94,7 @@ fn netlogon(dc: &Dc) -> Vec<u8> {
         dc.dc_site,
         dc.client_site,
     ] {
-        bytes.extend(name(text));
+        bytes.extend(dns_name(text));
     }
     bytes.extend_from_slice(&NT_VERSION.to_le_bytes());
     bytes.extend_from_slice(&TOKENS);
@@ -159,6 +149,27 @@ fn dc(script: Option<Dc>, pinged: Arc<Mutex<usize>>) -> SocketAddr {
     address
 }
 
+fn recording_dc(script: Dc, guid: [u8; 16], seen: Arc<Mutex<Vec<Vec<u8>>>>) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buffer = [0; PING_LIMIT];
+        while let Ok((size, from)) = socket.recv_from(&mut buffer) {
+            seen.lock().unwrap().push(buffer[..size].to_vec());
+            let id = message_id(&buffer[..size]);
+            let mut value = netlogon(&script);
+            // The domain's GUID, after the opcode, Sbz and the flags.
+            value[8..24].copy_from_slice(&guid);
+            let _ = socket.send_to(&reply(&id, &value), from);
+        }
+    });
+    address
+}
+
+fn carries(ping: &[u8], bytes: &[u8]) -> bool {
+    ping.windows(bytes.len()).any(|window| window == bytes)
+}
+
 fn nameserver(records: HashMap<String, Vec<u16>>) -> SocketAddr {
     answering(records, Vec::new(), true)
 }
@@ -210,7 +221,7 @@ fn answering(records: HashMap<String, Vec<u16>>, failing: Vec<String>, glue: boo
             }
             // RFC 6891 §6.1.2.
             reply.extend_from_slice(&query[HEADER_LEN..query.len() - OPT_LEN]);
-            let target = name(LOCALHOST);
+            let target = dns_name(LOCALHOST);
             for (priority, port) in ports.iter().enumerate() {
                 // The priority, a weight, the port and the target, RFC 2782.
                 let mut data = (priority as u16).to_be_bytes().to_vec();
@@ -301,8 +312,8 @@ fn the_first_dc_answers() {
     assert_eq!(*count.lock().unwrap(), 1);
 }
 
-/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 3.1.1.3.1.11: a GC is found through the GC's records of the forest, whose
-/// port is its service's, and pinged at the LDAP ping's port that the locator is set to.
+/// [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 3.1.1.3.1.11: a GC is found through the GC's records of the forest,
+/// whose port is its service's, and pinged at the LDAP ping's port that the locator is set to.
 #[test]
 fn a_gc_is_pinged_at_the_ping_port() {
     let Some(mut lp) = new_loop() else { return };
@@ -646,5 +657,116 @@ mod cached {
         find(&mut lp, &locator, DOMAIN, None, NEEDS).unwrap();
         let ran_out = UNIX_EPOCH + Duration::from_secs(stored + 15 * 60);
         assert_eq!(dcs.located(DOMAIN, ran_out).unwrap(), None);
+    }
+}
+
+/// [MS-NRPC] 3.5.4.3.1, [MS-ADTS] 6.3.3 and the AttributeValueAssertion of RFC 4511 §4.1.7: the client's name
+/// as `Host`, and NETLOGON_NT_VERSION_5EX, AVOID_NT4EMUL and WITH_CLOSEST_SITE as `NtVer`.
+#[test]
+fn what_a_ping_carries() {
+    let Some(mut lp) = new_loop() else { return };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let only = recording_dc(writable("dc1.ad.test", HERE, HERE), [0; 16], seen.clone());
+    let mut locator = locator(domain_dcs(&[only]));
+    locator.set_host(Some("NAS1"));
+    locator.set_next_closest(true);
+    find(&mut lp, &locator, DOMAIN, None, DcFlags::DS).unwrap();
+    let pings = seen.lock().unwrap().clone();
+    assert!(!pings.is_empty());
+    for ping in &pings {
+        assert!(carries(ping, b"\x04\x04Host\x04\x04NAS1"), "{ping:02x?}");
+        assert!(
+            carries(ping, b"\x04\x05NtVer\x04\x04\x14\x00\x00\x01"),
+            "{ping:02x?}"
+        );
+    }
+}
+
+/// [MS-NRPC] 3.5.4.3.1, the preferred flags: a good time server is taken over the DC before it, which only
+/// runs the time service.
+#[test]
+fn a_preferred_dc_is_taken() {
+    let Some(mut lp) = new_loop() else { return };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let timeserv = |host: &'static str, flags: DcFlags| Dc {
+        flags: writable(host, HERE, HERE).flags | flags,
+        ..writable(host, HERE, HERE)
+    };
+    let first = recording_dc(timeserv("dc1.ad.test", DcFlags::TIMESERV), [0; 16], seen.clone());
+    let good = timeserv("dc2.ad.test", DcFlags::TIMESERV | DcFlags::GOOD_TIMESERV);
+    let second = recording_dc(good, [0; 16], seen.clone());
+    let locator = locator(domain_dcs(&[first, second]));
+    let wanted = Wanted {
+        needs: DcFlags::TIMESERV,
+        prefers: DcFlags::GOOD_TIMESERV,
+        account: None,
+    };
+    let found = wait(&mut lp, |lp, done| {
+        locator.find_with(lp, DOMAIN, None, &wanted, done)
+    })
+    .unwrap();
+    assert_eq!(found.address, second);
+}
+
+/// [MS-NRPC] 3.5.4.3.1: where a DC answers that it does not hold the account asked for and none holds it, the
+/// search ends with the account unknown, and a DC that holds it is still taken after one that does not.
+#[test]
+fn an_account_that_no_dc_holds() {
+    let Some(mut lp) = new_loop() else { return };
+    let count = Arc::new(Mutex::new(0));
+    let unknown = Dc {
+        opcode: LOGON_SAM_USER_UNKNOWN_EX,
+        ..writable("dc1.ad.test", HERE, HERE)
+    };
+    let without = dc(Some(unknown), count.clone());
+    let holding = dc(Some(writable("dc2.ad.test", HERE, HERE)), count.clone());
+    let wanted = Wanted {
+        needs: DcFlags::DS,
+        account: Some(("absent".into(), 0x10)),
+        ..Wanted::default()
+    };
+    let alone = locator(domain_dcs(&[without]));
+    let found = wait(&mut lp, |lp, done| {
+        alone.find_with(lp, DOMAIN, None, &wanted, done)
+    });
+    assert!(matches!(found, Err(Error::UnknownAccount)), "{found:?}");
+    let both = locator(domain_dcs(&[without, holding]));
+    let found = wait(&mut lp, |lp, done| {
+        both.find_with(lp, DOMAIN, None, &wanted, done)
+    });
+    assert_eq!(found.unwrap().address, holding);
+}
+
+/// [MS-ADTS] 6.3.2.3: the record of a domain's GUID in its forest, and the ping's `DomainGuid` in place of
+/// its `DnsDomain`. A DC whose reply gives another GUID is passed over.
+#[test]
+fn a_domain_found_by_its_guid() {
+    let Some(mut lp) = new_loop() else { return };
+    let guid = [
+        0x3b, 0xc4, 0xf6, 0x52, 0xec, 0x99, 0x40, 0x40, 0xa2, 0xb0, 0xe9, 0xeb, 0xf2, 0xec, 0x02, 0xb8,
+    ];
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let other = recording_dc(writable("dc1.ad.test", HERE, HERE), [7; 16], seen.clone());
+    let right = recording_dc(writable("dc2.ad.test", HERE, HERE), guid, seen.clone());
+    let name = format!("_ldap._tcp.52f6c43b-99ec-4040-a2b0-e9ebf2ec02b8.domains._msdcs.{DOMAIN}");
+    let locator = locator(HashMap::from([(name, vec![other.port(), right.port()])]));
+    let wanted = Wanted {
+        needs: DcFlags::DS,
+        ..Wanted::default()
+    };
+    let found = wait(&mut lp, |lp, done| {
+        locator.find_by_guid(lp, guid, DOMAIN, &wanted, done)
+    })
+    .unwrap();
+    assert_eq!(found.address, right);
+    let mut named = b"\x04\x0aDomainGuid\x04\x10".to_vec();
+    named.extend(guid);
+    let pings = seen.lock().unwrap().clone();
+    assert!(!pings.is_empty());
+    for ping in &pings {
+        assert!(
+            carries(ping, &named) && !carries(ping, b"DnsDomain"),
+            "{ping:02x?}"
+        );
     }
 }

@@ -153,3 +153,28 @@ fn s3_types_and_ber_values() {
         &[0x04, 0x00]
     );
 }
+
+/// RFC 4514 §3, which lets a reader take forms other than its own, for a DN that a server sent with a
+/// backslash before a character that needs no escape.
+#[test]
+fn s3_a_received_dn_may_escape_any_character() {
+    let received = r"CN=NAS1,OU=Lab\?,DC=ad,DC=test";
+    refused(received);
+    let dn = Dn::parse_received(received).unwrap();
+    let want = vec![
+        rdn(vec![ava("CN", b"NAS1")]),
+        rdn(vec![ava("OU", b"Lab?")]),
+        rdn(vec![ava("DC", b"ad")]),
+        rdn(vec![ava("DC", b"test")]),
+    ];
+    assert_eq!(dn.rdns, want);
+    assert_eq!(dn.to_string(), "CN=NAS1,OU=Lab?,DC=ad,DC=test");
+    let escaped = Dn::parse_received("CN=\\é\\z\\2C\\,").unwrap();
+    assert_eq!(escaped.rdns, vec![rdn(vec![ava("CN", "éz,,".as_bytes())])]);
+    for refused in [r"CN=a\4", r"CN=a\4z", r"CN=a\", "CN=a\\\0", "CN= x", "CN=a;b"] {
+        assert!(
+            matches!(Dn::parse_received(refused), Err(Error::Syntax { .. })),
+            "{refused:?}"
+        );
+    }
+}

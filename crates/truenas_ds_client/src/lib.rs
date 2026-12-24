@@ -16,7 +16,8 @@
 //! | A user's groups | `getgrouplist`, `user_sids` | `initgroups` |
 //! | The SID of a name or an id | `lookup_name`, `ids_to_sids` | `sid_by_name`, `sid_by_uid`, `sid_by_gid` |
 //! | The name or the id of a SID | `lookup_sid`, `sids_to_ids` | `name_by_sid`, `id_by_sid` |
-//! | Every entry | `passwd_entries`, `group_entries`, `user_names`, `group_names` | `passwd_entries`, `group_entries` |
+//! | Every entry | `passwd_entries`, `group_entries` | `passwd_entries`, `group_entries` |
+//! | Every name of a domain | `user_names`, `group_names` | |
 //! | Domains, and whether each is reachable | `domains`, `domain_info`, `ping_dc`, `dcs` | |
 //! | Attributes the daemon stored | | `user_attributes`, `group_attributes` |
 //!

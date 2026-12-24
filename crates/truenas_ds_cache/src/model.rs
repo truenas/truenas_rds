@@ -16,7 +16,7 @@ pub struct User {
     pub domain: String,
     /// The name, as the daemon writes it.
     pub name: String,
-    /// The uid.
+    /// The uid, which the idmap gives in an Active Directory domain and the directory gives in the others.
     pub uid: u32,
     /// The primary group's gid.
     pub gid: u32,
@@ -28,6 +28,10 @@ pub struct User {
     pub shell: String,
     /// The name the directory gives for display. winbindd leaves it out of GECOS.
     pub display_name: Option<String>,
+    /// The principal that the KDC issues the user's tickets in, where the directory names one. A FreeIPA
+    /// user's is its `krbCanonicalName`, or else its `krbPrincipalName` where that has one value. An Active
+    /// Directory or generic LDAP user has none.
+    pub principal: Option<String>,
     /// The identifiers the directory gives the entry.
     pub identity: Identity,
 }
@@ -39,7 +43,7 @@ pub struct Group {
     pub domain: String,
     /// The name, as the daemon writes it.
     pub name: String,
-    /// The gid.
+    /// The gid, which the idmap gives in an Active Directory domain and the directory gives in the others.
     pub gid: u32,
     /// The members' names, as the daemon writes them, sorted.
     pub members: Vec<String>,
@@ -58,6 +62,10 @@ pub enum Identity {
         /// `objectGUID`, as the DC gives it: the GUID of [MS-DTYP] 2.3.4 with its first three fields
         /// little-endian.
         guid: [u8; 16],
+        /// `sIDHistory`, the SIDs that the entry held in the domains that it was migrated from. Only the SIDs
+        /// of accounts are kept, and an entry of a domain that a trust reaches keeps only those that the
+        /// trust lets across, as [MS-PAC] 4.1.2.2 filters them.
+        history: Vec<Sid>,
     },
     /// A FreeIPA entry.
     Ipa {
@@ -80,6 +88,14 @@ impl Identity {
             Identity::Ad { sid, .. } => Some(sid),
             Identity::Ipa { sid, .. } => sid.as_ref(),
             Identity::Ldap { .. } => None,
+        }
+    }
+
+    /// The SIDs of the entry's history, which an Active Directory entry migrated from another domain has.
+    pub fn history(&self) -> &[Sid] {
+        match self {
+            Identity::Ad { history, .. } => history,
+            Identity::Ipa { .. } | Identity::Ldap { .. } => &[],
         }
     }
 
@@ -222,6 +238,7 @@ mod tests {
         let ad = Identity::Ad {
             sid: "S-1-5-21-1-2-3-1104".parse().unwrap(),
             guid: packet,
+            history: Vec::new(),
         };
         assert_eq!(ad.uuid(), example);
         let ipa = |unique_id: Option<&str>| Identity::Ipa {

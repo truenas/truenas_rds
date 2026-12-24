@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RFC 4752 §3.2.
 
-use std::process::Command;
 use truenas_gssapi::{AcceptorCred, Context, OwningAcceptor, RoutineError, Step};
 use truenas_ldap::message::{Authentication, BindResponse, LdapResult, Message, Op, ResultCode};
-use truenas_ldap::sasl::{self, GssMechanism, Protection};
+use truenas_ldap::sasl::{self, ContextFlags, GssMechanism, Protection};
 use truenas_ldap::{Connection, Event, Framing, Operation};
 use truenas_testkit::kdc::{Realm, Tools};
 
@@ -16,16 +15,13 @@ const USER_PW: &str = "the user password";
 
 #[test]
 fn sasl_binds_with_kerberos() {
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(done) = std::env::var_os(CHILD) {
         child();
+        std::fs::write(done, b"").unwrap();
         return;
     }
     let Some(tools) = Tools::find() else {
-        if std::env::var_os(REQUIRE).is_some() {
-            panic!("{REQUIRE} is set but the MIT KDC tools are not installed");
-        }
-        truenas_testkit::ignored!("MIT KDC tools not installed");
-        return;
+        return truenas_testkit::skip!(REQUIRE, "the MIT KDC tools are not installed");
     };
     let dir = tempfile::tempdir().unwrap();
     let realm = Realm::build(&tools, dir.path(), None);
@@ -38,21 +34,12 @@ fn sasl_binds_with_kerberos() {
         realm.kadmin(&query);
     }
     let _kdc = realm.start_kdc();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--test-threads=1",
-            "--nocapture",
-            "--exact",
-            "sasl_binds_with_kerberos",
-        ])
-        .env(CHILD, "1")
-        .env("KRB5_CONFIG", &realm.krb5_conf)
-        .env("KRB5CCNAME", format!("FILE:{}", realm.dir.join("cc").display()))
-        .env("TRUENAS_LDAP_TEST_KT", &keytab)
-        .env_remove("KRB5_KTNAME")
-        .status()
-        .unwrap();
-    assert!(status.success(), "child failed; kdc log:\n{}", realm.kdc_log());
+    let done = realm.run_child(
+        "sasl_binds_with_kerberos",
+        CHILD,
+        &[("TRUENAS_LDAP_TEST_KT", keytab.as_os_str())],
+    );
+    assert!(done.exists(), "the child ran no test");
 }
 
 fn child() {
@@ -76,35 +63,50 @@ fn child() {
         assert!(conn.layer().is_none());
     });
 
+    // [MS-ADTS] 5.1.2.1, whose server takes the layer of GSS-SPNEGO from the protection that the context
+    // claims, which RFC 4121 §4.1.1.1 carries in the flags of the initial token.
     truenas_testkit::check!("spnego_layers", || {
+        let claimed = |server: &Server| server.context.flags() & (ContextFlags::CONF | ContextFlags::INTEG);
         let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Integrity, None);
+        assert_eq!(claimed(&server), ContextFlags::INTEG);
         delete_under_layer(&mut conn, &mut server, false);
         let (mut conn, mut server) = bind(&keytab, GssMechanism::Spnego, Protection::Confidentiality, None);
+        assert_eq!(claimed(&server), ContextFlags::CONF | ContextFlags::INTEG);
         delete_under_layer(&mut conn, &mut server, true);
     });
 
+    // RFC 5056 §2.1 and RFC 5929 §4, the TLS channel binding that a bind of either mechanism carries.
     truenas_testkit::check!("channel_bindings", || {
         let bindings = b"tls-server-end-point:0123456789abcdef";
-        let (conn, _) = bind(
-            &keytab,
-            GssMechanism::Spnego,
-            Protection::None,
-            Some((bindings, bindings)),
-        );
-        assert!(conn.layer().is_none());
-        let mut conn = Connection::new(false);
-        let initiator =
-            sasl::initiator(HOST, GssMechanism::Spnego, Protection::None, None, Some(bindings)).unwrap();
-        conn.bind_gss(GssMechanism::Spnego, initiator, Protection::None, "")
-            .unwrap();
-        let (_, creds) = request(&mut conn, GssMechanism::Spnego);
-        let mut acceptor = OwningAcceptor::new(AcceptorCred::from_keytab(&keytab, None).unwrap());
-        acceptor.set_channel_bindings(b"tls-server-end-point:other");
-        let err = acceptor
-            .step(&creds)
-            .expect_err("an acceptor took channel bindings that differ");
-        assert_eq!(err.routine(), Some(RoutineError::BAD_BINDINGS), "{err}");
-        assert!(sasl::initiator(HOST, GssMechanism::Gssapi, Protection::None, None, Some(bindings)).is_err());
+        for mechanism in [GssMechanism::Spnego, GssMechanism::Gssapi] {
+            let (conn, server) = bind(&keytab, mechanism, Protection::None, Some((bindings, bindings)));
+            assert!(conn.layer().is_none());
+            let flags = server.context.flags();
+            assert!(
+                flags.contains(ContextFlags::CHANNEL_BOUND),
+                "{mechanism:?}: {flags:?}"
+            );
+            if mechanism == GssMechanism::Spnego {
+                assert!(
+                    !flags.intersects(ContextFlags::CONF | ContextFlags::INTEG),
+                    "{flags:?}"
+                );
+            }
+            let mut conn = Connection::new(false);
+            let initiator = sasl::initiator(HOST, mechanism, Protection::None, None, Some(bindings)).unwrap();
+            conn.bind_gss(mechanism, initiator, Protection::None, "").unwrap();
+            let (_, creds) = request(&mut conn, mechanism);
+            let mut acceptor = OwningAcceptor::new(AcceptorCred::from_keytab(&keytab, None).unwrap());
+            acceptor.set_channel_bindings(b"tls-server-end-point:other");
+            let err = acceptor
+                .step(&creds)
+                .expect_err("an acceptor took channel bindings that differ");
+            assert_eq!(
+                err.routine(),
+                Some(RoutineError::BAD_BINDINGS),
+                "{mechanism:?}: {err}"
+            );
+        }
     });
 }
 

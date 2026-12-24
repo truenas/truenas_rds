@@ -73,7 +73,8 @@ impl Oid {
         if raw.is_null() {
             return None;
         }
-        // SAFETY: caller's contract.
+        // SAFETY: each caller passes a descriptor that the library gave, whose `length` bytes at `elements`
+        // are readable.
         let elements = unsafe {
             let desc = &*raw;
             std::slice::from_raw_parts(desc.elements.cast::<u8>(), desc.length as usize)

@@ -11,12 +11,26 @@ use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage};
 use openssl::x509::{X509Builder, X509NameBuilder};
+use std::sync::OnceLock;
 
-/// Whether `name` is a name that a run of a suite gave, `prefix` and then the run's process id, which a sweep
-/// of an earlier run's leftovers may take.
+/// The tag of this run, eight decimal digits from OpenSSL's generator that the process makes once. A suite
+/// names what it writes to a server with its prefix and the tag, so that runs at once against one server name
+/// nothing alike, even where their processes have the same id. A computer's name of a prefix of four
+/// characters, the tag and two characters more stays within the 15 characters of a NetBIOS name.
+pub fn run_tag() -> &'static str {
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        let mut bytes = [0; 8];
+        openssl::rand::rand_bytes(&mut bytes).expect("random bytes");
+        format!("{:08}", u64::from_le_bytes(bytes) % 100_000_000)
+    })
+}
+
+/// Whether `name` is `prefix` and then digits alone, which is the form of the names that a run gives with its
+/// [`run_tag`] and that a sweep of an earlier run's leftovers may take.
 pub fn is_run(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
-        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+        .is_some_and(|run| !run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The UTC time of `secs` seconds past the epoch as the fourteen digits `YYYYMMDDHHMMSS` that a

@@ -25,6 +25,9 @@ pub enum Error {
     Missing(&'static str),
     /// No domain controller answered as asked.
     NoDomainController,
+    /// No domain controller answered as asked, and one answered that it holds no such account as the search
+    /// named, which [MS-NRPC] 3.5.4.3.1 reports as ERROR_NO_SUCH_USER.
+    UnknownAccount,
 }
 
 impl fmt::Display for Error {
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
                 write!(f, "the directory gave no {attribute}")
             }
             Error::NoDomainController => f.write_str("no domain controller answered as asked"),
+            Error::UnknownAccount => f.write_str("no domain controller holds the account asked for"),
         }
     }
 }

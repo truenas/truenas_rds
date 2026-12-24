@@ -14,8 +14,8 @@ use truenas_ldap::{ResultCode, Scope};
 use truenas_xdr::{FixedOpaque, Strictness, VarOpaqueRef};
 
 use super::{
-    Callback, Fetched, Slot, certificate_keys, each_batch, into_mirror, later, mappings, mirrored, number,
-    present, stream, text, texts,
+    Callback, Fetched, Served, Slot, certificate_keys, each_batch, into_mirror, later, mappings, mirrored,
+    number, present, stream, text, texts,
 };
 use crate::config::{Ad, AdSchema, Domain, Idmap, Kind};
 use crate::error::{Error, Result};
@@ -72,6 +72,7 @@ struct Principal {
     rid: u32,
     account: String,
     guid: [u8; 16],
+    history: Vec<Sid>,
 }
 
 pub(super) fn read(
@@ -290,6 +291,7 @@ impl Reading {
         let mut attributes: Vec<String> = [
             "sAMAccountName",
             "objectSid",
+            "sIDHistory",
             "objectGUID",
             "objectClass",
             "displayName",
@@ -319,6 +321,7 @@ impl Reading {
         };
         let name: Arc<str> = Arc::from(self.domain.name.as_str());
         let slot = Rc::clone(&self.slot);
+        let store = into_mirror(&self.domain);
         stream(
             lp,
             self.ldap,
@@ -327,7 +330,7 @@ impl Reading {
             None,
             &slot,
             move |entries| Ok(mirrored(&name, Class::Account, entries, guid)),
-            into_mirror,
+            store,
             Box::new(move |lp, read| match read {
                 Ok(()) => self.groups(lp, domain_sid, primaries),
                 Err(error) => self.fail(lp, error),
@@ -336,7 +339,14 @@ impl Reading {
     }
 
     fn groups(self, lp: &mut Loop, domain_sid: Sid, primaries: Primaries) {
-        let mut attributes = vec!["sAMAccountName", "objectSid", "objectGUID", "groupType", "member"];
+        let mut attributes = vec![
+            "sAMAccountName",
+            "objectSid",
+            "sIDHistory",
+            "objectGUID",
+            "groupType",
+            "member",
+        ];
         let gid = self.names.as_ref().map(|names| names.gid.clone());
         if let Some(gid) = &gid {
             attributes.push(gid);
@@ -369,6 +379,7 @@ impl Reading {
             Err(error) => return later(lp, done, Err(error)),
         };
         let name: Arc<str> = Arc::from(domain.name.as_str());
+        let store = into_mirror(&domain);
         let keep: fn(&Entry) -> bool = match since {
             None => security_group,
             Some(_) => |_| true,
@@ -381,7 +392,7 @@ impl Reading {
             Some(Rc::from("member")),
             &slot,
             move |entries| Ok(kept_groups(&name, entries)),
-            into_mirror,
+            store,
             Box::new(move |lp, read| {
                 done(
                     lp,
@@ -647,17 +658,19 @@ pub(super) fn derive(
         } else {
             Default::default()
         };
-        let accounts = accounts(domain, ad, names, &context.domain_sid, entries, context.primaries)?;
+        let (accounts, unserved) =
+            accounts(domain, ad, names, &context.domain_sid, entries, context.primaries)?;
         let users = accounts
             .iter()
             .filter_map(|account| account.user.as_ref().map(|user| (&account.dn, &user.name)));
         let mapped = mappings(&keys, users);
-        staging.add_accounts(&accounts)?;
+        staging.add_accounts(&accounts, &unserved)?;
         staging.add_certificates(&mapped)
     })?;
     staging.index_users()?;
     each_batch(mirror, &domain.name, Class::Group, |entries| {
-        staging.add_groups(&groups(domain, ad, names, &context.domain_sid, entries)?)
+        let (staged, unserved) = groups(domain, ad, names, &context.domain_sid, entries)?;
+        staging.add_groups(&staged, &unserved)
     })
 }
 
@@ -741,12 +754,18 @@ fn principal(domain: &Domain, domain_sid: &Sid, entry: Entry) -> Result<Option<P
             entry: entry.dn.clone(),
             reason: "it has no objectGUID of 16 bytes".to_owned(),
         })?;
+    let history = schema::SID_HISTORY.values(&entry).map_err(|_| Error::Mapping {
+        domain: domain.name.clone(),
+        entry: entry.dn.clone(),
+        reason: "its sIDHistory holds a value that is not a SID".to_owned(),
+    })?;
     Ok(Some(Principal {
         entry,
         sid,
         rid,
         account,
         guid,
+        history,
     }))
 }
 
@@ -791,9 +810,10 @@ fn groups(
     names: Option<&Attributes>,
     domain_sid: &Sid,
     entries: Vec<Entry>,
-) -> Result<Vec<Staged>> {
+) -> Result<Served<Staged>> {
     let range = ad.idmap.range();
     let mut staged = Vec::new();
+    let mut unserved = Vec::new();
     for entry in entries {
         let Some(group) = principal(domain, domain_sid, entry)? else {
             continue;
@@ -803,6 +823,9 @@ fn groups(
             None => range.low.checked_add(group.rid),
         };
         let gid = gid.filter(|gid| range.contains(*gid));
+        if gid.is_none() {
+            unserved.push(group.sid.clone());
+        }
         let mut members = Vec::new();
         for value in texts(&group.entry, "member") {
             let Some(member) = ExtendedDn::parse(&value) else {
@@ -824,13 +847,15 @@ fn groups(
                 identity: Identity::Ad {
                     sid: group.sid.clone(),
                     guid: group.guid,
+                    history: history(ad, &group),
                 },
             }),
             members,
             primaries_of: Some(group.rid),
+            aliases: Vec::new(),
         });
     }
-    Ok(staged)
+    Ok((staged, unserved))
 }
 
 fn accounts(
@@ -840,8 +865,9 @@ fn accounts(
     domain_sid: &Sid,
     entries: Vec<Entry>,
     primaries: Primaries,
-) -> Result<Vec<Account>> {
+) -> Result<Served<Account>> {
     let mut found = Vec::new();
+    let mut unserved = Vec::new();
     for entry in entries {
         let Some(account) = principal(domain, domain_sid, entry)? else {
             continue;
@@ -850,6 +876,7 @@ fn accounts(
             .iter()
             .any(|class| class.eq_ignore_ascii_case("computer"))
         {
+            unserved.push(account.sid);
             continue;
         }
         let primary = account
@@ -857,15 +884,20 @@ fn accounts(
             .first("uidNumber")
             .filter(|uid| uid.trim() != "0")
             .and_then(|_| number(&account.entry, "primaryGroupID"));
+        let user = user(domain, ad, names, &account, primaries)?;
+        if user.is_none() {
+            unserved.push(account.sid.clone());
+        }
         found.push(Account {
             dn: guid_key(&account.guid),
             name: winbind_name(&ad.netbios_name, &account.account, ad.default_domain),
-            user: user(domain, ad, names, &account, primaries)?,
+            user,
             member: true,
             primary,
+            aliases: Vec::new(),
         });
     }
-    Ok(found)
+    Ok((found, unserved))
 }
 
 fn user(
@@ -938,12 +970,38 @@ fn user(
         home: expand("home", &home)?,
         shell: expand("shell", &shell)?,
         display_name: text(&account.entry, "displayName"),
+        principal: None,
         identity: Identity::Ad {
             sid: account.sid.clone(),
             guid: account.guid,
+            history: history(ad, account),
         },
     };
     Ok(Some(user))
+}
+
+fn history(ad: &Ad, principal: &Principal) -> Vec<Sid> {
+    if principal.history.is_empty() {
+        return Vec::new();
+    }
+    let own = principal.sid.domain();
+    principal
+        .history
+        .iter()
+        .filter(|sid| crosses(ad, own.as_ref(), sid))
+        .cloned()
+        .collect()
+}
+
+fn crosses(ad: &Ad, own: Option<&Sid>, sid: &Sid) -> bool {
+    let (5, [21, _, _, _, rid]) = (sid.authority(), sid.sub_authorities()) else {
+        return false;
+    };
+    let Some(routed) = &ad.history_from else {
+        return true;
+    };
+    sid.domain()
+        .is_some_and(|domain| routed.contains(&domain) && (*rid >= 1000 || own == Some(&domain)))
 }
 
 fn security_group(group: &Entry) -> bool {
@@ -979,22 +1037,7 @@ mod tests {
         accounts: Vec<Entry>,
         groups: Vec<Entry>,
     ) -> Result<Entries> {
-        let dir = tempfile::tempdir().unwrap();
-        let groups: Vec<Entry> = groups.into_iter().filter(security_group).collect();
-        let primaries = match names {
-            Some(names) => super::primaries(domain, ad, names, sid, groups.clone())?,
-            None => Primaries::default(),
-        };
-        let accounts = super::accounts(domain, ad, names, sid, accounts, primaries)?;
-        let staged = super::groups(domain, ad, names, sid, groups)?;
-        let mut staging = Staging::begin(dir.path())?;
-        staging.add_accounts(&accounts)?;
-        staging.index_users()?;
-        staging.add_groups(&staged)?;
-        staging.end_domain()?;
-        staging.finish()?;
-        staging.commit(&[], &[])?;
-        let cache = Cache::open(dir.path())?;
+        let (_dir, cache) = cached(domain, ad, names, sid, accounts, groups)?;
         let all = Page {
             limit: usize::MAX,
             ..Page::default()
@@ -1003,6 +1046,33 @@ mod tests {
             users: cache.users(&all)?,
             groups: cache.groups(&all)?,
         })
+    }
+
+    fn cached(
+        domain: &Domain,
+        ad: &Ad,
+        names: Option<&Attributes>,
+        sid: &Sid,
+        accounts: Vec<Entry>,
+        groups: Vec<Entry>,
+    ) -> Result<(tempfile::TempDir, Cache)> {
+        let dir = tempfile::tempdir().unwrap();
+        let groups: Vec<Entry> = groups.into_iter().filter(security_group).collect();
+        let primaries = match names {
+            Some(names) => super::primaries(domain, ad, names, sid, groups.clone())?,
+            None => Primaries::default(),
+        };
+        let (accounts, unserved) = super::accounts(domain, ad, names, sid, accounts, primaries)?;
+        let (staged, unserved_groups) = super::groups(domain, ad, names, sid, groups)?;
+        let mut staging = Staging::begin(dir.path())?;
+        staging.add_accounts(&accounts, &unserved)?;
+        staging.index_users()?;
+        staging.add_groups(&staged, &unserved_groups)?;
+        staging.end_domain()?;
+        staging.finish()?;
+        staging.commit(&[], &[], &[])?;
+        let cache = Cache::open(dir.path())?;
+        Ok((dir, cache))
     }
 
     const DOMAIN: &str = "S-1-5-21-1-2-3";
@@ -1040,6 +1110,136 @@ mod tests {
             dn: dn(account),
             attributes,
         }
+    }
+
+    /// [MS-LSAT] 3.1.1.1.7: an account and a group migrated from another domain keep the SIDs of their
+    /// histories, and a value there that is not a SID is refused.
+    #[test]
+    fn the_sids_of_a_history() {
+        let (domain, ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let sid: Sid = DOMAIN.parse().unwrap();
+        let (old, old_group) = ("S-1-5-21-9-8-7-1104", "S-1-5-21-9-8-7-1201");
+        let accounts = vec![with_history(principal(1104, "alice", &[]), &[old])];
+        let groups = vec![with_history(
+            principal(1201, "Ops", &[("groupType", "-2147483646")]),
+            &[old_group],
+        )];
+        let found = entries(&domain, &ad, None, &sid, accounts, groups).unwrap();
+        assert_eq!(found.users[0].identity.history(), sids(&[old]));
+        assert_eq!(found.groups[0].identity.history(), sids(&[old_group]));
+        let broken = vec![principal(1104, "alice", &[("sIDHistory", "\x01\x02\x03")])];
+        let refused = entries(&domain, &ad, None, &sid, broken, Vec::new()).err();
+        assert!(matches!(refused, Some(Error::Mapping { .. })), "{refused:?}");
+    }
+
+    fn with_history(entry: Entry, sids: &[&str]) -> Entry {
+        let mut entry = entry;
+        entry.attributes.push(Attribute {
+            name: "sIDHistory".to_owned(),
+            values: sids
+                .iter()
+                .map(|text| text.parse::<Sid>().unwrap().to_bytes())
+                .collect(),
+        });
+        entry
+    }
+
+    fn sids(texts: &[&str]) -> Vec<Sid> {
+        texts.iter().map(|text| text.parse().unwrap()).collect()
+    }
+
+    /// [MS-PAC] 4.1.2.2: an entry of a domain that a trust reaches keeps of its history only what the trust
+    /// lets across, an account of a domain that the trust routes and below RID 1000 only one of its own
+    /// domain, and no entry keeps a SID that names no account.
+    #[test]
+    fn a_history_keeps_what_crosses_the_trust() {
+        let (domain, mut ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let sid: Sid = DOMAIN.parse().unwrap();
+        let held = [
+            "S-1-5-21-4-5-6-1108",
+            "S-1-5-21-4-5-6-512",
+            "S-1-5-21-1-2-3-500",
+            "S-1-5-21-7-7-7-1109",
+            "S-1-5-32-544",
+            "S-1-5-21-4-5-6",
+            "S-1-1-0",
+        ];
+        let carol = with_history(principal(1107, "carol", &[]), &held);
+        ad.history_from = Some(sids(&[DOMAIN, "S-1-5-21-4-5-6"]));
+        let found = entries(&domain, &ad, None, &sid, vec![carol.clone()], Vec::new()).unwrap();
+        assert_eq!(
+            found.users[0].identity.history(),
+            sids(&["S-1-5-21-4-5-6-1108", "S-1-5-21-1-2-3-500"])
+        );
+        ad.history_from = None;
+        let found = entries(&domain, &ad, None, &sid, vec![carol], Vec::new()).unwrap();
+        assert_eq!(
+            found.users[0].identity.history(),
+            sids(&[
+                "S-1-5-21-4-5-6-1108",
+                "S-1-5-21-4-5-6-512",
+                "S-1-5-21-1-2-3-500",
+                "S-1-5-21-7-7-7-1109"
+            ])
+        );
+    }
+
+    /// [MS-LSAT] 3.1.1.1.7: a SID that an object of the read holds as its own, whether it is served and
+    /// whether it is a user or a group, finds no entry through another's history.
+    #[test]
+    fn a_sid_that_an_object_holds_is_not_answered_from_a_history() {
+        let (domain, ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let sid: Sid = DOMAIN.parse().unwrap();
+        let accounts = vec![
+            principal(1104, "alice", &[]),
+            principal(15000, "unmapped", &[]),
+            principal(1105, "pc$", &[("objectClass", "computer")]),
+            with_history(
+                principal(1106, "bob", &[]),
+                &[
+                    "S-1-5-21-1-2-3-15000",
+                    "S-1-5-21-1-2-3-1201",
+                    "S-1-5-21-1-2-3-1105",
+                    "S-1-5-21-9-8-7-1110",
+                ],
+            ),
+        ];
+        let groups = vec![
+            with_history(
+                principal(1201, "Ops", &[("groupType", "-2147483646")]),
+                &[
+                    "S-1-5-21-1-2-3-1104",
+                    "S-1-5-21-9-8-7-1202",
+                    "S-1-5-21-1-2-3-15001",
+                ],
+            ),
+            principal(15001, "Unmapped", &[("groupType", "-2147483646")]),
+        ];
+        let (_dir, cache) = cached(&domain, &ad, None, &sid, accounts, groups).unwrap();
+        let user = |text: &str| {
+            cache
+                .user_by_sid(&text.parse().unwrap())
+                .unwrap()
+                .map(|user| user.name)
+        };
+        let group = |text: &str| {
+            cache
+                .group_by_sid(&text.parse().unwrap())
+                .unwrap()
+                .map(|group| group.name)
+        };
+        for owned in [
+            "S-1-5-21-1-2-3-15000",
+            "S-1-5-21-1-2-3-1201",
+            "S-1-5-21-1-2-3-1105",
+        ] {
+            assert_eq!(user(owned), None, "{owned}");
+        }
+        assert_eq!(user("S-1-5-21-9-8-7-1110").as_deref(), Some("AD\\bob"));
+        assert_eq!(user("S-1-5-21-1-2-3-1104").as_deref(), Some("AD\\alice"));
+        assert_eq!(group("S-1-5-21-1-2-3-1104"), None);
+        assert_eq!(group("S-1-5-21-1-2-3-15001"), None);
+        assert_eq!(group("S-1-5-21-9-8-7-1202").as_deref(), Some("AD\\ops"));
     }
 
     /// [MS-ADTS] 2.2.12.

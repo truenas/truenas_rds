@@ -212,7 +212,49 @@ fn generalized_time(value: &[u8]) -> bool {
     }
 }
 
-/// DN (RFC 4517 §3.3.9): a DN in the string form of RFC 4514, kept as its text.
+/// The time of `value` in seconds since the Unix epoch, where `value` is a Generalized Time of RFC 4517
+/// §3.3.13 in UTC with its minutes and seconds, and `None` otherwise. Such a time is `YYYYMMDDHHMMSS`, a
+/// fraction of a second or none, and `Z`. The fraction is passed over. A time with an offset from UTC is
+/// `None`. The leap second that §3.3.13 writes as second 60 is the first second of the next minute, since
+/// Unix time counts no leap seconds.
+pub fn unix_time(value: &[u8]) -> Option<i64> {
+    if value.len() < 15 || value.last() != Some(&b'Z') || !value[..14].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let fraction_ok = match &value[14..value.len() - 1] {
+        [] => true,
+        [b'.' | b',', digits @ ..] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    let number = |at: usize, len: usize| {
+        value[at..at + len]
+            .iter()
+            .fold(0_i64, |number, digit| number * 10 + i64::from(digit - b'0'))
+    };
+    let (year, month, day) = (number(0, 4), number(4, 2), number(6, 2));
+    let (hour, minute, second) = (number(8, 2), number(10, 2), number(12, 2));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !fraction_ok || !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// DN (RFC 4517 §3.3.9): a DN in the string form of RFC 4514, kept as its text. A value is read as
+/// [`Dn::parse_received`] reads a DN that a server sent.
 #[derive(Clone, Copy, Debug)]
 pub struct DistinguishedName;
 
@@ -222,8 +264,24 @@ impl Syntax for DistinguishedName {
 
     fn decode(value: &[u8]) -> Result<String> {
         let text = std::str::from_utf8(value).map_err(|_| Error::Malformed("a DN that is not UTF-8"))?;
-        Dn::parse(text)?;
+        Dn::parse_received(text)?;
         Ok(text.to_owned())
+    }
+}
+
+/// OID (RFC 4517 §3.3.26): a numeric OID or a short name, as RFC 4512 §1.4 writes them.
+#[derive(Clone, Copy, Debug)]
+pub struct Oid;
+
+impl Syntax for Oid {
+    const OID: &'static str = "1.3.6.1.4.1.1466.115.121.1.38";
+    type Value = String;
+
+    fn decode(value: &[u8]) -> Result<String> {
+        match std::str::from_utf8(value) {
+            Ok(text) if crate::filter::oid(text) => Ok(text.to_owned()),
+            _ => Err(Error::Malformed("an OID not written as RFC 4512 §1.4 has it")),
+        }
     }
 }
 
@@ -256,7 +314,8 @@ macro_rules! attribute_types {
     ($($(#[$doc:meta])* $constant:ident: $syntax:ty = $name:literal;)*) => {
         $(
             $(#[$doc])*
-            pub const $constant: $crate::syntax::AttributeType<$syntax> = $crate::syntax::AttributeType::new($name);
+            pub const $constant: $crate::syntax::AttributeType<$syntax> =
+                $crate::syntax::AttributeType::new($name);
         )*
 
         /// Every attribute type of the table, by its name, with its syntax's OID.

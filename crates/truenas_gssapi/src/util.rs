@@ -15,6 +15,11 @@ pub(crate) unsafe fn scrub(p: *mut u8, len: usize) {
     compiler_fence(Ordering::SeqCst);
 }
 
+pub(crate) fn burn(bytes: &mut [u8]) {
+    // SAFETY: the whole of a live slice that the caller holds exclusively.
+    unsafe { scrub(bytes.as_mut_ptr(), bytes.len()) };
+}
+
 pub(crate) fn cstring(s: &str, what: &str) -> Result<CString> {
     CString::new(s).map_err(|_| {
         Error::synthetic(

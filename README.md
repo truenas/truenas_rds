@@ -6,19 +6,46 @@ Active Directory, and the local winbindd and sssd, and a cache of the users and 
 A virtual workspace with no umbrella crate. A member takes another only where
 it builds on it; depend on the ones you need.
 
-| Crate | Contents |
-|---|---|
-| [`truenas_ad`](crates/truenas_ad/) | Active Directory's client side without I/O: the LDAP ping, the domain controller locator's search, the filters and readers of accounts, groups and trusts, and the table of the schema's attributes with their syntaxes; with its `client` feature, the locator over DNS SRV records and UDP, and accounts, groups and trusts read over LDAP; with its `cache` feature, on by default, the DCs found and used, kept in `truenas_dns`'s cache; a computer's account without I/O, and with `client` joining a domain, managing the account's SPNs and password, and leaving |
-| [`truenas_dns`](crates/truenas_dns/) | DNS queries and the SRV records that locate a service, encoded and decoded with no I/O, and a lookup's logic without I/O; with its `client` feature, on by default, lookups on an io_uring loop through callbacks, and a host's addresses from the hosts file and then from DNS under the search list; with its `cache` feature, a cache of lookups in LMDB that the processes of a host share; dynamic updates signed with GSS-TSIG, built with no I/O, and with its `update` feature sent on the loop |
-| [`truenas_ds_cache`](crates/truenas_ds_cache/) | A cache of the users and groups of Active Directory, FreeIPA and generic LDAP domains, read over LDAP as winbindd and sssd give them, configured per domain by an INI file, kept in LMDB for lookups by name, id, SID and UUID and listings a page at a time, refreshed from what changed in each directory, and able to map a client certificate to its user |
-| [`truenas_ds_client`](crates/truenas_ds_client/) | Users, groups, SIDs and domains from the local winbindd and sssd, over their client protocols |
-| [`truenas_gssapi`](crates/truenas_gssapi/) | GSSAPI over the system `libgssapi_krb5`: names, key-table and credential-cache credentials, and both sides of the security-context loop, for SPNEGO and Kerberos, with channel bindings, and the PAC of an initiator's ticket where the library verified it |
-| [`truenas_ipa`](crates/truenas_ipa/) | FreeIPA's client side without I/O: the entries that IPA's commands write and what those that come back say, IPA's keytab operation, and the table of the schema's attributes with their syntaxes; with its `client` feature, a host's enrollment, keys for it and its services, the services, the CA certificates and the SMB domain over LDAP |
-| [`truenas_krb5`](crates/truenas_krb5/) | Bindings to the system MIT Kerberos (`libkrb5`): principals, key tables (including fully in-memory ones), keys derived from a password under any salt, credential caches, key tables rotated to a new key version that keep the previous one, initial-credential acquisition, at a named KDC where asked, S4U2Self, and changing and setting passwords through the KDC's password service |
-| [`truenas_ldap`](crates/truenas_ldap/) | LDAP's client protocol without I/O: every message of RFC 4511, filters and DNs in their string forms, the syntaxes of RFC 4517, paged results, StartTLS, "Who am I?" and Password Modify, and simple, `EXTERNAL`, `GSSAPI` and `GSS-SPNEGO` binds with their SASL security layers; with its `client` feature, connections on a callback loop of truenas_ros's io_uring client, with TLS through truenas_ktls, paged searches, the values Active Directory gives in ranges, changes to entries and extended operations, and a pool of connections to one directory |
-| [`truenas_pac`](crates/truenas_pac/) | The PAC of a Kerberos ticket decoded with no I/O: the SIDs of the client's token, its UPN and DNS domain, and its name and time of authentication |
-| [`truenas_rds_common`](crates/truenas_rds_common/) | The infrastructure that the crates share: the io_uring client loop that the clients of a reactor thread run on, and its constructor |
-| [`truenas_testkit`](crates/truenas_testkit/) | Named checks for the live test suites, and the loops, rigs and helpers that the test suites share; test-only and unpublished |
+- [`truenas_ad`](crates/truenas_ad/): Active Directory's client side without I/O: the LDAP ping, the domain
+  controller locator's search, the filters and readers of accounts, groups and trusts, and the table of the
+  schema's attributes with their syntaxes; with its `client` feature, the locator over DNS SRV records and
+  UDP, and accounts, groups and trusts read over LDAP; with its `cache` feature, on by default, the DCs found
+  and used, kept in `truenas_dns`'s cache; a computer's account without I/O, and with `client` joining a
+  domain, managing the account's SPNs and password, and leaving
+- [`truenas_dns`](crates/truenas_dns/): DNS queries and the SRV records that locate a service, encoded and
+  decoded with no I/O, and a lookup's logic without I/O; with its `client` feature, on by default, lookups on
+  an io_uring loop through callbacks, and a host's addresses from the hosts file and then from DNS under the
+  search list; with its `cache` feature, a cache of lookups in LMDB that the processes of a host share;
+  dynamic updates signed with GSS-TSIG, built with no I/O, and with its `update` feature sent on the loop
+- [`truenas_ds_cache`](crates/truenas_ds_cache/): A cache of the users and groups of Active Directory, FreeIPA
+  and generic LDAP domains, read over LDAP as winbindd and sssd give them, configured per domain by an INI
+  file, kept in LMDB for lookups by name, id, SID and UUID and listings a page at a time, refreshed from what
+  changed in each directory, and able to map a client certificate to its user
+- [`truenas_ds_client`](crates/truenas_ds_client/): Users, groups, SIDs and domains from the local winbindd
+  and sssd, over their client protocols
+- [`truenas_gssapi`](crates/truenas_gssapi/): GSSAPI over the system `libgssapi_krb5`: names, key-table and
+  credential-cache credentials, and both sides of the security-context loop, for SPNEGO and Kerberos, with
+  channel bindings, and the PAC of an initiator's ticket where the library verified it
+- [`truenas_ipa`](crates/truenas_ipa/): FreeIPA's client side without I/O: the entries that IPA's commands
+  write and what those that come back say, IPA's keytab operation, and the table of the schema's attributes
+  with their syntaxes; with its `client` feature, a host's enrollment, keys for it and its services, the
+  services, the CA certificates and the SMB domain over LDAP
+- [`truenas_krb5`](crates/truenas_krb5/): Bindings to the system MIT Kerberos (`libkrb5`): principals, key
+  tables (including fully in-memory ones), keys derived from a password under any salt, credential caches, key
+  tables rotated to a new key version that keep the previous one, initial-credential acquisition, at a named
+  KDC where asked, S4U2Self, and changing and setting passwords through the KDC's password service
+- [`truenas_ldap`](crates/truenas_ldap/): LDAP's client protocol without I/O: every message of RFC 4511,
+  filters and DNs in their string forms, the syntaxes of RFC 4517, paged results, StartTLS, "Who am I?" and
+  Password Modify, and simple, `EXTERNAL`, `GSSAPI` and `GSS-SPNEGO` binds with their SASL security layers;
+  with its `client` feature, connections on a callback loop of truenas_ros's io_uring client, with TLS through
+  truenas_ktls, paged searches, the values Active Directory gives in ranges, changes to entries and extended
+  operations, and a pool of connections to one directory
+- [`truenas_pac`](crates/truenas_pac/): The PAC of a Kerberos ticket decoded with no I/O: the SIDs of the
+  client's token, its UPN and DNS domain, and its name and time of authentication
+- [`truenas_rds_common`](crates/truenas_rds_common/): The infrastructure that the crates share: the io_uring
+  client loop that the clients of a reactor thread run on, and its constructor
+- [`truenas_testkit`](crates/truenas_testkit/): Named checks for the live test suites, and the loops, rigs and
+  helpers that the test suites share; test-only and unpublished
 
 ## Requirements
 
@@ -150,7 +177,11 @@ finds its controller there.
 
 `truenas_ad`'s ping, locator, cache and directory suites need nothing: the
 locator runs against a scripted nameserver and scripted domain controllers
-on loopback ports. Its Samba AD suite provisions a domain controller as
+on loopback ports. Its machine suite binds as a joined machine to a scripted
+domain controller with tickets that a throwaway MIT KDC gives, where the
+configuration names a KDC that does not answer. It skips without the KDC
+tools; `TRUENAS_AD_REQUIRE_KDC=1`, which CI sets, makes that a failure. Its
+Samba AD suite provisions a domain controller as
 `truenas_ds_client`'s does, finds it through its DNS and the LDAP ping, and
 reads a user in each state an account can be in over LDAP. It skips without
 root, the tools or Samba's provisioning data;
@@ -186,7 +217,7 @@ users in each state an account can be in and joins a host; as that host it
 adds, keys and deletes its services, asks the KDC for S4U2Self tickets in
 each user's name, and asks sssd, run with IPA's provider in an overlay over
 `/` or the root file system `TRUENAS_IPA_SSSD_ROOT` names, about the users.
-Every entry it writes is named `tnipa-` and its process id. It removes
+Every entry it writes is named `tnipa-` and the run's tag. It removes
 what it wrote when it ends, and when it starts what an earlier run left,
 once that is an hour old. It skips without a
 server, and runs without the sssd part where
@@ -200,7 +231,8 @@ To run the suites under valgrind, as CI does:
 memcheck="valgrind --error-exitcode=99 \
     --leak-check=full --errors-for-leak-kinds=definite --quiet \
     --suppressions=$PWD/valgrind.supp --trace-children=yes \
-    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit"
+    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,\
+*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit"
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$memcheck" \
     cargo test --workspace -- --skip samba_ad
 ```

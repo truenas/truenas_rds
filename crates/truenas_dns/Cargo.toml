@@ -3,7 +3,9 @@
 [package]
 name = "truenas_dns"
 version = "0.1.0"
-description = "DNS queries and SRV records without I/O, and lookups on an io_uring loop that read the hosts file and resolv.conf"
+description = """\
+    DNS queries and SRV records without I/O, and lookups on an io_uring loop that read the hosts \
+    file and resolv.conf"""
 categories = ["network-programming"]
 keywords = ["dns", "srv", "resolver", "truenas"]
 edition.workspace = true

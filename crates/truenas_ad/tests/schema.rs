@@ -85,6 +85,7 @@ fn the_table() {
     }
     for row in [
         ("accountExpires", "2.5.5.16"),
+        ("msDS-AdditionalDnsHostName", "2.5.5.12"),
         ("dNSHostName", "2.5.5.12"),
         ("dnsRoot", "2.5.5.12"),
         ("msDS-TrustForestTrustInfo", "2.5.5.10"),
@@ -100,6 +101,7 @@ fn the_table() {
         ("objectSid", "2.5.5.17"),
         ("pwdLastSet", "2.5.5.16"),
         ("sAMAccountName", "2.5.5.12"),
+        ("sIDHistory", "2.5.5.17"),
         ("tokenGroups", "2.5.5.17"),
         ("userAccountControl", "2.5.5.9"),
     ] {

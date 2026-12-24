@@ -8,21 +8,26 @@ mod join;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use truenas_ad::client::{Directory, Locator};
-use truenas_ad::{Account, DcFlags, Group, Sid, control, schema};
+use truenas_ad::client::{Directory, Locator, MachinePassword};
+use truenas_ad::computer::{Computer, ComputerAccount};
+use truenas_ad::{Account, DcFlags, Group, Sid, Wanted, control, schema};
 use truenas_dns::client::Resolver;
 use truenas_krb5::kinit_password;
-use truenas_ldap::Scope;
-use truenas_ldap::client::{Found, Ldap, Loop, Query, Url};
+use truenas_ldap::client::{Connector, Found, Ldap, Loop, Query, Url};
+use truenas_ldap::schema::{RootDse, Subschema};
+use truenas_ldap::{Attribute, Scope};
 use truenas_testkit::event_loop::wait;
+use truenas_testkit::live::run_tag;
 
 const TEST: &str = "active_directory";
 const CHILD: &str = "TRUENAS_AD_SUITE_CHILD";
 const DIR: &str = "TRUENAS_AD_SUITE_DIR";
 const REQUIRE: &str = "TRUENAS_AD_REQUIRE_AD";
+const CA: &str = "TRUENAS_DS_AD_CA";
+const SAM_LDB: &str = "TRUENAS_DS_AD_SAM_LDB";
 
 const PASSED: &str = "passed";
 
@@ -192,7 +197,23 @@ fn child() {
     });
     let directory = Directory::new(ldap, &config.base);
     truenas_testkit::check!("read", || read(&mut lp, &config, &controller, &directory));
+    let authority = std::env::var_os(CA).map(PathBuf::from).or_else(|| {
+        let database = PathBuf::from(std::env::var_os(SAM_LDB)?);
+        Some(database.parent()?.join("tls/ca.pem"))
+    });
+    match authority {
+        Some(ca) => truenas_testkit::check!("bound_over_tls", || bound_over_tls(&mut lp, &config, &ca)),
+        None => truenas_testkit::ignored!(
+            "bound_over_tls",
+            format!("neither {CA} nor {SAM_LDB} names the authority of the controller's certificate")
+        ),
+    }
     truenas_testkit::check!("schema_table", || schema_table(&mut lp, ldap));
+    if truenas_testkit::under_memcheck() {
+        truenas_testkit::ignored!("subschema", "under memcheck");
+    } else {
+        truenas_testkit::check!("subschema", || subschema(&mut lp, ldap));
+    }
     truenas_testkit::check!("join", || {
         let dc = join::Dc {
             server: &config.server,
@@ -201,10 +222,89 @@ fn child() {
             base: &config.base,
         };
         join::sweep(&mut lp, &directory, MEMBER_PREFIX);
-        let member = format!("{MEMBER_PREFIX}{}", std::process::id());
+        let member = format!("{MEMBER_PREFIX}{}", run_tag());
         join::join(&mut lp, &dc, &member, join::Rotation::ByAnAdministrator);
     });
+    truenas_testkit::check!("clock", || clock(&mut lp, &directory));
+    truenas_testkit::check!("ou_path", || ou_path(&mut lp, &config, &directory));
     fs::write(dir.join(PASSED), b"").unwrap();
+}
+
+/// [MS-ADTS] 3.1.1.3.2.2: the DC's clock is within the skew that Kerberos allows of this host's, since the
+/// suite's tickets would be refused otherwise.
+fn clock(lp: &mut Loop, directory: &Directory) {
+    let offset: truenas_ad::Result<i64> = wait(lp, |lp, done| directory.clock_offset(lp, done));
+    let offset = offset.unwrap();
+    assert!(offset.abs() < 300, "{offset}");
+}
+
+/// RFC 4511 §4.9: an account made in the Computers container moves into the organizational unit that a path
+/// names, stays there when it is asked to move there again, and moves back. The inner unit's name holds a
+/// `?`, which RFC 4514 §2.4 leaves plain and a DC may write escaped, a form that RFC 4514 §3 lets a reader
+/// take. The account moves on from the DN that the DC gives for it.
+fn ou_path(lp: &mut Loop, config: &Config, directory: &Directory) {
+    let unit = format!("{MEMBER_PREFIX}OU{}", run_tag());
+    let sub = "Sub?";
+    let outer = format!("OU={unit},{}", config.base);
+    let inner = format!("OU={sub},{outer}");
+    let ou = |name: &str| {
+        [
+            Attribute {
+                name: "objectClass".into(),
+                values: vec![b"organizationalUnit".to_vec()],
+            },
+            Attribute {
+                name: "ou".into(),
+                values: vec![name.as_bytes().to_vec()],
+            },
+        ]
+    };
+    for (dn, name) in [(&outer, unit.as_str()), (&inner, sub)] {
+        let added: truenas_ldap::Result<()> =
+            wait(lp, |lp, done| directory.ldap().add(lp, dn, &ou(name), done));
+        added.unwrap();
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let container = truenas_ad::computer::container(&format!("{unit}/{sub}"), &config.base).unwrap();
+        assert_eq!(container, inner);
+        let computers: truenas_ad::Result<String> =
+            wait(lp, |lp, done| directory.computers_container(lp, done));
+        let computers = computers.unwrap();
+        let member = format!("{MEMBER_PREFIX}M{}", run_tag());
+        let computer = Computer::new(&member, &config.domain, &computers).unwrap();
+        let password = MachinePassword::new().unwrap();
+        let joined: truenas_ad::Result<ComputerAccount> = wait(lp, |lp, done| {
+            directory.join(lp, &computer, password.as_str(), done)
+        });
+        let joined = joined.unwrap();
+        let moved: truenas_ad::Result<String> = wait(lp, |lp, done| {
+            directory.move_computer(lp, &joined.dn, &container, done)
+        });
+        let moved = moved.unwrap();
+        assert!(moved.ends_with(&inner), "{moved}");
+        let read: truenas_ad::Result<ComputerAccount> =
+            wait(lp, |lp, done| directory.computer_at(lp, &moved, done));
+        let read = read.unwrap();
+        assert_eq!(read.account, computer.account());
+        let held = read.dn;
+        let stayed: truenas_ad::Result<String> = wait(lp, |lp, done| {
+            directory.move_computer(lp, &held, &container.to_ascii_lowercase(), done)
+        });
+        assert_eq!(stayed.unwrap(), held);
+        let back: truenas_ad::Result<String> = wait(lp, |lp, done| {
+            directory.move_computer(lp, &held, &computers, done)
+        });
+        let back = back.unwrap();
+        let left: truenas_ad::Result<()> = wait(lp, |lp, done| directory.leave(lp, &back, done));
+        left.unwrap();
+    }));
+    let removed: truenas_ad::Result<()> = wait(lp, |lp, done| directory.leave(lp, &outer, done));
+    if outcome.is_ok() {
+        removed.unwrap();
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn search(lp: &mut Loop, ldap: Ldap, query: &Query<'_>) -> Found {
@@ -234,6 +334,73 @@ fn schema_table(lp: &mut Loop, ldap: Ldap) {
     }
 }
 
+/// RFC 4512 §5.1 and §4.4, with the subschema of [MS-ADTS] 3.1.1.3.1.1.1, all of whose descriptions parse.
+/// sAMAccountName and repsFrom are as [MS-ADA3] defines them, and the syntax of repsFrom, which is
+/// Object(Replica-Link), is the Octet String syntax however the DC writes it.
+fn subschema(lp: &mut Loop, ldap: Ldap) {
+    let dse: truenas_ldap::Result<RootDse> = wait(lp, |lp, done| ldap.root_dse(lp, done));
+    let dse = dse.unwrap();
+    for oid in [truenas_ad::DIRSYNC, truenas_ad::NOTIFICATION] {
+        assert!(dse.supports_control(oid), "{oid}: {:?}", dse.supported_controls);
+    }
+    assert!(
+        dse.supported_versions.contains(&3),
+        "{:?}",
+        dse.supported_versions
+    );
+    assert!(
+        dse.supported_sasl_mechanisms
+            .iter()
+            .any(|mechanism| mechanism == "GSS-SPNEGO"),
+        "{:?}",
+        dse.supported_sasl_mechanisms
+    );
+    let dn = dse.subschema_subentry.unwrap();
+    assert!(
+        dn.to_ascii_lowercase()
+            .starts_with("cn=aggregate,cn=schema,cn=configuration,"),
+        "{dn}"
+    );
+    let found: truenas_ldap::Result<Subschema> = wait(lp, |lp, done| ldap.subschema(lp, &dn, done));
+    let found = found.unwrap();
+    assert!(
+        found.attribute_types.len() > 1000,
+        "{}",
+        found.attribute_types.len()
+    );
+    assert!(found.object_classes.len() > 200, "{}", found.object_classes.len());
+    let account = found.attribute_type("sAMAccountName").unwrap();
+    assert_eq!(
+        (
+            account.oid.as_str(),
+            account.syntax.as_deref(),
+            account.single_value
+        ),
+        (
+            "1.2.840.113556.1.4.221",
+            Some("1.3.6.1.4.1.1466.115.121.1.15"),
+            true
+        )
+    );
+    let link = found.attribute_type("repsFrom").unwrap();
+    assert_eq!(
+        (
+            link.oid.as_str(),
+            link.syntax.as_deref(),
+            link.single_value,
+            link.no_user_modification
+        ),
+        (
+            "1.2.840.113556.1.2.91",
+            Some("1.3.6.1.4.1.1466.115.121.1.40"),
+            false,
+            true
+        )
+    );
+    let user = found.object_class("user").unwrap();
+    assert_eq!(user.superiors, ["organizationalPerson"]);
+}
+
 fn locate(lp: &mut Loop, config: &Config) -> String {
     let needs = DcFlags::LDAP | DcFlags::DS | DcFlags::KDC;
     let address = config.controller();
@@ -260,6 +427,42 @@ fn locate(lp: &mut Loop, config: &Config) -> String {
         locator.find(lp, &config.domain, Some(&own.dc_site), needs, done)
     });
     assert_eq!(site.unwrap().netlogon.dc_site, own.dc_site);
+
+    // [MS-NRPC] 3.5.4.3.1 and [MS-ADTS] 6.3.3.2, with USER_NORMAL_ACCOUNT of [MS-SAMR] 2.2.1.12.
+    let mut locator = locator;
+    locator.set_host(Some("TNLOCATE"));
+    locator.set_next_closest(true);
+    let account = |name: &str| Wanted {
+        needs,
+        account: Some((name.to_owned(), 0x10)),
+        ..Wanted::default()
+    };
+    let holding = account(&config.admin);
+    let found: truenas_ad::Result<_> = wait(lp, |lp, done| {
+        locator.find_with(lp, &config.domain, None, &holding, done)
+    });
+    let found = found.unwrap();
+    assert!(
+        found.netlogon.user.eq_ignore_ascii_case(&config.admin),
+        "{}",
+        found.netlogon.user
+    );
+    let absent = account(&format!("tn-absent-{}", std::process::id()));
+    let none: truenas_ad::Result<_> = wait(lp, |lp, done| {
+        locator.find_with(lp, &config.domain, None, &absent, done)
+    });
+    assert!(matches!(none, Err(truenas_ad::Error::UnknownAccount)), "{none:?}");
+    // [MS-ADTS] 6.3.2.3.
+    let plain = Wanted {
+        needs,
+        ..Wanted::default()
+    };
+    let by_guid: truenas_ad::Result<_> = wait(lp, |lp, done| {
+        locator.find_by_guid(lp, own.domain_guid, &own.forest, &plain, done)
+    });
+    let by_guid = by_guid.unwrap();
+    assert_eq!(by_guid.netlogon.domain_guid, own.domain_guid);
+    assert!(by_guid.netlogon.domain.eq_ignore_ascii_case(&config.domain));
     own.netbios_host
 }
 
@@ -273,6 +476,29 @@ fn administrator(lp: &mut Loop, config: &Config) -> Result<Ldap, truenas_ldap::E
     let bound: truenas_ldap::Result<()> = wait(lp, |lp, done| ldap.bind_gssapi(lp, None, done));
     bound?;
     Ok(ldap)
+}
+
+/// RFC 5056 §2.1 and RFC 5929 §4.1: a GSSAPI bind over TLS carries the channel binding of the connection,
+/// which a DC that requires one holds the bind to, and RFC 4532 names the administrator that it bound as.
+fn bound_over_tls(lp: &mut Loop, config: &Config, ca: &Path) {
+    let connector = Connector::builder().unwrap().ca_file(ca).unwrap().build();
+    let url: Url = format!("ldaps://{}", config.server).parse().unwrap();
+    let resolver = Resolver::system().unwrap();
+    let ldap: truenas_ldap::Result<Ldap> = wait(lp, |lp, done| {
+        Ldap::connect(lp, &resolver, &url, Some(&connector), done);
+    });
+    let ldap = ldap.unwrap();
+    assert!(
+        ldap.channel_binding(lp).is_some(),
+        "a certificate that names no hash"
+    );
+    let bound: truenas_ldap::Result<()> = wait(lp, |lp, done| ldap.bind_gssapi(lp, None, done));
+    bound.unwrap();
+    let who: truenas_ldap::Result<String> = wait(lp, |lp, done| ldap.whoami(lp, done));
+    let who = who.unwrap().to_ascii_lowercase();
+    let admin = format!("\\{}", config.admin.to_ascii_lowercase());
+    assert!(who.starts_with("u:") && who.ends_with(&admin), "{who}");
+    ldap.close(lp);
 }
 
 fn account(lp: &mut Loop, directory: &Directory, name: &str) -> Option<Account> {
@@ -300,6 +526,7 @@ fn read(lp: &mut Loop, config: &Config, controller: &str, directory: &Directory)
     assert_eq!(users.sid, rid(DOMAIN_GROUP_RID_USERS));
 
     let admin = account(lp, directory, &config.admin).unwrap();
+    join::user_keys(&config.realm, &admin.sam_account_name, &config.password);
     assert_eq!(admin.sid.domain(), Some(domain.clone()));
     assert!(!admin.disabled());
     assert!(!admin.locked_out());
@@ -307,6 +534,17 @@ fn read(lp: &mut Loop, config: &Config, controller: &str, directory: &Directory)
     let groups = groups.unwrap().unwrap();
     let primary = rid(admin.primary_group);
     assert!(groups.contains(&primary), "{primary} not in {groups:?}");
+    join::dirsync_sees_a_deletion(lp, &config.base, directory);
+    join::a_change_is_notified(lp, &config.base, directory);
+    // [MS-ADTS] 3.1.1.4.5.19: a DC that a global catalog answers gives the same SIDs either way.
+    let without: truenas_ad::Result<_> = wait(lp, |lp, done| {
+        directory.token_groups_without_gc(lp, &admin.dn, done)
+    });
+    let mut without = without.unwrap().unwrap();
+    let mut sorted = groups.clone();
+    without.sort();
+    sorted.sort();
+    assert_eq!(without, sorted);
 
     let own = account(lp, directory, &format!("{controller}$")).unwrap();
     assert!(own.user_account_control & control::SERVER_TRUST_ACCOUNT != 0);

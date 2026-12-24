@@ -27,11 +27,11 @@ pub enum Filter<'a> {
     And(Vec<Filter<'a>>),
     /// `or`, which holds at least one filter.
     Or(Vec<Filter<'a>>),
-    /// `not`.
+    /// `not`, which is TRUE where the filter that it holds is FALSE.
     Not(Box<Filter<'a>>),
     /// `equalityMatch` of an attribute description and a value.
     Equality(Str<'a>, Bytes<'a>),
-    /// `substrings`.
+    /// `substrings`, which matches parts of a value in their order.
     Substrings(Substrings<'a>),
     /// `greaterOrEqual` of an attribute description and a value.
     GreaterOrEqual(Str<'a>, Bytes<'a>),

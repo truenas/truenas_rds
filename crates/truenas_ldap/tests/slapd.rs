@@ -20,8 +20,16 @@ use truenas_testkit::kdc::{Daemon, REALM, Realm, Tools};
 use truenas_krb5::kinit_password;
 use truenas_ktls::Connector;
 use truenas_ldap::client::{
-    self, Attribute, Entry, Extended, Found, Ldap, Loop, Modification, Options, Query, Resolver, Url,
+    self, Attribute, Done, Entry, Extended, Found, Ldap, Loop, Modification, Options, Query, Resolver,
+    Streamed, Url,
 };
+use truenas_ldap::controls::{
+    self, DEREF, DerefRes, DerefSpec, PasswordPolicy, PolicyError, PolicyWarning, SORT_REQUEST, SYNC_INFO,
+    SYNC_REQUEST, SortKey, SortResult, SyncDone, SyncInfo, SyncMode, SyncRequest, SyncState, SyncStateKind,
+    VLV_REQUEST, VlvRequest, VlvResponse, VlvTarget, deref, sort,
+};
+use truenas_ldap::schema::{Kind, RootDse, Subschema};
+use truenas_ldap::syntax::{DirectoryString, Syntax};
 use truenas_ldap::{Control, Error, Protection, ResultCode, Scope};
 
 const CHILD: &str = "TRUENAS_LDAP_SLAPD_CHILD";
@@ -47,6 +55,14 @@ const USER_PASSWORD: &str = "the user's password";
 
 /// RFC 2696.
 const PAGED: &str = "1.2.840.113556.1.4.319";
+
+const POLICY_BASE: &str = "dc=policy,dc=test";
+
+const POLICY_PASSWORD: &str = "the policy users' password";
+
+const EXPIRING_SINCE: &str = "20200101000000Z";
+const EXPIRING_MAX_AGE: i64 = 631_152_000;
+const EXPIRES_AT: i64 = 2_208_988_800;
 
 fn ldif() -> String {
     let mut text = format!(
@@ -83,6 +99,60 @@ fn ldif() -> String {
     text
 }
 
+/// draft-behera-ldap-password-policy-11 §5.2 and §5.3.
+fn policy_ldif() -> String {
+    let mut text = format!(
+        "dn: {POLICY_BASE}\n\
+         objectClass: dcObject\n\
+         objectClass: organization\n\
+         dc: policy\n\
+         o: policy\n\
+         \n"
+    );
+    for (name, policy, state) in [
+        (
+            "grace",
+            "pwdMaxAge: 86400\npwdGraceAuthNLimit: 2\n",
+            "pwdChangedTime: 20000101000000Z\n",
+        ),
+        (
+            "expired",
+            "pwdMaxAge: 86400\npwdGraceAuthNLimit: 0\n",
+            "pwdChangedTime: 20000101000000Z\n",
+        ),
+        (
+            "locked",
+            "pwdLockout: TRUE\npwdMaxFailure: 3\n",
+            "pwdAccountLockedTime: 000001010000Z\n",
+        ),
+        ("reset", "pwdMustChange: TRUE\n", "pwdReset: TRUE\n"),
+        (
+            "expiring",
+            &format!("pwdMaxAge: {EXPIRING_MAX_AGE}\npwdExpireWarning: {EXPIRING_MAX_AGE}\n"),
+            &format!("pwdChangedTime: {EXPIRING_SINCE}\n"),
+        ),
+    ] {
+        text.push_str(&format!(
+            "dn: cn={name}-policy,{POLICY_BASE}\n\
+             objectClass: device\n\
+             objectClass: pwdPolicy\n\
+             cn: {name}-policy\n\
+             pwdAttribute: userPassword\n\
+             {policy}\
+             \n\
+             dn: cn={name},{POLICY_BASE}\n\
+             objectClass: person\n\
+             cn: {name}\n\
+             sn: {name}\n\
+             userPassword: {POLICY_PASSWORD}\n\
+             pwdPolicySubentry: cn={name}-policy,{POLICY_BASE}\n\
+             {state}\
+             \n"
+        ));
+    }
+    text
+}
+
 fn required() -> bool {
     std::env::var_os(REQUIRE).is_some_and(|v| v == "1")
 }
@@ -107,15 +177,11 @@ fn slapd() {
         .unwrap_or_else(|| "/".into());
     for tool in ["slapd", "slapadd"] {
         if !root.join("usr/sbin").join(tool).is_file() {
-            assert!(!required(), "{REQUIRE} is set and there is no {tool}");
-            truenas_testkit::ignored!(format!("no {tool} under {}", root.display()));
-            return;
+            return truenas_testkit::skip!(REQUIRE, format!("no {tool} under {}", root.display()));
         }
     }
     if truenas_testkit::event_loop::new_loop().is_none() {
-        assert!(!required(), "{REQUIRE} is set and there is no io_uring");
-        truenas_testkit::ignored!("no io_uring");
-        return;
+        return truenas_testkit::skip!(REQUIRE, "no io_uring");
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -250,7 +316,9 @@ struct Slapd {
 impl Slapd {
     fn start(root: &Path, dir: &Path, tls: Option<&Tls>, kdc: Option<&Kdc>) -> Slapd {
         fs::create_dir(dir.join("db")).unwrap();
+        fs::create_dir(dir.join("policy")).unwrap();
         fs::write(dir.join("data.ldif"), ldif()).unwrap();
+        fs::write(dir.join("policy.ldif"), policy_ldif()).unwrap();
         let conf = dir.join("slapd.conf");
         let schema = root.join("etc/ldap/schema");
         let mut text = format!(
@@ -259,6 +327,10 @@ impl Slapd {
              include {schema}/inetorgperson.schema\n\
              modulepath {modules}\n\
              moduleload back_mdb\n\
+             moduleload syncprov\n\
+             moduleload deref\n\
+             moduleload sssvlv\n\
+             moduleload ppolicy\n\
              pidfile {dir}/slapd.pid\n\
              argsfile {dir}/slapd.args\n",
             schema = schema.display(),
@@ -283,23 +355,36 @@ impl Slapd {
              suffix \"{BASE}\"\n\
              rootdn \"{ADMIN}\"\n\
              rootpw \"{PASSWORD}\"\n\
-             directory {dir}/db\n",
+             directory {dir}/db\n\
+             overlay syncprov\n\
+             overlay deref\n\
+             overlay sssvlv\n\
+             database mdb\n\
+             maxsize 16777216\n\
+             suffix \"{POLICY_BASE}\"\n\
+             directory {dir}/policy\n\
+             overlay ppolicy\n\
+             ppolicy_use_lockout\n",
             dir = dir.display(),
         ));
         fs::write(&conf, text).unwrap();
-        let loaded = Command::new(root.join("usr/sbin/slapadd"))
-            .env("LDAPNOINIT", "1")
-            .arg("-f")
-            .arg(&conf)
-            .arg("-l")
-            .arg(dir.join("data.ldif"))
-            .output()
-            .unwrap();
-        assert!(
-            loaded.status.success(),
-            "slapadd: {}",
-            String::from_utf8_lossy(&loaded.stderr)
-        );
+        for (base, ldif) in [(BASE, "data.ldif"), (POLICY_BASE, "policy.ldif")] {
+            let loaded = Command::new(root.join("usr/sbin/slapadd"))
+                .env("LDAPNOINIT", "1")
+                .arg("-f")
+                .arg(&conf)
+                .arg("-b")
+                .arg(base)
+                .arg("-l")
+                .arg(dir.join(ldif))
+                .output()
+                .unwrap();
+            assert!(
+                loaded.status.success(),
+                "slapadd: {}",
+                String::from_utf8_lossy(&loaded.stderr)
+            );
+        }
 
         let socket = dir.join("ldapi");
         let socket_uri = format!("ldapi://{}", socket.to_str().unwrap().replace('/', "%2F"));
@@ -416,6 +501,10 @@ impl Conn {
         self.call(|lp, ldap, done| ldap.bind_simple(lp, dn, password.as_bytes(), done))
     }
 
+    fn bind_simple_with(&self, dn: &str, password: &str, controls: &[Control<'_>]) -> Result<Done, Error> {
+        self.call(|lp, ldap, done| ldap.bind_simple_with(lp, dn, password.as_bytes(), controls, done))
+    }
+
     fn bind_external(&self) -> Result<(), Error> {
         self.call(|lp, ldap, done| ldap.bind_external(lp, done))
     }
@@ -513,7 +602,14 @@ fn child() {
         assert_eq!(other.whoami().unwrap(), "");
         assert_eq!(ldap.whoami().unwrap(), format!("dn:{ADMIN}"));
     });
+    truenas_testkit::check!("password_policy", || password_policy(&lp, &uri));
     truenas_testkit::check!("changes", || changes(&ldap));
+    truenas_testkit::check!("extensions", || extensions(&lp, &ldap));
+    if truenas_testkit::under_memcheck() {
+        truenas_testkit::ignored!("schema", "under memcheck");
+    } else {
+        truenas_testkit::check!("schema", || schema(&lp, &ldap));
+    }
     truenas_testkit::check!("extended_operations", || extended_operations(&lp, &uri));
 }
 
@@ -722,6 +818,78 @@ fn controls(ldap: &Conn) {
     let value = answer.value.as_deref().unwrap();
     assert_eq!(value[0], 0x30, "{value:?}");
     assert!(value.len() > 7, "{value:?}");
+}
+
+/// draft-behera-ldap-password-policy-11 §8.1 and §9.1: a bind with the request control is answered with the
+/// result and the warning or error of the account's state, and one without it gets no response control.
+fn password_policy(lp: &Shared, uri: &str) {
+    let ldap = Conn::open(lp, uri, None).unwrap();
+    let asked = [controls::password_policy(false)];
+    let bind = |name: &str, controls: &[Control<'_>]| {
+        let done = ldap
+            .bind_simple_with(&format!("cn={name},{POLICY_BASE}"), POLICY_PASSWORD, controls)
+            .unwrap();
+        let policy = PasswordPolicy::find(&done.controls).transpose().unwrap();
+        (done.response.result().code, policy)
+    };
+    let answer = |warning, error| Some(PasswordPolicy { warning, error });
+    // §8.1.2.3.1.
+    assert_eq!(
+        bind("grace", &asked),
+        (
+            ResultCode::SUCCESS,
+            answer(Some(PolicyWarning::GraceAuthNsRemaining(1)), None)
+        )
+    );
+    // §9.
+    assert_eq!(bind("grace", &[]), (ResultCode::SUCCESS, None));
+    // §8.1.2.3.2.
+    assert_eq!(
+        bind("expired", &asked),
+        (
+            ResultCode::INVALID_CREDENTIALS,
+            answer(None, Some(PolicyError::PasswordExpired))
+        )
+    );
+    // §8.1.1.
+    assert_eq!(
+        bind("locked", &asked),
+        (
+            ResultCode::INVALID_CREDENTIALS,
+            answer(None, Some(PolicyError::AccountLocked))
+        )
+    );
+    // §8.1.2.2.
+    assert_eq!(
+        bind("reset", &asked),
+        (
+            ResultCode::SUCCESS,
+            answer(None, Some(PolicyError::ChangeAfterReset))
+        )
+    );
+    // §8.1.2.4.
+    let before = now();
+    let (code, policy) = bind("expiring", &asked);
+    let after = now();
+    assert_eq!(code, ResultCode::SUCCESS);
+    let Some(PasswordPolicy {
+        warning: Some(PolicyWarning::TimeBeforeExpiration(left)),
+        error: None,
+    }) = policy
+    else {
+        panic!("{policy:?}");
+    };
+    assert!(
+        (EXPIRES_AT - after..=EXPIRES_AT - before).contains(&i64::from(left)),
+        "{left}"
+    );
+}
+
+fn now() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_secs()).unwrap()
 }
 
 fn over_the_socket(lp: &Shared) {
@@ -1047,4 +1215,368 @@ fn kerberos(lp: &Shared, uri: &str, tls_up: bool) {
         assert_eq!(over_tls.protection(), Protection::None);
         assert_eq!(over_tls.search(&users).unwrap().entries.len(), 8);
     }
+}
+
+type Ended = Result<Vec<Control<'static>>, Error>;
+
+fn stream(lp: &Shared, ldap: &Conn, query: &Query<'_>) -> (Vec<Streamed>, Vec<Control<'static>>) {
+    let seen: Rc<RefCell<Vec<Streamed>>> = Rc::default();
+    let each = Rc::clone(&seen);
+    let done: Result<Vec<Control<'static>>, Error> = wait(lp, |lp, done| {
+        ldap.ldap.search_each(
+            lp,
+            query,
+            move |_, streamed| each.borrow_mut().push(streamed),
+            done,
+        );
+    });
+    let streamed = seen.borrow_mut().drain(..).collect();
+    (streamed, done.unwrap())
+}
+
+fn states(streamed: &[Streamed]) -> Vec<(String, SyncStateKind)> {
+    streamed
+        .iter()
+        .filter_map(|streamed| match streamed {
+            Streamed::Entry { entry, controls } => {
+                let state = SyncState::find(controls).unwrap().unwrap();
+                Some((entry.dn.clone(), state.state))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// RFC 2891, draft-ietf-ldapext-ldapv3-vlv-09, draft-masarati-ldap-deref-00 and RFC 4533 against slapd's
+/// sssvlv, deref and syncprov overlays.
+fn extensions(lp: &Shared, ldap: &Conn) {
+    let key = |reverse| SortKey {
+        attribute: "cn".into(),
+        ordering_rule: Some("caseIgnoreOrderingMatch".into()),
+        reverse,
+    };
+    let names = |found: &Found| -> Vec<String> {
+        found
+            .entries
+            .iter()
+            .map(|entry| entry.first("cn").unwrap().to_owned())
+            .collect()
+    };
+    let users = Query {
+        attributes: &["cn"],
+        ..Query::new(PEOPLE, Scope::OneLevel, "(uid=user*)")
+    };
+    let down = [sort(&[key(true)], true).unwrap()];
+    let found = ldap
+        .search(&Query {
+            controls: &down,
+            ..users
+        })
+        .unwrap();
+    let want: Vec<String> = (1..=7).rev().map(|n| format!("User {n}")).collect();
+    assert_eq!(names(&found), want);
+    assert_eq!(
+        SortResult::find(&found.controls).unwrap().unwrap().result,
+        ResultCode(0)
+    );
+
+    let window = VlvRequest {
+        before: 0,
+        after: 1,
+        target: VlvTarget::ByOffset {
+            offset: 3,
+            content_count: 0,
+        },
+        context: None,
+    };
+    let viewed = [sort(&[key(false)], true).unwrap(), window.control(true).unwrap()];
+    let found = ldap
+        .search(&Query {
+            controls: &viewed,
+            ..users
+        })
+        .unwrap();
+    assert_eq!(names(&found), ["User 3", "User 4"]);
+    let response = VlvResponse::find(&found.controls).unwrap().unwrap();
+    assert_eq!(
+        (response.target_position, response.content_count, response.result),
+        (3, 7, ResultCode(0))
+    );
+
+    let ou = format!("ou=groups,{BASE}");
+    let group = format!("cn=team,{ou}");
+    let member = |n: u32| format!("uid=user{n},{PEOPLE}");
+    ldap.add(
+        &ou,
+        &[
+            attribute("objectClass", &[b"organizationalUnit"]),
+            attribute("ou", &[b"groups"]),
+        ],
+    )
+    .unwrap();
+    ldap.add(
+        &group,
+        &[
+            attribute("objectClass", &[b"groupOfNames"]),
+            attribute("cn", &[b"team"]),
+            attribute("member", &[member(1).as_bytes(), member(2).as_bytes()]),
+        ],
+    )
+    .unwrap();
+    let derefs = [deref(
+        &[DerefSpec {
+            attribute: "member".into(),
+            attributes: vec!["uid".into()],
+        }],
+        true,
+    )
+    .unwrap()];
+    let (streamed, _) = stream(
+        lp,
+        ldap,
+        &Query {
+            attributes: &["cn"],
+            controls: &derefs,
+            ..Query::new(&group, Scope::Base, "(objectClass=*)")
+        },
+    );
+    let [Streamed::Entry { controls, .. }] = streamed.as_slice() else {
+        panic!("{streamed:?}");
+    };
+    let mut members: Vec<(String, Vec<u8>)> = DerefRes::find(controls)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|res| (res.dn.into_owned(), res.values[0].values[0].to_vec()))
+        .collect();
+    members.sort();
+    assert_eq!(
+        members,
+        [(member(1), b"user1".to_vec()), (member(2), b"user2".to_vec())]
+    );
+    ldap.delete(&group).unwrap();
+    ldap.delete(&ou).unwrap();
+
+    let all = Query {
+        attributes: &["mail"],
+        ..Query::new(PEOPLE, Scope::OneLevel, "(uid=user*)")
+    };
+    let refresh = |cookie: Option<Vec<u8>>| {
+        [SyncRequest {
+            mode: SyncMode::RefreshOnly,
+            cookie: cookie.map(Cow::Owned),
+            reload_hint: false,
+        }
+        .control(true)]
+    };
+    let first = refresh(None);
+    let (streamed, done) = stream(
+        lp,
+        ldap,
+        &Query {
+            controls: &first,
+            ..all
+        },
+    );
+    let initial = states(&streamed);
+    assert_eq!(initial.len(), 7, "{initial:?}");
+    assert!(
+        initial.iter().all(|(_, state)| *state == SyncStateKind::Add),
+        "{initial:?}"
+    );
+    let cookie = SyncDone::find(&done)
+        .unwrap()
+        .unwrap()
+        .cookie
+        .unwrap()
+        .into_owned();
+    let mail = |n: u32| Modification::Replace(attribute("mail", &[format!("moved{n}@ldap.test").as_bytes()]));
+    ldap.modify(&member(1), &[mail(1)]).unwrap();
+    let again = refresh(Some(cookie));
+    let (streamed, done) = stream(
+        lp,
+        ldap,
+        &Query {
+            controls: &again,
+            ..all
+        },
+    );
+    let changed: Vec<_> = states(&streamed)
+        .into_iter()
+        .filter(|(_, state)| *state != SyncStateKind::Present)
+        .collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed[0].0, member(1));
+    let cookie = SyncDone::find(&done)
+        .unwrap()
+        .unwrap()
+        .cookie
+        .unwrap()
+        .into_owned();
+
+    let persist = [SyncRequest {
+        mode: SyncMode::RefreshAndPersist,
+        cookie: Some(Cow::Owned(cookie)),
+        reload_hint: false,
+    }
+    .control(true)];
+    let seen: Rc<RefCell<Vec<Streamed>>> = Rc::default();
+    let each = Rc::clone(&seen);
+    let ended: Rc<RefCell<Option<Ended>>> = Rc::default();
+    let end = Rc::clone(&ended);
+    let persisting = ldap
+        .ldap
+        .search_each(
+            &mut lp.borrow_mut(),
+            &Query {
+                controls: &persist,
+                ..all
+            },
+            move |_, streamed| each.borrow_mut().push(streamed),
+            move |_, done| *end.borrow_mut() = Some(done),
+        )
+        .unwrap();
+    let refreshed = || {
+        seen.borrow().iter().any(|streamed| {
+            matches!(
+                streamed,
+                Streamed::Intermediate { name: Some(name), value: Some(value), .. }
+                    if name == SYNC_INFO
+                        && matches!(
+                            SyncInfo::decode(value),
+                            Ok(SyncInfo::RefreshDelete { done: true, .. }
+                                | SyncInfo::RefreshPresent { done: true, .. })
+                        )
+            )
+        })
+    };
+    truenas_testkit::event_loop::turn_until(&mut lp.borrow_mut(), Duration::from_secs(10), refreshed);
+    assert!(refreshed(), "{:?}", seen.borrow());
+    ldap.modify(&member(2), &[mail(2)]).unwrap();
+    let persisted = || states(&seen.borrow()).contains(&(member(2), SyncStateKind::Modify));
+    truenas_testkit::event_loop::turn_until(&mut lp.borrow_mut(), Duration::from_secs(10), persisted);
+    assert!(persisted(), "{:?}", seen.borrow());
+
+    // RFC 3296 §2 and RFC 4533 §3.4.2: a referral object that joins the content comes as a reference with its
+    // URIs, and one that leaves it as a reference with no URIs, each with its Sync State Control.
+    let referral = format!("uid=userref,{PEOPLE}");
+    let elsewhere = "ldap://elsewhere.test/uid=userref,ou=people,dc=ldap,dc=test";
+    ldap.add(
+        &referral,
+        &[
+            attribute("objectClass", &[b"referral", b"extensibleObject"]),
+            attribute("uid", &[b"userref"]),
+            attribute("ref", &[elsewhere.as_bytes()]),
+        ],
+    )
+    .unwrap();
+    let references = || -> Vec<(Vec<String>, SyncStateKind)> {
+        seen.borrow()
+            .iter()
+            .filter_map(|streamed| match streamed {
+                Streamed::Reference { uris, controls } => {
+                    Some((uris.clone(), SyncState::find(controls).unwrap().unwrap().state))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    truenas_testkit::event_loop::turn_until(&mut lp.borrow_mut(), Duration::from_secs(10), || {
+        !references().is_empty()
+    });
+    assert_eq!(
+        references(),
+        [(vec![elsewhere.to_owned()], SyncStateKind::Add)],
+        "{:?}",
+        seen.borrow()
+    );
+    let manage_dsa_it = Control {
+        oid: "2.16.840.1.113730.3.4.2".into(),
+        critical: true,
+        value: None,
+    };
+    let deleted: Result<Done, Error> = ldap.call(|lp, ldap, done| {
+        ldap.run(
+            lp,
+            move |session| session.delete(&referral, &[manage_dsa_it]),
+            done,
+        );
+    });
+    deleted.unwrap().response.result().success().unwrap();
+    truenas_testkit::event_loop::turn_until(&mut lp.borrow_mut(), Duration::from_secs(10), || {
+        references().len() == 2
+    });
+    assert_eq!(
+        references().get(1),
+        Some(&(Vec::new(), SyncStateKind::Delete)),
+        "{:?}",
+        seen.borrow()
+    );
+    persisting.abandon(&mut lp.borrow_mut());
+    truenas_testkit::event_loop::turn_until(&mut lp.borrow_mut(), Duration::from_secs(10), || {
+        ended.borrow().is_some()
+    });
+    assert!(matches!(
+        ended.borrow_mut().take(),
+        Some(Err(Error::State("the search was abandoned")))
+    ));
+    assert_eq!(ldap.whoami().unwrap(), format!("dn:{ADMIN}"));
+}
+
+/// RFC 4512 §5.1 and §4.4 against slapd, whose root DSE lists the controls of its overlays and whose whole
+/// subschema parses.
+fn schema(lp: &Shared, ldap: &Conn) {
+    let dse: Result<RootDse, Error> = wait(lp, |lp, done| ldap.ldap.root_dse(lp, done));
+    let dse = dse.unwrap();
+    assert_eq!(dse.naming_contexts, [BASE, POLICY_BASE]);
+    assert_eq!(dse.supported_versions, [3]);
+    for control in [PAGED, SORT_REQUEST, VLV_REQUEST, DEREF, SYNC_REQUEST] {
+        assert!(
+            dse.supports_control(control),
+            "{control}: {:?}",
+            dse.supported_controls
+        );
+    }
+    assert!(
+        dse.supports_extension("1.3.6.1.4.1.4203.1.11.3"),
+        "{:?}",
+        dse.supported_extensions
+    );
+    let dn = dse.subschema_subentry.unwrap();
+    let found: Result<Subschema, Error> = wait(lp, |lp, done| ldap.ldap.subschema(lp, &dn, done));
+    let found = found.unwrap();
+    assert!(
+        found.attribute_types.len() > 100,
+        "{}",
+        found.attribute_types.len()
+    );
+    assert!(
+        !found.object_classes.is_empty() && !found.matching_rules.is_empty() && !found.syntaxes.is_empty()
+    );
+    let cn = found.inherited("commonName").unwrap().unwrap();
+    assert_eq!(
+        (
+            cn.oid.as_str(),
+            cn.superior.as_deref(),
+            cn.syntax.as_deref(),
+            cn.equality.as_deref()
+        ),
+        (
+            "2.5.4.3",
+            Some("name"),
+            Some(DirectoryString::OID),
+            Some("caseIgnoreMatch")
+        )
+    );
+    let person = found.object_class("inetOrgPerson").unwrap();
+    assert_eq!(
+        (person.superiors.as_slice(), person.kind),
+        (&["organizationalPerson".to_owned()][..], Kind::Structural)
+    );
+    let syntax = found
+        .syntaxes
+        .iter()
+        .find(|syntax| syntax.oid == DirectoryString::OID)
+        .unwrap();
+    assert_eq!(syntax.description.as_deref(), Some("Directory String"));
 }

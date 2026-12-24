@@ -8,12 +8,7 @@ use truenas_ldap::extended::{
     PAGED_RESULTS, PagedResults, PasswordModify, Secret, password_modify_result, who_am_i_result,
 };
 use truenas_ldap::message::{Control, ExtendedResponse, LdapResult, ResultCode};
-
-fn hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
+use truenas_testkit::hex;
 
 fn response(code: ResultCode, value: Option<&[u8]>) -> ExtendedResponse<'_> {
     ExtendedResponse {

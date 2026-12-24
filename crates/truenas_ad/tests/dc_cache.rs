@@ -11,6 +11,7 @@ use truenas_ad::cache::{AFFINITY, AFFINITY_TABLE, DcCache, JOIN_AFFINITY, LOCATE
 use truenas_ad::ping::NT_VERSION_5EX;
 use truenas_ad::{DomainController, Netlogon};
 use truenas_dns::cache::Cache;
+use truenas_testkit::dns_name;
 
 const T: u64 = 1_800_000_000;
 
@@ -24,23 +25,12 @@ fn address(last: u8) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(192, 0, 2, last), 389))
 }
 
-/// RFC 1035 §3.1.
-fn name(text: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for label in text.split('.').filter(|label| !label.is_empty()) {
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label.as_bytes());
-    }
-    bytes.push(0);
-    bytes
-}
-
 /// [MS-ADTS] 6.3.1.9.
 fn reply() -> Vec<u8> {
     let mut bytes = vec![23, 0, 0, 0, 0x18, 0, 0, 0];
     bytes.extend_from_slice(&[0; 16]);
     for text in [DOMAIN, DOMAIN, "dc1.ad.test", "ADTEST", "DC1", "", "Here", "Here"] {
-        bytes.extend(name(text));
+        bytes.extend(dns_name(text));
     }
     bytes.extend_from_slice(&[5, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
     bytes

@@ -11,8 +11,8 @@
 //! an entry of another version is not read.
 //!
 //! An entry's key is its kind and then a name. The locator's answer is kept under `dns:` and the DNS name in
-//! lower case. The DC that a client last used is kept under `used:` and the DNS name in lower case, and the DC
-//! of a join under `join:` and the same name.
+//! lower case. The DC that a client last used is kept under `used:` and the DNS name in lower case, and the
+//! DC of a join under `join:` and the same name.
 //!
 //! An address is its tag and then its bytes in network order: 4 and four bytes, or 6 and sixteen bytes, then
 //! the port in two bytes, and for IPv6 the scope in four bytes. Every number is big-endian.

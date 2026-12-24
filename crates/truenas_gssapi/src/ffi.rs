@@ -204,6 +204,12 @@ unsafe extern "C" {
         cred_handle: gss_cred_id_t,
         mech_set: gss_OID_set,
     ) -> OM_uint32;
+    pub fn gss_set_cred_option(
+        minor_status: *mut OM_uint32,
+        cred_handle: *mut gss_cred_id_t,
+        desired_object: gss_OID,
+        value: gss_buffer_t,
+    ) -> OM_uint32;
 
     pub fn gss_init_sec_context(
         minor_status: *mut OM_uint32,
@@ -377,6 +383,41 @@ pub const KRB5_KEYUSAGE_APP_DATA_CKSUM: i32 = 17;
 pub const KRB5_PRINCIPAL_UNPARSE_NO_REALM: c_int = 0x2;
 pub const KRB5_PRINCIPAL_UNPARSE_DISPLAY: c_int = 0x4;
 
+pub enum profile_struct {}
+pub type profile_t = *mut profile_struct;
+
+#[repr(C)]
+pub struct res_state {
+    pub retrans: c_int,
+    pub retry: c_int,
+    pub options: std::os::raw::c_ulong,
+    pub nscount: c_int,
+    pub nsaddr_list: [[u32; 4]; 3],
+    pub id: std::os::raw::c_ushort,
+    pub dnsrch: [*mut c_char; 7],
+    pub rest: [u64; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<res_state>() >= 568);
+
+unsafe extern "C" {
+    pub fn krb5_get_profile(context: krb5_context, profile: *mut profile_t) -> krb5_error_code;
+    pub fn profile_get_string(
+        profile: profile_t,
+        name: *const c_char,
+        subname: *const c_char,
+        subsubname: *const c_char,
+        def_val: *const c_char,
+        ret_string: *mut *mut c_char,
+    ) -> std::os::raw::c_long;
+    pub fn profile_release_string(string: *mut c_char);
+    pub fn profile_release(profile: profile_t);
+    #[link_name = "__res_ninit"]
+    pub fn res_ninit(state: *mut res_state) -> c_int;
+    #[link_name = "__res_nclose"]
+    pub fn res_nclose(state: *mut res_state);
+}
+
 unsafe extern "C" {
     pub fn gsskrb5_extract_authtime_from_sec_context(
         minor_status: *mut OM_uint32,
@@ -449,4 +490,8 @@ unsafe extern "C" {
     pub static GSS_C_NT_USER_NAME: gss_OID;
     pub static GSS_C_NT_EXPORT_NAME: gss_OID;
     pub static GSS_KRB5_NT_PRINCIPAL_NAME: gss_OID;
+}
+
+unsafe extern "C" {
+    pub static GSS_KRB5_CRED_NO_CI_FLAGS_X: gss_OID;
 }

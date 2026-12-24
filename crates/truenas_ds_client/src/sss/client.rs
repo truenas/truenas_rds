@@ -59,7 +59,7 @@ impl Client {
 
     /// The wait for the responder to take a request or send a reply, which is
     /// thirty seconds by default. `None` waits without limit. A lookup that has
-    /// to reach the directory can take that long.
+    /// to reach the directory can take that long. A wait of zero is refused.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
         self.link.set_timeout(timeout)
     }

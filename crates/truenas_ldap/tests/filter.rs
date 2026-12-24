@@ -6,12 +6,7 @@ use std::borrow::Cow;
 use truenas_ldap::Error;
 use truenas_ldap::ber::Reader;
 use truenas_ldap::filter::{Extensible, Filter, MAX_DEPTH, Substrings, escape};
-
-fn hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
+use truenas_testkit::{hex, tlv};
 
 fn b(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
@@ -273,23 +268,12 @@ fn nesting_is_limited() {
     refused(&deep(MAX_DEPTH + 1));
     let mut bytes = hex("a3 06 04 02 63 6e 04 00");
     for _ in 0..=MAX_DEPTH + 1 {
-        let mut outer = vec![0xa2];
-        outer.extend(length(bytes.len()));
-        outer.extend(bytes);
-        bytes = outer;
+        bytes = tlv(0xa2, &bytes);
     }
     assert!(matches!(
         Filter::decode(&mut Reader::new(&bytes)),
         Err(Error::Malformed(_))
     ));
-}
-
-fn length(len: usize) -> Vec<u8> {
-    match len {
-        0..0x80 => vec![len as u8],
-        0x80..0x100 => vec![0x81, len as u8],
-        _ => vec![0x82, (len >> 8) as u8, len as u8],
-    }
 }
 
 /// RFC 4511 §4.5.1.7.

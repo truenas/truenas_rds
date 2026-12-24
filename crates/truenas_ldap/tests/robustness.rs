@@ -9,11 +9,14 @@ use truenas_ldap::extended::{PagedResults, password_modify_result};
 use truenas_ldap::message::*;
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
 use truenas_ldap::{Connection, Dn, Filter};
-use truenas_testkit::xorshift;
+use truenas_testkit::{tlv, xorshift};
 
 const SEED: u32 = 0x2545_f491;
 const ROUNDS: usize = 3000;
 const CHANGES: usize = 4;
+const VALUES: [u8; 12] = [
+    0x00, 0x01, 0x04, 0x30, 0x7f, 0x80, 0x81, 0x84, 0x85, 0xa0, 0xa3, 0xff,
+];
 
 fn b(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
@@ -161,9 +164,7 @@ fn messages_decode_or_fail() {
             check(&seed[..end]);
         }
         for at in 0..seed.len() {
-            for value in [
-                0x00, 0x01, 0x04, 0x30, 0x7f, 0x80, 0x81, 0x84, 0x85, 0xa0, 0xa3, 0xff,
-            ] {
+            for value in VALUES {
                 let mut bytes = seed.clone();
                 bytes[at] = value;
                 check(&bytes);
@@ -219,6 +220,8 @@ fn strings_parse_or_fail() {
     assert!(parsed.0 > 0 && parsed.1 > 0, "nothing parsed: {parsed:?}");
 }
 
+/// RFC 2696 §2 and RFC 3062 §2.2: a cookie and a generated password are OCTET STRINGs, so a value whose
+/// cookie or password, of three bytes each, holds a changed byte still decodes, whatever the byte.
 #[test]
 fn values_decode_or_fail() {
     let paged = PagedResults {
@@ -230,6 +233,27 @@ fn values_decode_or_fail() {
     .unwrap()
     .into_owned();
     let generated = vec![0x30, 0x05, 0x80, 0x03, b'x', b'y', b'z'];
+    let modify = |g: &[u8]| {
+        let resp = ExtendedResponse {
+            result: LdapResult::new(ResultCode::SUCCESS),
+            name: None,
+            value: Some(v(g)),
+        };
+        password_modify_result(&resp).is_ok()
+    };
+    let mut decoded = (0usize, 0usize);
+    for value in VALUES {
+        for at in 0..paged.len() {
+            let mut a = paged.clone();
+            a[at] = value;
+            decoded.0 += usize::from(PagedResults::decode(&a).is_ok());
+        }
+        for at in 0..generated.len() {
+            let mut g = generated.clone();
+            g[at] = value;
+            decoded.1 += usize::from(modify(&g));
+        }
+    }
     let mut state = SEED;
     for round in 0..ROUNDS {
         let mut a = paged.clone();
@@ -241,14 +265,170 @@ fn values_decode_or_fail() {
             g[at_g] = random.to_be_bytes()[2];
         }
         let _ = PagedResults::decode(&a[..round % (a.len() + 1)]);
-        let _ = PagedResults::decode(&a);
-        let resp = ExtendedResponse {
-            result: LdapResult::new(ResultCode::SUCCESS),
-            name: None,
-            value: Some(v(&g)),
-        };
-        let _ = password_modify_result(&resp);
+        decoded.0 += usize::from(PagedResults::decode(&a).is_ok());
+        decoded.1 += usize::from(modify(&g));
     }
+    let floor = 3 * VALUES.len();
+    assert!(
+        decoded.0 >= floor && decoded.1 >= floor,
+        "fewer than {floor} decoded: {decoded:?}"
+    );
+}
+
+type Decodes = fn(&[u8]) -> bool;
+
+/// RFC 2891 §1.2, RFC 4533 §2.3 to §2.5, RFC 4512 §4.1, draft-ietf-ldapext-ldapv3-vlv-09 §6.2,
+/// draft-masarati-ldap-deref-00 §2.3 and [MS-ADTS] 3.1.1.3.1.1.1: each seed is a value that decodes, and the
+/// counts hold each decoder to some changed seed that still does.
+#[test]
+fn controls_and_descriptions_decode_or_fail() {
+    use truenas_ldap::controls::{DerefRes, SortResult, SyncDone, SyncInfo, SyncState, VlvResponse};
+    use truenas_ldap::schema::{
+        AttributeTypeDescription, MatchingRuleDescription, ObjectClassDescription, SyntaxDescription,
+    };
+    use truenas_ldap::syntax::Syntax;
+
+    let uid = tlv(0x30, &[tlv(0x04, b"uid"), tlv(0x31, &tlv(0x04, b"a"))].concat());
+    let res = [tlv(0x04, b"member"), tlv(0x04, b"uid=a,dc=b"), tlv(0xa0, &uid)].concat();
+    let uuids = tlv(0x31, &tlv(0x04, &[7; 16]));
+    let controls: [(Vec<u8>, Decodes); 7] = [
+        (tlv(0x30, &[tlv(0x0a, &[16]), tlv(0x80, b"cn")].concat()), |v| {
+            SortResult::decode(v).is_ok()
+        }),
+        (
+            tlv(
+                0x30,
+                &[
+                    tlv(0x02, &[1]),
+                    tlv(0x02, &[100]),
+                    tlv(0x0a, &[0]),
+                    tlv(0x04, b"c"),
+                ]
+                .concat(),
+            ),
+            |v| VlvResponse::decode(v).is_ok(),
+        ),
+        (tlv(0x30, &tlv(0x30, &res)), |v| DerefRes::decode(v).is_ok()),
+        (
+            tlv(
+                0x30,
+                &[tlv(0x0a, &[1]), tlv(0x04, &[7; 16]), tlv(0x04, b"c")].concat(),
+            ),
+            |v| SyncState::decode(v).is_ok(),
+        ),
+        (tlv(0x30, &[tlv(0x04, b"c"), tlv(0x01, &[0xff])].concat()), |v| {
+            SyncDone::decode(v).is_ok()
+        }),
+        (tlv(0xa2, &[tlv(0x04, b"c"), tlv(0x01, &[0])].concat()), |v| {
+            SyncInfo::decode(v).is_ok()
+        }),
+        (
+            tlv(0xa3, &[tlv(0x04, b"c"), tlv(0x01, &[0xff]), uuids].concat()),
+            |v| SyncInfo::decode(v).is_ok(),
+        ),
+    ];
+    let descriptions: [(&[u8], Decodes); 5] = [
+        (
+            b"( 1.3.6.1.4.1.32473.1 NAME ( 'first' 'second' ) DESC 'it\\27s' OBSOLETE SUP name EQUALITY e \
+              ORDERING o SUBSTR s SYNTAX 1.2.3{64} SINGLE-VALUE COLLECTIVE NO-USER-MODIFICATION \
+              USAGE dSAOperation X-O ( 'a' 'b' ) )",
+            |v| AttributeTypeDescription::decode(v).is_ok(),
+        ),
+        (
+            b"( 1.2.840.113556.1.2.91 NAME 'repsFrom' SYNTAX 'OctetString' NO-USER-MODIFICATION )",
+            |v| AttributeTypeDescription::decode(v).is_ok(),
+        ),
+        (
+            b"( 2.5.6.6 NAME 'person' DESC 'p' SUP ( top $ 2.5.6.0 ) STRUCTURAL MUST ( sn $ cn ) \
+              MAY description X-A 'b' )",
+            |v| ObjectClassDescription::decode(v).is_ok(),
+        ),
+        (
+            b"( 2.5.13.2 NAME 'caseIgnoreMatch' DESC 'd' OBSOLETE SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
+            |v| MatchingRuleDescription::decode(v).is_ok(),
+        ),
+        (
+            b"( 1.3.6.1.4.1.1466.115.121.1.3 DESC 'Attribute Type Description' X-NOT-HUMAN-READABLE 'TRUE' )",
+            |v| SyntaxDescription::decode(v).is_ok(),
+        ),
+    ];
+    let alphabet = b"()'$\\{}Xx- a1.0\xff";
+    let mut state = SEED;
+    let mut decoded = [0usize; 12];
+    let seeds = controls.len() + descriptions.len();
+    for round in 0..ROUNDS * 4 {
+        let at = round % seeds;
+        let (seed, decodes) = match controls.get(at) {
+            Some((seed, decodes)) => (seed.as_slice(), *decodes),
+            None => descriptions[at - controls.len()],
+        };
+        assert!(decodes(seed), "seed {at}");
+        let mut value = seed.to_vec();
+        for _ in 0..1 + round / seeds % CHANGES {
+            let random = xorshift(&mut state) as usize;
+            value[random % seed.len()] = match at < controls.len() {
+                true => (random >> 8) as u8,
+                false => alphabet[(random >> 8) % alphabet.len()],
+            };
+        }
+        if decodes(&value) {
+            decoded[at] += 1;
+        }
+        let _ = decodes(&value[..round % (value.len() + 1)]);
+    }
+    assert!(
+        decoded.iter().all(|&count| count > 0),
+        "a decoder took no changed seed: {decoded:?}"
+    );
+}
+
+/// RFC 2849 and [`Writer::write`]: each seed is a file that reads. A changed seed reads or fails without a
+/// panic, and every record that reads is written and read back as itself, which the count holds to some
+/// changed seed.
+#[test]
+fn ldif_reads_or_fails() {
+    use truenas_ldap::ldif::{Reader, Writer};
+
+    let seeds: [&[u8]; 3] = [
+        b"version: 1\ndn: cn=a, dc=example\nobjectclass: top\ncn: a\ncn:: w6k=\ndescr\n iption:\n\n\
+          dn:: Y249w6k=\nmail: a@example.com\n",
+        b"version: 1\ndn: cn=a\ncontrol: 1.2.3 true:: MAUCAQMEAA==\nchangetype: modify\n\
+          add: cn\ncn: b\n-\ndelete: sn\n-\n\n\
+          # a comment\ndn: cn=b\nchangetype: modrdn\nnewrdn: cn=c\ndeleteoldrdn: 1\n\
+          newsuperior: dc=example\n",
+        b"dn: cn=a\r\nchangetype: add\r\ncn: a\r\n\r\ndn: cn=b\r\nchangetype: delete\r\n",
+    ];
+    let alphabet = b": \n-#<\r\0=a1;.x";
+    let mut state = SEED;
+    let mut kept = 0usize;
+    for round in 0..ROUNDS * 2 {
+        let seed = seeds[round % seeds.len()];
+        assert!(
+            Reader::new(seed).all(|record| record.is_ok()),
+            "seed {}",
+            round % seeds.len()
+        );
+        let mut file = seed.to_vec();
+        for _ in 0..1 + round / seeds.len() % CHANGES {
+            let random = xorshift(&mut state) as usize;
+            file[random % seed.len()] = alphabet[(random >> 8) % alphabet.len()];
+        }
+        let _ = Reader::new(&file[..round % (file.len() + 1)]).count();
+        let records: Vec<_> = Reader::new(&file).collect();
+        if records.iter().all(Result::is_ok) && !records.is_empty() {
+            kept += 1;
+        }
+        for record in records.into_iter().flatten() {
+            let mut writer = Writer::new();
+            writer
+                .write(&record)
+                .unwrap_or_else(|err| panic!("{record:?}: {err}"));
+            let text = writer.take();
+            let again: Vec<_> = Reader::new(&text).collect::<Result<_, _>>().unwrap();
+            assert_eq!(again, [record], "{}", String::from_utf8_lossy(&text));
+        }
+    }
+    assert!(kept > 0, "no changed file read");
 }
 
 struct Script(VecDeque<Step>);
@@ -261,7 +441,7 @@ impl GssInitiator for Script {
     }
 
     fn flags(&self) -> ContextFlags {
-        ContextFlags::INTEG | ContextFlags::CONF
+        ContextFlags::INTEG | ContextFlags::MUTUAL
     }
 
     fn into_context(self: Box<Self>) -> truenas_ldap::Result<Box<dyn GssContext>> {

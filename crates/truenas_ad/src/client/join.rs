@@ -6,7 +6,9 @@ use std::fmt;
 use std::borrow::Cow;
 use truenas_ldap::client::{Loop, Query};
 
+use truenas_ldap::dn::Dn;
 use truenas_ldap::{Attribute, Control, Modification, Scope};
+use truenas_rds_common::event_loop::later;
 use truenas_ros::secrets::scrub_vec;
 
 use super::directory::Directory;
@@ -17,7 +19,6 @@ use crate::schema;
 
 const NO_ATTRIBUTES: &str = "1.1";
 
-/// LDAP_SERVER_TREE_DELETE_OID, [MS-ADTS] 3.1.1.3.4.1.15.
 const TREE_DELETE: &str = "1.2.840.113556.1.4.805";
 
 const PASSWORD_LEN: usize = 120;
@@ -170,10 +171,13 @@ impl Directory {
     }
 
     /// Make `account` the account of `computer`, with `password` set as an administrator sets it, and run
-    /// `done` with the account as the DC holds it after. The account must have been made by the caller or by
-    /// a principal that the caller trusts, because its creator keeps the rights to change it. Its delegation
-    /// and key credentials are left as they are, and of its `userAccountControl` only the disabled bit and the
-    /// bits of its type change, [MS-ADTS] 2.2.16.
+    /// `done` with the account as the DC holds it after. A modify first sets the user principal name and the
+    /// operating system where they are given, and a second then sets [`Computer::changes`], the password
+    /// among them. Where the DC refuses either, `done` runs with its error and the account keeps its old
+    /// password. A caller that rejoins as a principal that may not write the user principal name or the
+    /// operating system leaves them out, as for a join. The account's enctypes are left to
+    /// [`Directory::set_enctypes`], which runs bound as the machine. The account must have been made by the
+    /// caller or by a principal that the caller trusts, because its creator keeps the rights to change it.
     pub fn rejoin(
         &self,
         lp: &mut Loop,
@@ -182,22 +186,72 @@ impl Directory {
         password: &str,
         done: impl FnOnce(&mut Loop, Result<ComputerAccount>) + 'static,
     ) {
-        let directory = self.clone();
+        let changes = Changes(computer.changes(account, password));
+        let settings = computer.named();
         let at = account.dn.clone();
+        if settings.is_empty() {
+            return self.rejoined(lp, at, changes, done);
+        }
+        let directory = self.clone();
+        self.change(lp, &account.dn, settings, move |lp, set| match set {
+            Ok(()) => directory.rejoined(lp, at, changes, done),
+            Err(err) => done(lp, Err(err)),
+        });
+    }
+
+    fn rejoined(
+        &self,
+        lp: &mut Loop,
+        dn: String,
+        mut changes: Changes,
+        done: impl FnOnce(&mut Loop, Result<ComputerAccount>) + 'static,
+    ) {
+        let reader = self.clone();
+        let at = dn.clone();
         self.change(
             lp,
-            &account.dn,
-            computer.changes(password, account.control),
+            &dn,
+            std::mem::take(&mut changes.0),
             move |lp, changed| match changed {
-                Ok(()) => directory.computer_at(lp, &at, done),
+                Ok(()) => reader.computer_at(lp, &at, done),
                 Err(err) => done(lp, Err(err)),
             },
         );
     }
 
+    /// Move the account at `dn` into `container` with a ModifyDN of RFC 4511 §4.9 that keeps its RDN, as a
+    /// join moves an account that is not in the organizational unit that it was asked for, and run `done`
+    /// with the account's DN after. An account in `container` already stays where it is, and the DNs are
+    /// compared as Active Directory compares them, whatever the case of their types and values.
+    pub fn move_computer(
+        &self,
+        lp: &mut Loop,
+        dn: &str,
+        container: &str,
+        done: impl FnOnce(&mut Loop, Result<String>) + 'static,
+    ) {
+        let (rdn, parent) = match split_rdn(dn) {
+            Ok(parts) => parts,
+            Err(error) => return later(lp, done, Err(error)),
+        };
+        match same_dn(parent, container) {
+            Ok(true) => return later(lp, done, Ok(dn.to_owned())),
+            Ok(false) => {}
+            Err(error) => return later(lp, done, Err(error)),
+        }
+        let moved = format!("{rdn},{container}");
+        self.ldap()
+            .modify_dn(lp, dn, rdn, true, Some(container), move |lp, result| {
+                done(lp, result.map(|()| moved).map_err(Error::from));
+            });
+    }
+
     /// Set the enctypes of the account at `dn` to those of `computer`, as the account itself does it on a
     /// connection bound as the machine once the machine holds its keys. A DC lets an account made through a
-    /// quota of machine accounts write them itself and refuses its creator, [MS-KILE] 2.2.7.
+    /// quota of machine accounts write them itself and refuses its creator, [MS-KILE] 2.2.7. After a join,
+    /// the connection must be to the DC that the join wrote to, and the bind's ticket for that DC's `ldap`
+    /// service must come from the same DC as the KDC, since a DC that the new account has not yet reached
+    /// refuses it.
     pub fn set_enctypes(
         &self,
         lp: &mut Loop,
@@ -294,13 +348,21 @@ impl Directory {
         &self,
         lp: &mut Loop,
         dn: &str,
-        mut changes: Vec<Modification>,
+        changes: Vec<Modification>,
         done: impl FnOnce(&mut Loop, Result<()>) + 'static,
     ) {
-        self.ldap().modify(lp, dn, &changes, move |lp, changed| {
+        let changes = Changes(changes);
+        self.ldap().modify(lp, dn, &changes.0, move |lp, changed| {
             done(lp, changed.map_err(Error::from))
         });
-        for change in &mut changes {
+    }
+}
+
+struct Changes(Vec<Modification>);
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        for change in &mut self.0 {
             let (Modification::Add(attribute)
             | Modification::Delete(attribute)
             | Modification::Replace(attribute)) = change;
@@ -315,4 +377,34 @@ fn burn(attributes: &mut [Attribute]) {
             attribute.values.iter_mut().for_each(scrub_vec);
         }
     }
+}
+
+fn split_rdn(dn: &str) -> Result<(&str, &str)> {
+    Dn::parse_received(dn).map_err(|_| Error::Invalid("an account's DN that does not parse"))?;
+    let mut escaped = false;
+    for (at, character) in dn.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            ',' => return Ok((&dn[..at], &dn[at + 1..])),
+            _ => {}
+        }
+    }
+    Err(Error::Invalid("an account's DN with no parent"))
+}
+
+fn same_dn(one: &str, other: &str) -> Result<bool> {
+    let parse =
+        |dn| Dn::parse_received(dn).map_err(|_| Error::Invalid("a container's DN that does not parse"));
+    let (one, other) = (parse(one)?, parse(other)?);
+    let folded = |value: &[u8]| String::from_utf8_lossy(value).to_lowercase();
+    Ok(one.rdns.len() == other.rdns.len()
+        && one.rdns.iter().zip(&other.rdns).all(|(a, b)| {
+            a.values.len() == b.values.len()
+                && a.values.iter().zip(&b.values).all(|(a, b)| {
+                    a.attribute.eq_ignore_ascii_case(&b.attribute)
+                        && a.ber == b.ber
+                        && folded(&a.value) == folded(&b.value)
+                })
+        }))
 }

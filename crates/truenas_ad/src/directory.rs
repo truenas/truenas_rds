@@ -3,8 +3,11 @@
 
 use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use truenas_dns::name::is_in_domain;
+use truenas_ldap::dn::Dn;
 
-use truenas_ldap::syntax::{AttributeType, Syntax};
+use truenas_ldap::ber::{self, Node, tag};
+use truenas_ldap::syntax::{self, AttributeType, Syntax};
 use truenas_ldap::{Control, Entry};
 
 use crate::Sid;
@@ -62,6 +65,88 @@ pub fn domain_scope() -> Control<'static> {
         oid: Cow::Borrowed("1.2.840.113556.1.4.1339"),
         critical: false,
         value: None,
+    }
+}
+
+/// The OID of LDAP_SERVER_NOTIFICATION_OID, [MS-ADTS] 3.1.1.3.4.1.9.
+pub const NOTIFICATION: &str = "1.2.840.113556.1.4.528";
+
+/// The change notification control of [MS-ADTS] 3.1.1.3.4.1.9, which is critical and carries no value.
+pub fn notification() -> Control<'static> {
+    Control {
+        oid: Cow::Borrowed(NOTIFICATION),
+        critical: true,
+        value: None,
+    }
+}
+
+/// The OID of LDAP_SERVER_DIRSYNC_OID, [MS-ADTS] 3.1.1.3.4.1.3.
+pub const DIRSYNC: &str = "1.2.840.113556.1.4.841";
+
+/// The flags of a DirSync request, [MS-ADTS] 3.1.1.3.4.1.3.
+pub mod dirsync_flags {
+    /// LDAP_DIRSYNC_OBJECT_SECURITY: the client sees only the objects and attributes that it may read, and
+    /// needs no right to read the changes of the naming context.
+    pub const OBJECT_SECURITY: u32 = 0x0000_0001;
+    /// LDAP_DIRSYNC_ANCESTORS_FIRST_ORDER: a parent comes before its children.
+    pub const ANCESTORS_FIRST_ORDER: u32 = 0x0000_0800;
+    /// LDAP_DIRSYNC_INCREMENTAL_VALUES: a forward link gives only the values that changed.
+    pub const INCREMENTAL_VALUES: u32 = 0x8000_0000;
+}
+
+/// The DirSync request control of [MS-ADTS] 3.1.1.3.4.1.3, which is critical. Its value is the
+/// DirSyncRequestValue of `flags`, `max_bytes` and `cookie`, the cookie of the last response or none for the
+/// first. The flags are written as the 32-bit signed INTEGER that their bits make.
+pub fn dirsync(flags: u32, max_bytes: u32, cookie: &[u8]) -> Control<'static> {
+    let value = Node::Constructed(
+        tag::SEQUENCE,
+        vec![
+            Node::integer(tag::INTEGER, i64::from(flags.cast_signed())),
+            Node::integer(tag::INTEGER, i64::from(max_bytes)),
+            Node::octets(tag::OCTET_STRING, cookie),
+        ],
+    );
+    Control {
+        oid: Cow::Borrowed(DIRSYNC),
+        critical: true,
+        value: Some(Cow::Owned(value.encode())),
+    }
+}
+
+/// What the DirSync response control said, [MS-ADTS] 3.1.1.3.4.1.3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirSync {
+    /// MoreResults: there are more changes to read, with [`DirSync::cookie`] in the next request.
+    pub more: bool,
+    /// CookieServer, for the next request.
+    pub cookie: Vec<u8>,
+}
+
+impl DirSync {
+    /// The DirSyncResponseValue of the DirSync control among `controls`, those of a search's done. A done
+    /// without the control is [`Error::Missing`].
+    pub fn from_controls(controls: &[Control<'_>]) -> Result<DirSync> {
+        let value = controls
+            .iter()
+            .find(|control| control.oid == DIRSYNC)
+            .ok_or(Error::Missing("the DirSync response control"))?
+            .value
+            .as_deref()
+            .ok_or(Error::Malformed("a DirSync response without a value"))?;
+        let mut outer = ber::Reader::new(value);
+        let mut fields = outer
+            .constructed(tag::SEQUENCE, "a DirSyncResponseValue")
+            .map_err(codec)?;
+        let more = fields.integer(tag::INTEGER, "MoreResults").map_err(codec)?;
+        fields.integer(tag::INTEGER, "the unused field").map_err(codec)?;
+        let cookie = fields.expect(tag::OCTET_STRING, "CookieServer").map_err(codec)?;
+        if !fields.is_empty() || !outer.is_empty() {
+            return Err(Error::Malformed("a DirSync response with more than its fields"));
+        }
+        Ok(DirSync {
+            more: more != 0,
+            cookie: cookie.to_vec(),
+        })
     }
 }
 
@@ -176,7 +261,7 @@ fn filetime(time: SystemTime) -> i128 {
     unix + i128::from(FILETIME_TO_UNIX) * TICKS_PER_SECOND
 }
 
-/// A group.
+/// A group's account, which [`Group::from_entry`] reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     /// The entry's DN.
@@ -235,13 +320,9 @@ pub const TRUST_TYPE_UPLEVEL: u32 = 2;
 const FOREST_TRUST_INFO_VERSION: u32 = 1;
 
 const FOREST_TRUST_DOMAIN_INFO: u8 = 2;
-/// ForestTrustTopLevelName, [MS-ADTS] 6.1.6.9.3.1.
 const FOREST_TRUST_TOP_LEVEL_NAME: u8 = 0;
-/// ForestTrustTopLevelNameEx, an exclusion, [MS-ADTS] 6.1.6.9.3.1.
 const FOREST_TRUST_TOP_LEVEL_NAME_EX: u8 = 1;
-/// LSA_TLN_DISABLED_NEW, LSA_TLN_DISABLED_ADMIN and LSA_TLN_DISABLED_CONFLICT, [MS-ADTS] 6.1.6.9.3.1.
 const TLN_DISABLED: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-/// LSA_NB_DISABLED_ADMIN and LSA_NB_DISABLED_CONFLICT, [MS-ADTS] 6.1.6.9.3.1.
 const NETBIOS_DISABLED: u32 = 0x0000_0004 | 0x0000_0008;
 
 const SID_DISABLED: u32 = 0x0000_0001 | 0x0000_0002;
@@ -337,15 +418,16 @@ pub struct ForestDomain {
 }
 
 impl ForestDomain {
-    /// Whether the forest routes the domain's names and SIDs, [MS-ADTS] 6.1.6.9.3.2. An enabled top-level name
-    /// of the forest must hold the domain's DNS name, and no disabled top-level name and no enabled exclusion
-    /// may hold it. Neither the domain's record nor the record of a domain above it may be disabled for SIDs,
-    /// which an administrator or a conflict with another trust may do.
+    /// Whether the forest routes the domain's names and SIDs, [MS-ADTS] 6.1.6.9.3.2. An enabled top-level
+    /// name of the forest must hold the domain's DNS name, and no disabled top-level name and no enabled
+    /// exclusion may hold it. Neither the domain's record nor the record of a domain above it may be disabled
+    /// for SIDs, which an administrator or a conflict with another trust may do.
     pub fn enabled(&self) -> bool {
         self.routed
     }
 
-    /// Whether the forest also routes the domain's NetBIOS name, which a flag of its record may disable alone.
+    /// Whether the forest also routes the domain's NetBIOS name, which a flag of its record may disable
+    /// alone.
     pub fn netbios_enabled(&self) -> bool {
         self.routed && self.flags & NETBIOS_DISABLED == 0
     }
@@ -355,11 +437,12 @@ impl ForestDomain {
 ///
 /// The value is its version, 1, and its count of records, and then each record as its length, its flags, its
 /// timestamp, its type and its data. A top-level name's record and an exclusion's hold the name after its
-/// length. A domain's record, of type ForestTrustDomainInfo, holds the domain's SID, DNS name and NetBIOS name
-/// in that order, each after its length. Each name is UTF-8. Every number is four bytes little-endian but the
-/// timestamp, which is eight, and nothing is padded. Records of the types that name no domain are passed over.
-/// A value with bytes to spare, at its end or in a record that names a domain, is refused. Whether the forest
-/// routes each domain comes from all of the records together, as [`ForestDomain::enabled`] says.
+/// length. A domain's record, of type ForestTrustDomainInfo, holds the domain's SID, DNS name and NetBIOS
+/// name in that order, each after its length. Each name is UTF-8. Every number is four bytes little-endian
+/// but the timestamp, which is eight, and nothing is padded. Records of the types that name no domain are
+/// passed over. A value with bytes to spare, at its end or in a record that names a domain, is refused.
+/// Whether the forest routes each domain comes from all of the records together, as [`ForestDomain::enabled`]
+/// says.
 pub fn forest_domains(bytes: &[u8]) -> Result<Vec<ForestDomain>> {
     let mut value = Reader(bytes);
     if value.u32()? != FOREST_TRUST_INFO_VERSION {
@@ -420,7 +503,7 @@ pub fn forest_domains(bytes: &[u8]) -> Result<Vec<ForestDomain>> {
         .collect();
     for domain in &mut domains {
         let name = &domain.dns_name;
-        let held = |(root, _): &&(String, u32)| holds(root, name);
+        let held = |(root, _): &&(String, u32)| is_in_domain(name, root);
         domain.routed = domain.flags & SID_DISABLED == 0
             && names
                 .iter()
@@ -434,15 +517,9 @@ pub fn forest_domains(bytes: &[u8]) -> Result<Vec<ForestDomain>> {
                 .iter()
                 .filter(held)
                 .any(|(_, flags)| flags & TLN_DISABLED == 0)
-            && !disabled.iter().any(|above| holds(above, name));
+            && !disabled.iter().any(|above| is_in_domain(name, above));
     }
     Ok(domains)
-}
-
-/// Whether the DNS name `name` is `root` or a name below it, without regard to case.
-fn holds(root: &str, name: &str) -> bool {
-    let (root, name) = (root.to_ascii_lowercase(), name.to_ascii_lowercase());
-    name == root || name.strip_suffix(&root).is_some_and(|head| head.ends_with('.'))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -522,6 +599,35 @@ fn named(class: &str, name: &str) -> String {
         schema::SAM_ACCOUNT_NAME.name(),
         escape(name)
     )
+}
+
+/// The DNS name of the domain whose naming context is `naming_context`, whose RDNs are each `DC=` and a
+/// label, [MS-ADTS] 3.1.1.1.5, or `None` where the DN is not of that form. The DN is read as
+/// [`Dn::parse_received`] reads a DN that a server sent.
+pub fn dns_name(naming_context: &str) -> Option<String> {
+    let dn = Dn::parse_received(naming_context).ok()?;
+    let mut labels = Vec::with_capacity(dn.rdns.len());
+    for rdn in &dn.rdns {
+        let [value] = &rdn.values[..] else {
+            return None;
+        };
+        if !value.attribute.eq_ignore_ascii_case("DC") || value.ber || value.value.is_empty() {
+            return None;
+        }
+        labels.push(std::str::from_utf8(&value.value).ok()?.to_ascii_lowercase());
+    }
+    (!labels.is_empty()).then(|| labels.join("."))
+}
+
+/// The time of a `currentTime` of the root DSE, [MS-ADTS] 3.1.1.3.2.2, as seconds since the Unix epoch. A DC
+/// writes it as a Generalized Time of RFC 4517 §3.3.13 in UTC, `YYYYMMDDHHMMSS` with a fraction of a second
+/// and `Z`, and the fraction is passed over. A time with an offset from UTC is refused. The leap second that
+/// §3.3.13 writes as second 60 is the first second of the next minute, since Unix time counts no leap
+/// seconds.
+pub fn current_time(value: &str) -> Result<i64> {
+    syntax::unix_time(value.as_bytes()).ok_or(Error::Malformed(
+        "a currentTime that is not a Generalized Time in UTC",
+    ))
 }
 
 /// `value` with the characters that RFC 4515 §3 reserves in a filter

@@ -401,8 +401,8 @@ impl Ipa {
         );
     }
 
-    /// Make the domain derive the NT hash of the SMB service `principal` from its RC4 key, as
-    /// `ipa-client-samba` does after making the keys, and run `done` once it has.
+    /// Make the domain derive the NT hash of the SMB service `principal` from its RC4 key, and run `done`
+    /// once it has.
     pub fn regenerate_nt_hash(
         &self,
         lp: &mut Loop,

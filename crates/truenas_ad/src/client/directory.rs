@@ -3,11 +3,14 @@
 
 use std::rc::Rc;
 
-use truenas_ldap::client::{Entry, Ldap, Loop, Query};
+use truenas_ldap::client::{Entry, Ldap, Loop, Query, Stream, Streamed};
+use truenas_ldap::syntax::{AttributeType, GeneralizedTime};
 use truenas_ldap::{ResultCode, Scope};
 
 use crate::Sid;
-use crate::directory::{Account, ForestMember, Group, Trust, required, token_groups};
+use crate::directory::{
+    Account, DirSync, ForestMember, Group, Trust, current_time, dirsync, notification, required,
+};
 use crate::error::{Error, Result};
 use crate::schema;
 
@@ -107,26 +110,51 @@ impl Directory {
         dn: &str,
         done: impl FnOnce(&mut Loop, Result<Option<Vec<Sid>>>) + 'static,
     ) {
+        self.token_sids(lp, dn, schema::TOKEN_GROUPS.name(), done);
+    }
+
+    /// Run `done` with the SIDs of `tokenGroupsNoGCAcceptable` of the object `dn`, [MS-ADTS] 3.1.1.4.5.19, or
+    /// with `None` where there is no such object. They are the SIDs of [`Directory::token_groups`], but a DC
+    /// gives them where no global catalog answers it, and then the groups of other domains may be missing.
+    /// Ranges are read as [`Directory::token_groups`] reads them.
+    pub fn token_groups_without_gc(
+        &self,
+        lp: &mut Loop,
+        dn: &str,
+        done: impl FnOnce(&mut Loop, Result<Option<Vec<Sid>>>) + 'static,
+    ) {
+        self.token_sids(lp, dn, schema::TOKEN_GROUPS_NO_GC_ACCEPTABLE.name(), done);
+    }
+
+    fn token_sids(
+        &self,
+        lp: &mut Loop,
+        dn: &str,
+        attribute: &'static str,
+        done: impl FnOnce(&mut Loop, Result<Option<Vec<Sid>>>) + 'static,
+    ) {
         let ldap = self.ldap;
-        self.read(
-            lp,
-            dn,
-            &[schema::TOKEN_GROUPS.name()],
-            move |lp, entry| match entry {
-                Ok(Some(entry)) if entry.range(schema::TOKEN_GROUPS.name()).is_some() => {
-                    ldap.rest_of_values(lp, entry, schema::TOKEN_GROUPS.name(), &[], move |lp, values| {
-                        done(
-                            lp,
-                            values.map_err(Error::from).and_then(token_group_sids).map(Some),
-                        );
-                    });
-                }
-                entry => done(
-                    lp,
-                    entry.and_then(|entry| entry.map(|entry| token_groups(&entry)).transpose()),
-                ),
-            },
-        );
+        self.read(lp, dn, &[attribute], move |lp, entry| match entry {
+            Ok(Some(entry)) if entry.range(attribute).is_some() => {
+                ldap.rest_of_values(lp, entry, attribute, &[], move |lp, values| {
+                    done(
+                        lp,
+                        values
+                            .map_err(Error::from)
+                            .and_then(|values| token_group_sids(attribute, &values))
+                            .map(Some),
+                    );
+                });
+            }
+            Ok(Some(entry)) => {
+                let values = entry
+                    .get(attribute)
+                    .map_or(&[][..], |found| found.values.as_slice());
+                done(lp, token_group_sids(attribute, values).map(Some));
+            }
+            Ok(None) => done(lp, Ok(None)),
+            Err(error) => done(lp, Err(error)),
+        });
     }
 
     /// Run `done` with the domains of this forest, the `crossRef` objects of their naming contexts under the
@@ -170,6 +198,23 @@ impl Directory {
         });
     }
 
+    /// Run `done` with the naming context of the forest's root domain, `rootDomainNamingContext` of the root
+    /// DSE, [MS-ADTS] 3.1.1.3.2.16. The trusts of the forest with other forests are held there, 6.1.6.9.3.
+    pub fn forest_root(&self, lp: &mut Loop, done: impl FnOnce(&mut Loop, Result<String>) + 'static) {
+        const ROOT: &str = "rootDomainNamingContext";
+        self.read(lp, "", &[ROOT], move |lp, entry| {
+            let root = entry.and_then(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|entry| entry.get(ROOT))
+                    .and_then(|attribute| attribute.values.first())
+                    .and_then(|value| String::from_utf8(value.clone()).ok())
+                    .ok_or(Error::Missing(ROOT))
+            });
+            done(lp, root);
+        });
+    }
+
     /// Run `done` with the domain's trusts, the `trustedDomain` objects under its `CN=System`.
     pub fn trusts(&self, lp: &mut Loop, done: impl FnOnce(&mut Loop, Result<Vec<Trust>>) + 'static) {
         let container = Trust::container(&self.base);
@@ -207,6 +252,84 @@ impl Directory {
         });
     }
 
+    /// Run `done` with a page of the changes since `cookie` to the objects of the domain's naming context
+    /// that `filter` finds, read with the DirSync control of [MS-ADTS] 3.1.1.3.4.1.3 under `flags`, and with
+    /// what the page's response control said. An empty cookie reads every object. Each entry holds the
+    /// attributes of `attributes` that changed, and `objectGUID` and `instanceType` always. A page is of 1
+    /// MiB at most, the least MaxBytes that a DC takes, and one whose [`DirSync::more`] is set is followed by
+    /// asking again with its cookie.
+    pub fn dirsync(
+        &self,
+        lp: &mut Loop,
+        filter: &str,
+        attributes: &[&str],
+        flags: u32,
+        cookie: &[u8],
+        done: impl FnOnce(&mut Loop, Result<(Vec<Entry>, DirSync)>) + 'static,
+    ) {
+        const MAX_BYTES: u32 = 0x10_0000;
+        let controls = [dirsync(flags, MAX_BYTES, cookie)];
+        let query = Query {
+            attributes,
+            controls: &controls,
+            ..Query::new(&self.base, Scope::Subtree, filter)
+        };
+        self.ldap.search(lp, &query, move |lp, found| {
+            let page = found
+                .map_err(Error::from)
+                .and_then(|found| Ok((DirSync::from_controls(&found.controls)?, found.entries)));
+            done(lp, page.map(|(dirsync, entries)| (entries, dirsync)));
+        });
+    }
+
+    /// Run `changed` with each object under `base` within `scope` that changes, as the DC sends it under the
+    /// change notification control of [MS-ADTS] 3.1.1.3.4.1.9, until [`Stream::abandon`] stops the search
+    /// that this gives, or `done` runs with why it ended. The filter is `(objectClass=*)`, the only one that
+    /// a DC takes. Each entry holds `attributes` as they now are, which need not be those that changed. It
+    /// gives `None` where the search could not start, and `done` then runs with the error.
+    pub fn watch(
+        &self,
+        lp: &mut Loop,
+        base: &str,
+        scope: Scope,
+        attributes: &[&str],
+        mut changed: impl FnMut(&mut Loop, Entry) + 'static,
+        done: impl FnOnce(&mut Loop, Result<()>) + 'static,
+    ) -> Option<Stream> {
+        let controls = [notification()];
+        let query = Query {
+            attributes,
+            controls: &controls,
+            ..Query::new(base, scope, ANY_ENTRY)
+        };
+        self.ldap.search_each(
+            lp,
+            &query,
+            move |lp, streamed| {
+                if let Streamed::Entry { entry, .. } = streamed {
+                    changed(lp, entry);
+                }
+            },
+            move |lp, ended| done(lp, ended.map(|_| ()).map_err(Error::from)),
+        )
+    }
+
+    /// Run `done` with the DC's clock less this host's, in whole seconds, from the `currentTime` of its
+    /// root DSE, [MS-ADTS] 3.1.1.3.2.2. A positive offset is a DC ahead of this host.
+    pub fn clock_offset(&self, lp: &mut Loop, done: impl FnOnce(&mut Loop, Result<i64>) + 'static) {
+        const CURRENT_TIME: AttributeType<GeneralizedTime> = AttributeType::new("currentTime");
+        self.read(lp, "", &[CURRENT_TIME.name()], move |lp, entry| {
+            let dc = entry.and_then(|entry| {
+                let entry = entry.ok_or(Error::Missing(CURRENT_TIME.name()))?;
+                current_time(&required(&entry, CURRENT_TIME)?)
+            });
+            let here = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+            done(lp, dc.map(|dc| dc - here));
+        });
+    }
+
     pub(crate) fn read(
         &self,
         lp: &mut Loop,
@@ -229,11 +352,9 @@ impl Directory {
     }
 }
 
-/// The SIDs of the values of `tokenGroups`, of which there is at least the primary group's, so that none is
-/// [`Error::Missing`].
-fn token_group_sids(values: Vec<Vec<u8>>) -> Result<Vec<Sid>> {
+fn token_group_sids(attribute: &'static str, values: &[Vec<u8>]) -> Result<Vec<Sid>> {
     if values.is_empty() {
-        return Err(Error::Missing(schema::TOKEN_GROUPS.name()));
+        return Err(Error::Missing(attribute));
     }
     values
         .iter()

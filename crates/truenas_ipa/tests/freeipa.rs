@@ -12,16 +12,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use truenas_testkit::live::{client_certificate, is_run, random_hex};
+use truenas_testkit::live::{client_certificate, is_run, random_hex, run_tag};
 use truenas_testkit::under_memcheck;
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use truenas_ipa::client::Ipa;
+use truenas_ipa::api::{self, CertificateRequest, Issued, Reason};
+use truenas_ipa::client::{Api, Ipa};
 use truenas_ipa::{Error, Host, Keys, Service, SmbDomain};
 use truenas_krb5::{Ccache, EncType, ErrCode, KeySpec, Keytab, kinit_keytab, kinit_password};
 use truenas_ldap::client::{Attribute, Connector, Found, Ldap, Loop, Modification, Query, Resolver, Url};
+use truenas_ldap::schema::{RootDse, Subschema};
 use truenas_ldap::{Protection, ResultCode, Scope};
 use truenas_testkit::event_loop::Answer;
 
@@ -34,6 +36,13 @@ const VERIFY: &str = "TRUENAS_IPA_SUITE_VERIFY";
 const PASSED: &str = "passed";
 
 const PREFIX: &str = "tnipa-";
+const DNS: &str = "TRUENAS_IPA_DNS";
+const VIEW_UID: u32 = 1_990_001;
+const VIEW_GID: u32 = 1_990_002;
+const VIEW_GROUP_GID: u32 = 1_990_003;
+const VIEW_HOME: &str = "/home/viewed";
+const VIEW_SHELL: &str = "/bin/viewed";
+const VIEW_GECOS: &str = "Viewed";
 
 const STALE: u64 = 3600;
 
@@ -44,6 +53,8 @@ fn password() -> &'static str {
 
 const AES256: EncType = EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96;
 const AES128: EncType = EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96;
+const AES128_SHA2: EncType = EncType::ENCTYPE_AES128_CTS_HMAC_SHA256_128;
+const AES256_SHA2: EncType = EncType::ENCTYPE_AES256_CTS_HMAC_SHA384_192;
 const RC4: EncType = EncType::ENCTYPE_ARCFOUR_HMAC;
 
 #[derive(Clone)]
@@ -271,6 +282,14 @@ impl Conn {
         sync(|lp, done| self.0.search(lp, query, done))
     }
 
+    fn root_dse(self) -> truenas_ldap::Result<RootDse> {
+        sync(|lp, done| self.0.root_dse(lp, done))
+    }
+
+    fn subschema(self, dn: &str) -> truenas_ldap::Result<Subschema> {
+        sync(|lp, done| self.0.subschema(lp, dn, done))
+    }
+
     fn add(self, dn: &str, attributes: &[Attribute]) -> truenas_ldap::Result<()> {
         sync(|lp, done| self.0.add(lp, dn, attributes, done))
     }
@@ -348,7 +367,7 @@ impl IpaOn {
 fn child() {
     let config = Config::from_env().unwrap();
     let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-    let tag = format!("{PREFIX}{}", std::process::id());
+    let tag = format!("{PREFIX}{}", run_tag());
 
     let admin = administrator(&config).unwrap_or_else(|err| panic!("binding as the administrator: {err}"));
     assert_eq!(
@@ -358,15 +377,22 @@ fn child() {
     assert_eq!(admin.ldap().protection(), Protection::Confidentiality);
 
     let stale = generalized_time(now() - STALE);
-    sweep(&admin, |run, created| {
-        run == tag || created.is_some_and(|created| created < stale.as_str())
+    truenas_testkit::check!("sweep", || {
+        let older = |_: &str, created: Option<&str>| created.is_some_and(|created| created < stale.as_str());
+        sweep(&admin, older);
+        sweep_views(&admin, older);
+        sweep_records(&admin, older);
     });
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         run(&config, &dir, &tag, &admin);
     }));
     let swept = catch_unwind(AssertUnwindSafe(|| {
-        let admin = administrator(&config).unwrap();
-        sweep(&admin, |run, _| run == tag);
+        truenas_testkit::check!("swept", || {
+            let admin = administrator(&config).unwrap();
+            sweep(&admin, |run, _| run == tag);
+            sweep_views(&admin, |run, _| run == tag);
+            sweep_records(&admin, |run, _| run == tag);
+        });
     }));
     if let Err(panic) = outcome.and(swept) {
         resume_unwind(panic);
@@ -406,13 +432,348 @@ fn run(config: &Config, dir: &Path, tag: &str, admin: &IpaOn) {
         (host_cc, host)
     });
 
+    if std::env::var_os(DNS).is_none_or(|value| value != "1") {
+        for step in ["dns_update", "dns_soa_mailbox"] {
+            truenas_testkit::ignored!(
+                step,
+                format!("{DNS} does not say that the server serves the domain's DNS")
+            );
+        }
+    } else {
+        truenas_testkit::check!("dns_update", || dns_update(config, &fqdn, &keytab));
+        truenas_testkit::check!("dns_soa_mailbox", || dns_soa_mailbox(config, dir));
+    }
+    truenas_testkit::check!("host_certificate", || host_certificate(
+        config, dir, &fqdn, &keytab
+    ));
     truenas_testkit::check!("services", || services(config, dir, &fqdn, tag, &host, admin));
     truenas_testkit::check!("tickets", || tickets(config, &users, &host_cc, admin));
+    truenas_testkit::check!("id_view", || id_view(config, dir, tag, &fqdn, &users));
     truenas_testkit::check!("sssd", || sssd(config, dir, &fqdn, &keytab, &users, &host, admin));
     truenas_testkit::check!("pac", || pac_names_the_user(
         config, &fqdn, &keytab, &users, admin
     ));
     truenas_testkit::check!("leave", || leave(config, &fqdn, &keytab, &host, admin));
+    truenas_testkit::check!("id_view_removed", || remove_view(config, dir, tag));
+}
+
+/// RFC 3007 and RFC 3645: the joined host adds an A record and an AAAA record of its own name to the
+/// domain's zone with an update signed under its own ticket, which IPA's BIND takes under its `krb5-self`
+/// policy. Both read back, and the host then deletes both.
+fn dns_update(config: &Config, fqdn: &str, keytab: &Path) {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+    use std::time::Duration;
+    use truenas_dns::Data;
+    use truenas_dns::message::{TYPE_A, TYPE_AAAA, TYPE_SOA};
+    use truenas_dns::update::{Change, Prerequisite};
+    use truenas_dns::updater::{self, Update};
+    use truenas_gssapi::InitiatorCred;
+
+    let server: SocketAddr = (config.server.as_str(), truenas_dns::PORT)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let principal = format!("host/{fqdn}@{}", config.realm);
+    let ccache = "MEMORY:dns-host";
+    kinit_keytab(
+        &principal,
+        Some(&format!("FILE:{}", keytab.display())),
+        Some(ccache),
+    )
+    .expect("a ticket as the joined host");
+    let resolve = |name: &str, rtype: u16| {
+        let resolver = truenas_dns::client::Resolver::new(vec![server]);
+        let answer: truenas_dns::Result<truenas_dns::Answer> =
+            sync(|lp, done| resolver.resolve(lp, name, rtype, done));
+        answer
+    };
+    let zone = resolve(&config.domain, TYPE_SOA).unwrap();
+    let [
+        truenas_dns::Record {
+            data: Data::Soa(soa), ..
+        },
+    ] = &zone.records[..]
+    else {
+        panic!("{}: {:?}", config.domain, zone.records);
+    };
+    let update = |prerequisites: Vec<Prerequisite>, changes: Vec<Change>| Update {
+        server,
+        server_name: soa.mname.clone(),
+        zone: config.domain.clone(),
+        prerequisites,
+        changes,
+        credential: Some(InitiatorCred::from_ccache(ccache).unwrap()),
+        timeout: Duration::from_secs(30),
+    };
+    let records = [
+        (TYPE_A, Data::A(Ipv4Addr::new(192, 0, 2, 78))),
+        (
+            TYPE_AAAA,
+            Data::Aaaa(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x78)),
+        ),
+    ];
+    let adds = records
+        .iter()
+        .map(|(_, data)| Change::Add {
+            name: fqdn.to_owned(),
+            ttl: 300,
+            data: data.clone(),
+        })
+        .collect();
+    let added: truenas_dns::Result<()> = sync(|lp, done| {
+        updater::update(
+            lp,
+            update(vec![Prerequisite::NameNotInUse(fqdn.to_owned())], adds),
+            done,
+        )
+    });
+    added.unwrap();
+    for (rtype, data) in &records {
+        let answer = resolve(fqdn, *rtype).unwrap();
+        let held: Vec<&Data> = answer.records.iter().map(|record| &record.data).collect();
+        assert_eq!(held, [data], "{fqdn} {rtype}");
+    }
+    let deletes = records
+        .iter()
+        .map(|(rtype, _)| Change::DeleteRrset {
+            name: fqdn.to_owned(),
+            rtype: *rtype,
+        })
+        .collect();
+    let deleted: truenas_dns::Result<()> = sync(|lp, done| {
+        updater::update(
+            lp,
+            update(vec![Prerequisite::NameInUse(fqdn.to_owned())], deletes),
+            done,
+        )
+    });
+    deleted.unwrap();
+    for (rtype, _) in &records {
+        let gone = resolve(fqdn, *rtype);
+        assert!(
+            !matches!(&gone, Ok(answer) if !answer.records.is_empty()),
+            "{fqdn} {rtype}: {gone:?}"
+        );
+    }
+}
+
+fn admin_api(config: &Config, dir: &Path) -> (Api, Ccache) {
+    let connector = Connector::builder()
+        .unwrap()
+        .ca_file(dir.join("ca.pem"))
+        .unwrap()
+        .build();
+    let forwardable = truenas_krb5::InitOptions {
+        forwardable: Some(true),
+        ..truenas_krb5::InitOptions::default()
+    };
+    let cache = truenas_krb5::kinit_password_with(
+        &config.admin,
+        &config.password,
+        Some("MEMORY:view-admin"),
+        &forwardable,
+    )
+    .unwrap();
+    let api = Api::new(
+        &config.server,
+        connector,
+        Resolver::system().unwrap(),
+        Some(&format!("{}:{}", cache.cc_type(), cache.name())),
+    )
+    .unwrap();
+    (api, cache)
+}
+
+fn call(api: &Api, method: &str, args: Vec<serde_json::Value>, options: serde_json::Value) {
+    answer(api, method, args, options);
+}
+
+fn answer(
+    api: &Api,
+    method: &str,
+    args: Vec<serde_json::Value>,
+    options: serde_json::Value,
+) -> serde_json::Value {
+    let serde_json::Value::Object(options) = options else {
+        panic!("{options}");
+    };
+    let body = api::body(method, args, options);
+    let answer: Result<serde_json::Value, Error> = sync(|lp, done| api.call(lp, body, done));
+    answer.unwrap_or_else(|err| panic!("{method}: {err}"))
+}
+
+/// RFC 1035 §8 and §5.1: a zone whose SOA mailbox holds a dot in its local part, as the address
+/// `dns.admin@<zone>` is written, gives that mailbox with the dot escaped, and a negative answer whose
+/// authority section carries that SOA still reads as no such name.
+fn dns_soa_mailbox(config: &Config, dir: &Path) {
+    use serde_json::json;
+    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::time::{Duration, Instant};
+    use truenas_dns::Data;
+    use truenas_dns::message::{TYPE_A, TYPE_SOA};
+
+    let server: SocketAddr = (config.server.as_str(), truenas_dns::PORT)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .unwrap();
+    let resolve = |name: &str, rtype: u16| {
+        let resolver = truenas_dns::client::Resolver::new(vec![server]);
+        let answer: truenas_dns::Result<truenas_dns::Answer> =
+            sync(|lp, done| resolver.resolve(lp, name, rtype, done));
+        answer
+    };
+    let (api, _cache) = admin_api(config, dir);
+    let zone = format!("{}.", config.domain);
+    let shown = answer(&api, "dnszone_show", vec![json!(zone)], json!({ "all": true }));
+    let held = &shown["result"]["idnssoarname"][0];
+    let held = held
+        .get("__dns_name__")
+        .unwrap_or(held)
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(
+        &api,
+        "dnszone_mod",
+        vec![json!(zone)],
+        json!({ "idnssoarname": format!("dns\\.admin.{zone}") }),
+    );
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let want = format!("dns\\.admin.{}", config.domain);
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = resolve(&config.domain, TYPE_SOA).unwrap();
+            if let [
+                truenas_dns::Record {
+                    data: Data::Soa(soa), ..
+                },
+            ] = &answer.records[..]
+                && soa.rname == want
+            {
+                break;
+            }
+            assert!(Instant::now() < until, "{want}: {:?}", answer.records);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let missing = format!("{PREFIX}{}-absent.{}", std::process::id(), config.domain);
+        let refused = resolve(&missing, TYPE_A);
+        assert!(
+            matches!(refused, Err(truenas_dns::Error::NxDomain { .. })),
+            "{missing}: {refused:?}"
+        );
+    }));
+    call(
+        &api,
+        "dnszone_mod",
+        vec![json!(zone)],
+        json!({ "idnssoarname": held }),
+    );
+    if let Err(panic) = checked {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn id_view(config: &Config, dir: &Path, tag: &str, fqdn: &str, users: &Users) {
+    use serde_json::json;
+
+    let (api, _cache) = admin_api(config, dir);
+    let view = format!("{tag}-view");
+    let group = format!("{tag}-viewed");
+    call(&api, "group_add", vec![json!(group)], json!({}));
+    call(
+        &api,
+        "group_add_member",
+        vec![json!(group)],
+        json!({ "user": [users.stale] }),
+    );
+    call(&api, "idview_add", vec![json!(view)], json!({}));
+    call(
+        &api,
+        "idoverrideuser_add",
+        vec![json!(view), json!(users.stale)],
+        json!({
+            "uidnumber": VIEW_UID,
+            "gidnumber": VIEW_GID,
+            "homedirectory": VIEW_HOME,
+            "loginshell": VIEW_SHELL,
+            "gecos": VIEW_GECOS,
+        }),
+    );
+    call(
+        &api,
+        "idoverridegroup_add",
+        vec![json!(view), json!(group)],
+        json!({ "cn": format!("{tag}-renamed"), "gidnumber": VIEW_GROUP_GID }),
+    );
+    call(&api, "idview_apply", vec![json!(view)], json!({ "host": [fqdn] }));
+}
+
+fn remove_view(config: &Config, dir: &Path, tag: &str) {
+    use serde_json::json;
+
+    let (api, _cache) = admin_api(config, dir);
+    call(&api, "idview_del", vec![json!(format!("{tag}-view"))], json!({}));
+    call(&api, "group_del", vec![json!(format!("{tag}-viewed"))], json!({}));
+}
+
+fn sweep_views(admin: &IpaOn, take: impl Fn(&str, Option<&str>) -> bool) {
+    let base = admin.base().to_owned();
+    for (container, suffix) in [("cn=views", "view"), ("cn=groups", "viewed")] {
+        let within = format!("{container},cn=accounts,{base}");
+        let filter = format!("(cn={PREFIX}*)");
+        let query = Query {
+            attributes: &["cn", "createTimestamp"],
+            ..Query::new(&within, Scope::OneLevel, &filter)
+        };
+        let found = admin.ldap().search(&query).unwrap();
+        for entry in found.entries {
+            let run = entry
+                .first("cn")
+                .and_then(|cn| cn.strip_suffix(suffix)?.strip_suffix('-'))
+                .filter(|run| is_run(run, PREFIX));
+            let Some(run) = run else {
+                continue;
+            };
+            if !take(run, entry.first("createTimestamp")) {
+                continue;
+            }
+            let below = Query {
+                attributes: &["1.1"],
+                ..Query::new(&entry.dn, Scope::OneLevel, "(objectClass=*)")
+            };
+            for child in admin.ldap().search(&below).unwrap().entries {
+                admin.ldap().delete(&child.dn).unwrap();
+            }
+            admin.ldap().delete(&entry.dn).unwrap();
+        }
+    }
+}
+
+fn sweep_records(admin: &IpaOn, take: impl Fn(&str, Option<&str>) -> bool) {
+    let within = format!("cn=dns,{}", admin.base());
+    let filter = format!("(&(objectClass=idnsRecord)(idnsName={PREFIX}*))");
+    let query = Query {
+        attributes: &["idnsName", "createTimestamp"],
+        ..Query::new(&within, Scope::Subtree, &filter)
+    };
+    let found = match admin.ldap().search(&query) {
+        Ok(found) => found,
+        Err(err) if err.code() == Some(ResultCode::NO_SUCH_OBJECT) => return,
+        Err(err) => panic!("{within}: {err}"),
+    };
+    for entry in found.entries {
+        let run = entry
+            .first("idnsName")
+            .and_then(|name| name.split('.').next())
+            .filter(|run| is_run(run, PREFIX));
+        if let Some(run) = run
+            && take(run, entry.first("createTimestamp"))
+        {
+            admin.ldap().delete(&entry.dn).unwrap();
+        }
+    }
 }
 
 /// RFC 4532.
@@ -485,6 +846,99 @@ fn runs() {
     }
 }
 
+/// A host asks the domain's CA for its own certificate through IPA's JSON API, over HTTPS with Negotiate (RFC
+/// 4559), with forwardable tickets since the server acts on the caller's behalf. The certificate names the
+/// host as its CN and in its subject alternative name, holds the request's key, and is signed by one of the
+/// domain's CAs, which the chain begins with. An administrator revokes it, and `cert_show` then reports it
+/// revoked for that reason.
+fn host_certificate(config: &Config, dir: &Path, fqdn: &str, keytab: &Path) {
+    use openssl::nid::Nid;
+    use openssl::x509::X509;
+    use serde_json::{Map, Value};
+
+    let connector = Connector::builder()
+        .unwrap()
+        .ca_file(dir.join("ca.pem"))
+        .unwrap()
+        .build();
+    let resolver = Resolver::system().unwrap();
+    let forwardable = truenas_krb5::InitOptions {
+        forwardable: Some(true),
+        ..truenas_krb5::InitOptions::default()
+    };
+    let principal = format!("host/{fqdn}@{}", config.realm);
+    let keytab = format!("FILE:{}", keytab.display());
+    let host_cc =
+        truenas_krb5::kinit_keytab_with(&principal, Some(&keytab), Some("MEMORY:api-host"), &forwardable)
+            .unwrap();
+    let as_host = Api::new(
+        &config.server,
+        connector.clone(),
+        resolver.clone(),
+        Some(&format!("{}:{}", host_cc.cc_type(), host_cc.name())),
+    )
+    .unwrap();
+    let request = CertificateRequest::new(fqdn).unwrap();
+    let issued: Result<Issued, Error> =
+        sync(|lp, done| as_host.request_certificate(lp, request.request(), &principal, done));
+    let issued = issued.unwrap();
+    let certificate = X509::from_der(&issued.certificate).unwrap();
+    let cn: Vec<String> = certificate
+        .subject_name()
+        .entries_by_nid(Nid::COMMONNAME)
+        .map(|entry| entry.data().to_string().unwrap())
+        .collect();
+    assert_eq!(cn, [fqdn]);
+    let names: Vec<String> = certificate
+        .subject_alt_names()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.dnsname().map(str::to_owned))
+        .collect();
+    assert!(names.iter().any(|name| name == fqdn), "{names:?}");
+    let key = openssl::pkey::PKey::private_key_from_pem(request.key()).unwrap();
+    assert!(certificate.public_key().unwrap().public_eq(&key));
+    let pem = fs::read(dir.join("ca.pem")).unwrap();
+    let authorities = X509::stack_from_pem(&pem).unwrap();
+    let issuer = authorities
+        .iter()
+        .find(|ca| certificate.verify(&ca.public_key().unwrap()).unwrap_or(false))
+        .expect("no CA of the domain signed the certificate");
+    assert_eq!(
+        issued.chain.first(),
+        Some(&issuer.to_der().unwrap()),
+        "the chain does not begin with the CA that signed the certificate"
+    );
+
+    let admin_cc = truenas_krb5::kinit_password_with(
+        &config.admin,
+        &config.password,
+        Some("MEMORY:api-admin"),
+        &forwardable,
+    )
+    .unwrap();
+    let as_admin = Api::new(
+        &config.server,
+        connector,
+        resolver,
+        Some(&format!("{}:{}", admin_cc.cc_type(), admin_cc.name())),
+    )
+    .unwrap();
+    let revoked: Result<(), Error> =
+        sync(|lp, done| as_admin.revoke_certificate(lp, &issued.serial, Reason::CessationOfOperation, done));
+    revoked.unwrap();
+    let serial: String = issued.serial.iter().map(|byte| format!("{byte:02X}")).collect();
+    let show = api::body(
+        "cert_show",
+        vec![Value::String(format!("0x{serial}"))],
+        Map::new(),
+    );
+    let shown: Result<Value, Error> = sync(|lp, done| as_admin.call(lp, show, done));
+    let shown = shown.unwrap();
+    assert_eq!(shown["result"]["revoked"], Value::Bool(true), "{shown}");
+    assert_eq!(shown["result"]["revocation_reason"], Value::from(5), "{shown}");
+}
+
 fn certificates(config: &Config, dir: &Path, admin: &IpaOn) {
     let certificates = admin.ca_certificates().unwrap();
     assert!(!certificates.is_empty());
@@ -533,80 +987,18 @@ fn certificates(config: &Config, dir: &Path, admin: &IpaOn) {
 }
 
 /// RFC 4512 §4.1.2.
+/// RFC 4512 §5.1 and §4.4: the root DSE names the subschema entry, every description in it parses, and each
+/// attribute type of the schema table has the syntax that the subschema gives it through its supertypes.
 fn schema_table(ldap: &Conn) {
-    let query = Query {
-        attributes: &["attributeTypes"],
-        ..Query::new("cn=schema", Scope::Base, "(objectClass=*)")
-    };
-    let found = ldap.search(&query).unwrap();
-    let definitions: Vec<Vec<String>> = found.entries[0]
-        .get("attributeTypes")
-        .unwrap()
-        .values
-        .iter()
-        .map(|value| tokens(&String::from_utf8_lossy(value)))
-        .collect();
-    let syntax_of = |name: &str| -> Option<String> {
-        let mut name = name.to_ascii_lowercase();
-        for _ in 0..8 {
-            let definition = definitions.iter().find(|tokens| names(tokens).contains(&name))?;
-            if let Some(syntax) = after(definition, "SYNTAX") {
-                return Some(syntax.split('{').next().unwrap().to_owned());
-            }
-            name = after(definition, "SUP")?.to_ascii_lowercase();
-        }
-        None
-    };
+    let dse = ldap.root_dse().unwrap();
+    let dn = dse.subschema_subentry.unwrap();
+    let subschema = ldap.subschema(&dn).unwrap();
     for (name, syntax) in truenas_ipa::schema::ATTRIBUTES {
         let attribute = name.split(';').next().unwrap();
-        assert_eq!(syntax_of(attribute).as_deref(), Some(*syntax), "{name}");
+        let inherited = subschema.inherited(attribute).unwrap();
+        let inherited = inherited.unwrap_or_else(|| panic!("{name} is not in the subschema"));
+        assert_eq!(inherited.syntax.as_deref(), Some(*syntax), "{name}");
     }
-}
-
-/// RFC 4512 §4.1.
-fn tokens(definition: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut rest = definition;
-    while let Some(first) = rest.chars().next() {
-        match first {
-            ' ' => rest = &rest[1..],
-            '(' | ')' => {
-                tokens.push(first.to_string());
-                rest = &rest[1..];
-            }
-            '\'' => {
-                let end = rest[1..].find('\'').map_or(rest.len(), |at| at + 1);
-                tokens.push(rest[1..end].to_owned());
-                rest = rest.get(end + 1..).unwrap_or("");
-            }
-            _ => {
-                let end = rest.find([' ', '(', ')', '\'']).unwrap_or(rest.len());
-                tokens.push(rest[..end].to_owned());
-                rest = &rest[end..];
-            }
-        }
-    }
-    tokens
-}
-
-fn names(tokens: &[String]) -> Vec<String> {
-    let Some(at) = tokens.iter().position(|token| token == "NAME") else {
-        return Vec::new();
-    };
-    match tokens.get(at + 1).map(String::as_str) {
-        Some("(") => tokens[at + 2..]
-            .iter()
-            .take_while(|token| *token != ")")
-            .map(|name| name.to_ascii_lowercase())
-            .collect(),
-        Some(name) => vec![name.to_ascii_lowercase()],
-        None => Vec::new(),
-    }
-}
-
-fn after<'t>(tokens: &'t [String], keyword: &str) -> Option<&'t str> {
-    let at = tokens.iter().position(|token| token == keyword)?;
-    tokens.get(at + 1).map(String::as_str)
 }
 
 struct Users {
@@ -785,6 +1177,15 @@ fn services(config: &Config, dir: &Path, fqdn: &str, tag: &str, host: &IpaOn, ad
     let again = host.new_keys(&principal, &[AES256], None).unwrap();
     assert_eq!(again.vno, keys.vno + 1);
     assert_eq!(lengths(&again), BTreeMap::from([(18, 32)]));
+    // RFC 8009.
+    let sha2 = host
+        .new_keys(&principal, &[AES256_SHA2, AES128_SHA2], None)
+        .unwrap();
+    assert_eq!(lengths(&sha2), BTreeMap::from([(19, 16), (20, 32)]));
+    let keytab = format!("FILE:{}", dir.join("nfs-sha2.keytab").display());
+    sha2.add_to(&Keytab::open(&keytab).unwrap()).unwrap();
+    kinit_keytab(&principal, Some(&keytab), Some("MEMORY:nfs-sha2"))
+        .expect("a ticket with the NFS service's AES-SHA2 keys");
     assert!(host.service(&principal).unwrap().unwrap().has_keys);
 
     let netbios = tag.replace('-', "").to_ascii_uppercase();
@@ -793,13 +1194,15 @@ fn services(config: &Config, dir: &Path, fqdn: &str, tag: &str, host: &IpaOn, ad
     assert_eq!(cifs.principal, principal);
     assert_eq!(cifs.managed_by, [host_dn]);
     let password = password();
-    let keys = host
-        .new_keys(&principal, &[AES256, AES128, RC4], Some(password))
-        .unwrap();
-    assert_eq!(lengths(&keys), BTreeMap::from([(17, 16), (18, 32), (23, 16)]));
-    // RFC 3962 and RFC 4757.
+    let derivable = [AES256, AES128, AES256_SHA2, AES128_SHA2, RC4];
+    let keys = host.new_keys(&principal, &derivable, Some(password)).unwrap();
+    assert_eq!(
+        lengths(&keys),
+        BTreeMap::from([(17, 16), (18, 32), (19, 16), (20, 32), (23, 16)])
+    );
+    // RFC 3962, RFC 8009 and RFC 4757.
     let derived = Keytab::open(&format!("FILE:{}", dir.join("derived.keytab").display())).unwrap();
-    for enctype in [AES256, AES128, RC4] {
+    for enctype in derivable {
         derived
             .add_entry(&principal, enctype, keys.vno, KeySpec::Password(password))
             .unwrap();
@@ -1227,6 +1630,27 @@ fn cache_agrees(
     };
     let cached_users = cache.users(&all).unwrap();
     let cached_groups = cache.groups(&all).unwrap();
+    let viewed = cached_users
+        .iter()
+        .find(|user| user.name == users.stale)
+        .expect("the stale user, under the host's view");
+    assert_eq!(
+        (
+            viewed.uid,
+            viewed.gid,
+            viewed.home.as_str(),
+            viewed.shell.as_str(),
+            viewed.gecos.as_str()
+        ),
+        (VIEW_UID, VIEW_GID, VIEW_HOME, VIEW_SHELL, VIEW_GECOS)
+    );
+    let renamed = format!("{}-renamed", users.alice.trim_end_matches("-alice"));
+    let renamed = cached_groups
+        .iter()
+        .find(|group| group.name == renamed)
+        .expect("the group that the view renames");
+    assert_eq!(renamed.gid, VIEW_GROUP_GID);
+    assert_eq!(renamed.members, std::slice::from_ref(&users.stale));
     for name in [
         &users.alice,
         &users.disabled,
@@ -1331,6 +1755,18 @@ fn cache_agrees(
     truenas_testkit::check!("sssd::lookups_by_id_and_sid", || {
         let alice = cached_users.iter().find(|user| user.name == users.alice).unwrap();
         assert!(alice.identity.sid().is_some(), "{} has no SID", users.alice);
+        let first = |dn: &str, name: &str| -> u32 {
+            let query = Query {
+                attributes: &[name],
+                ..Query::new(dn, Scope::Base, "(objectClass=*)")
+            };
+            let found = admin.search(&query).unwrap();
+            found.entries[0].first(name).unwrap().parse().unwrap()
+        };
+        let viewed_uid = first(&user_dn(config, &users.stale), "uidNumber");
+        let tag = users.alice.trim_end_matches("-alice");
+        let viewed_group = format!("cn={tag}-viewed,cn=groups,cn=accounts,{}", config.base);
+        let viewed_gid = first(&viewed_group, "gidNumber");
         for user in &cached_users {
             let name = Some(user.name.as_str());
             let by_uid = cache.user_by_uid(user.uid).unwrap();
@@ -1357,7 +1793,12 @@ fn cache_agrees(
                 );
                 let theirs = sid.clone();
                 let mapped = nss.id_by_sid(&theirs).unwrap();
-                assert_eq!(mapped.map(|mapped| mapped.id), Some(user.uid), "{}", user.name);
+                let held = if user.name == users.stale {
+                    viewed_uid
+                } else {
+                    user.uid
+                };
+                assert_eq!(mapped.map(|mapped| mapped.id), Some(held), "{}", user.name);
             }
         }
         for group in &cached_groups {
@@ -1386,7 +1827,12 @@ fn cache_agrees(
                 );
                 let theirs = sid.clone();
                 let mapped = nss.id_by_sid(&theirs).unwrap();
-                assert_eq!(mapped.map(|mapped| mapped.id), Some(group.gid), "{}", group.name);
+                let held = if group.gid == VIEW_GROUP_GID {
+                    viewed_gid
+                } else {
+                    group.gid
+                };
+                assert_eq!(mapped.map(|mapped| mapped.id), Some(held), "{}", group.name);
             }
         }
     });

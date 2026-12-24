@@ -6,14 +6,10 @@ use std::collections::VecDeque;
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
 use truenas_ldap::sasl::{RECEIVE_MAX, SPNEGO_SEND_MAX};
 use truenas_ldap::{
-    Connection, Error, Event, ExtendedRequest, Framing, MESSAGE_MAX, Operation, Response, ResultCode,
+    ABANDONED_KEPT, Connection, Error, Event, ExtendedRequest, Framing, MESSAGE_MAX, Operation, Response,
+    ResultCode,
 };
-
-fn hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
+use truenas_testkit::hex;
 
 struct Script {
     steps: VecDeque<(Vec<u8>, Step)>,
@@ -103,6 +99,29 @@ fn rfc4511_4_2_1_simple_bind_is_exclusive() {
         .unwrap();
     assert_eq!(done(&mut conn), (1, Operation::Bind, ResultCode::SUCCESS));
     assert_eq!(conn.delete("cn=x", &[]).unwrap(), 2);
+}
+
+/// RFC 4511 §4.2.1, under which a bind may change the identity of the session whatever its result, so the
+/// session counts the binds that it has begun and not those that it refuses.
+#[test]
+fn rfc4511_4_2_1_a_session_counts_its_binds() {
+    let mut conn = Connection::new(false);
+    assert_eq!(conn.binds(), 0);
+    conn.bind_simple("cn=admin", b"wrong").unwrap();
+    assert_eq!(conn.binds(), 1);
+    conn.receive(&hex("30 0c 02 01 01 61 07 0a 01 31 04 00 04 00"))
+        .unwrap();
+    assert_eq!(
+        done(&mut conn),
+        (1, Operation::Bind, ResultCode::INVALID_CREDENTIALS)
+    );
+    assert!(matches!(
+        conn.bind_simple("cn=admin", b""),
+        Err(Error::Refused(_))
+    ));
+    assert_eq!(conn.binds(), 1);
+    conn.bind_anonymous().unwrap();
+    assert_eq!(conn.binds(), 2);
 }
 
 /// RFC 4513 §5.1.2.
@@ -248,6 +267,61 @@ fn rfc4511_4_11_abandon() {
     assert!(matches!(conn.abandon(7), Err(Error::State(_))));
 }
 
+fn base_search() -> truenas_ldap::SearchRequest<'static> {
+    truenas_ldap::SearchRequest {
+        base: "".into(),
+        scope: truenas_ldap::Scope::Base,
+        deref: truenas_ldap::DerefAliases::Never,
+        size_limit: 0,
+        time_limit: 0,
+        types_only: false,
+        filter: truenas_ldap::Filter::present("objectClass"),
+        attributes: vec![],
+    }
+}
+
+/// RFC 4511 §4.5.2, the searchResEntry of `cn=x` with `cn: x` under the message ID `id`.
+fn entry_of(id: u8) -> Vec<u8> {
+    hex(&format!(
+        "30 18 02 01 {id:02x} 64 13 04 04 63 6e 3d 78 30 0b 30 09 04 02 63 6e 31 03 04 01 78"
+    ))
+}
+
+/// RFC 4511 §4.2.1: a server ends every operation before it answers a bind, so an entry that comes for a
+/// search abandoned before the bind is dropped while the bind waits and is a response to nothing after it.
+#[test]
+fn rfc4511_4_2_1_an_answered_bind_ends_what_was_abandoned() {
+    let mut conn = Connection::new(false);
+    let id = conn.search(&base_search(), &[]).unwrap();
+    conn.abandon(id).unwrap();
+    let bind = conn.bind_simple("cn=x", b"secret").unwrap();
+    while conn.transmit().is_some() {}
+    conn.receive(&entry_of(1)).unwrap();
+    assert!(conn.poll_event().is_none());
+    conn.receive(&hex(&format!("30 0c 02 01 {bind:02x} 61 07 {SUCCESS_DONE}")))
+        .unwrap();
+    assert_eq!(done(&mut conn), (bind, Operation::Bind, ResultCode::SUCCESS));
+    assert!(conn.receive(&entry_of(1)).is_err());
+}
+
+/// RFC 4511 §4.11: an abandoned search ends with no response, so a session keeps the IDs of the
+/// `ABANDONED_KEPT` operations abandoned last and drops the one abandoned before them.
+#[test]
+fn rfc4511_4_11_abandoned_ids_are_kept_to_a_bound() {
+    let mut conn = Connection::new(false);
+    let mut ids = Vec::new();
+    for _ in 0..=ABANDONED_KEPT {
+        let id = conn.search(&base_search(), &[]).unwrap();
+        conn.abandon(id).unwrap();
+        ids.push(id);
+    }
+    while conn.transmit().is_some() {}
+    assert_eq!(ids[..2], [1, 3]);
+    conn.receive(&entry_of(3)).unwrap();
+    assert!(conn.poll_event().is_none());
+    assert!(conn.receive(&entry_of(1)).is_err());
+}
+
 /// RFC 4511 §4.14 and RFC 4513 §3.1.1.
 #[test]
 fn rfc4513_3_1_1_start_tls_sequencing() {
@@ -301,6 +375,33 @@ fn rfc4511_4_4_unsolicited_notifications() {
         other => panic!("expected Disconnected, got {other:?}"),
     }
     assert!(conn.is_closed());
+}
+
+/// [MS-ADTS] 5.1.1.6, whose Notice of Disconnection has its `responseName` after the `extendedResp` in the
+/// LDAPMessage.
+#[test]
+fn ms_adts_5_1_1_6_a_notice_with_its_name_after_the_response_ends_the_session() {
+    let mut conn = Connection::new(false);
+    conn.delete("cn=x", &[]).unwrap();
+    sent(&mut conn);
+    let notice = [
+        // LDAPMessage, messageID 0
+        "30 2b 02 01 00",
+        // extendedResp: unavailable, no matchedDN, the diagnosticMessage "expired"
+        "78 0e 0a 01 34 04 00 04 07 65 78 70 69 72 65 64",
+        // responseName: 1.3.6.1.4.1.1466.20036
+        "8a 16 31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 36",
+    ];
+    conn.receive(&hex(&notice.join(" "))).unwrap();
+    match conn.poll_event() {
+        Some(Event::Disconnected(result)) => {
+            assert_eq!(result.code, ResultCode::UNAVAILABLE);
+            assert_eq!(result.diagnostic, "expired");
+        }
+        other => panic!("expected Disconnected, got {other:?}"),
+    }
+    assert!(conn.is_closed());
+    assert_eq!(conn.in_flight(), 0);
 }
 
 /// RFC 4511 §4.3.
@@ -528,23 +629,34 @@ fn gss_spnego_layer() {
 /// [MS-ADTS] 5.1.2.1 and RFC 4752 §5.
 #[test]
 fn layers_and_tls() {
-    let one_step = || {
-        script(
-            vec![("", Step::Complete { token: vec![0xa0] })],
-            ContextFlags::INTEG | ContextFlags::CONF,
-        )
-    };
+    let one_step = |flags| script(vec![("", Step::Complete { token: vec![0xa0] })], flags);
+    let claims = ContextFlags::INTEG | ContextFlags::CONF;
     let mut conn = Connection::new(true);
     assert!(matches!(
-        conn.bind_gss(GssMechanism::Spnego, one_step(), Protection::Integrity, ""),
+        conn.bind_gss(GssMechanism::Spnego, one_step(claims), Protection::Integrity, ""),
         Err(Error::Refused(_))
     ));
     assert!(matches!(
-        conn.bind_gss(GssMechanism::Spnego, one_step(), Protection::None, "u:x"),
+        conn.bind_gss(
+            GssMechanism::Spnego,
+            one_step(ContextFlags::MUTUAL),
+            Protection::None,
+            "u:x"
+        ),
         Err(Error::Refused(_))
     ));
-    conn.bind_gss(GssMechanism::Spnego, one_step(), Protection::None, "")
-        .unwrap();
+    assert!(matches!(
+        conn.bind_gss(GssMechanism::Spnego, one_step(claims), Protection::None, ""),
+        Err(Error::Refused(_))
+    ));
+    assert!(conn.transmit().is_none());
+    conn.bind_gss(
+        GssMechanism::Spnego,
+        one_step(ContextFlags::MUTUAL),
+        Protection::None,
+        "",
+    )
+    .unwrap();
     sent(&mut conn);
     conn.receive(&hex("30 0c 02 01 01 61 07 0a 01 00 04 00 04 00"))
         .unwrap();

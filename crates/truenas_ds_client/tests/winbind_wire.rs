@@ -349,6 +349,26 @@ fn sid_to_name_report() {
     );
 }
 
+/// `winbind::Name`: a domain's own SID is named with SID_NAME_DOMAIN and an empty name, as winbindd answers
+/// for BUILTIN, and a SID of any other kind must have a name.
+#[test]
+fn sid_to_name_of_a_domain() {
+    let domain = u32_at(text_at(response(2, b""), 8, "BUILTIN"), 520, 3);
+    assert_eq!(
+        Reply::parse(&domain).unwrap().lookup().unwrap(),
+        Name {
+            domain: "BUILTIN".into(),
+            name: String::new(),
+            kind: SidType::Domain,
+        }
+    );
+    let user = u32_at(text_at(response(2, b""), 8, "DOM"), 520, 1);
+    assert!(matches!(
+        Reply::parse(&user).unwrap().lookup(),
+        Err(Error::Malformed("name"))
+    ));
+}
+
 #[test]
 fn sid_type_codes() {
     let expected = [

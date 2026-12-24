@@ -162,11 +162,7 @@ impl Slapd {
         fs::write(dir.join("data.ldif"), LDIF).unwrap();
         let (server, server_key) = certificate(&dir, "server", "/CN=localhost")?;
         let (client, client_key) = certificate(&dir, "client", "/CN=client")?;
-        let mut bytes = [0; 16];
-        fs::File::open("/dev/urandom")
-            .and_then(|mut random| random.read_exact(&mut bytes))
-            .map_err(|e| format!("/dev/urandom: {e}"))?;
-        let root_password: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let root_password = truenas_testkit::live::random_hex(16);
         let conf = dir.join("slapd.conf");
         let schema = root.join("etc/ldap/schema");
         fs::write(
@@ -497,13 +493,7 @@ fn group(name: &str, gid: u32, members: &[&str]) -> Group {
 fn sssd() {
     let rig = match Sssd::start() {
         Ok(rig) => rig,
-        Err(why) => {
-            if required() {
-                panic!("{REQUIRE} is set and the suite cannot run: {why}");
-            }
-            truenas_testkit::ignored!(why);
-            return;
-        }
+        Err(why) => return truenas_testkit::skip!(REQUIRE, why),
     };
     let mut client = Client::connect(rig.pipes()).unwrap();
 
@@ -788,8 +778,6 @@ fn refresh_agrees(directory: &Slapd) {
         .unwrap();
     assert!(ops.members.contains(&"ldcarol".to_owned()), "{ops:?}");
 
-    // An account deleted and made again under its name before the check for removals is due leaves the
-    // mirror two entries of one name, and the refresh checks for removals to settle them.
     admin.delete("uid=ldcarol,dc=ds,dc=test").unwrap();
     admin
         .add(
@@ -832,7 +820,10 @@ fn refresh_agrees(directory: &Slapd) {
     let referred = settings(&referred_dir.path().join("cache"), 3600);
     let err = on_loop::build(&referred, Secrets::default()).unwrap_err();
     assert!(
-        matches!(&err, truenas_ds_cache::Error::Referred(uri) if uri.starts_with("ldap://elsewhere.example.test/")),
+        matches!(
+            &err,
+            truenas_ds_cache::Error::Referred(uri) if uri.starts_with("ldap://elsewhere.example.test/")
+        ),
         "{err}"
     );
     let manage_dsa_it = truenas_ldap::Control {

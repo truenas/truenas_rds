@@ -13,11 +13,12 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::error::{Error, Result};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct Link {
     dir: PathBuf,
+    preferred: Option<PathBuf>,
     socket: &'static str,
     uid: u32,
     timeout: Option<Duration>,
@@ -29,6 +30,7 @@ impl Link {
     pub(crate) fn new(dir: &Path, socket: &'static str, uid: u32) -> Link {
         Link {
             dir: dir.to_owned(),
+            preferred: None,
             socket,
             uid,
             timeout: Some(TIMEOUT),
@@ -37,7 +39,15 @@ impl Link {
         }
     }
 
+    pub(crate) fn preferring(mut self, dir: &Path) -> Link {
+        self.preferred = Some(dir.to_owned());
+        self
+    }
+
     pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        if timeout == Some(Duration::ZERO) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "a wait of zero").into());
+        }
         if let Some(stream) = &self.stream {
             stream.set_read_timeout(timeout)?;
             stream.set_write_timeout(timeout)?;
@@ -79,7 +89,19 @@ impl Link {
     }
 
     fn open(&self) -> Result<UnixStream> {
-        let path = trusted_socket(&self.dir, self.socket, self.uid)?;
+        if let Some(preferred) = &self.preferred
+            && fs::symlink_metadata(preferred.join(self.socket)).is_ok()
+        {
+            match self.open_in(preferred) {
+                Err(Error::Io(err)) if err.kind() == ErrorKind::ConnectionRefused => {}
+                opened => return opened,
+            }
+        }
+        self.open_in(&self.dir)
+    }
+
+    fn open_in(&self, dir: &Path) -> Result<UnixStream> {
+        let path = trusted_socket(dir, self.socket, self.uid)?;
         let stream = connect(&path, self.timeout)?;
         stream.set_read_timeout(self.timeout)?;
         stream.set_write_timeout(self.timeout)?;
@@ -95,7 +117,7 @@ fn connect(path: &Path, timeout: Option<Duration>) -> io::Result<UnixStream> {
         None,
     )?;
     let address = SocketAddrUnix::new(path)?;
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     loop {
         let left = deadline.map(|deadline| {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -147,12 +169,14 @@ fn trusted_socket(dir: &Path, name: &str, uid: u32) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
 
     #[test]
     fn a_connect_waits_no_longer_than_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let path = dir.path().join("pipe");
         let listener = UnixListener::bind(&path).unwrap();
         rustix::net::listen(&listener, 0).unwrap();

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use openssl::error::ErrorStack;
 use openssl::nid::Nid;
 use openssl::sha::sha256;
-use openssl::x509::{X509, X509ExtendedKeyUsage, X509KeyUsage};
+use openssl::x509::{X509, X509ExtendedKeyUsage, X509KeyUsage, X509VerifyResult};
 use truenas_rds_common::sid::Sid;
 
 use crate::error::{Error, Result};
@@ -18,7 +19,7 @@ const SID_NAME: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x19, 0x02, 
 /// The user that a client certificate maps to, and by which mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapped {
-    /// The user.
+    /// The user, as the cache holds the entry.
     pub user: User,
     /// How the certificate maps to the user.
     pub by: Mapping,
@@ -45,8 +46,9 @@ pub(crate) fn mapping_of(key: &[u8]) -> Mapping {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Presented {
+    pub(crate) certificate: X509,
     pub(crate) keys: Vec<Vec<u8>>,
     pub(crate) sids: Vec<Sid>,
 }
@@ -74,7 +76,7 @@ pub(crate) fn presented(der: &[u8]) -> Result<Presented> {
     let certificate = X509::from_der(der).map_err(|_| Error::Certificate("it is no X.509 certificate"))?;
     let signs = certificate
         .key_usage()
-        .is_some_and(|usage| usage.contains(X509KeyUsage::DIGITAL_SIGNATURE));
+        .is_none_or(|usage| usage.contains(X509KeyUsage::DIGITAL_SIGNATURE));
     let client = certificate
         .extended_key_usage()
         .is_some_and(|usage| usage.contains(X509ExtendedKeyUsage::SSL_CLIENT));
@@ -114,7 +116,23 @@ pub(crate) fn presented(der: &[u8]) -> Result<Presented> {
             sids.push(sid);
         }
     }
-    Ok(Presented { keys, sids })
+    Ok(Presented {
+        certificate,
+        keys,
+        sids,
+    })
+}
+
+pub(crate) fn issued_by(certificate: &X509, cas: &[&[u8]]) -> bool {
+    let issued = cas.iter().filter_map(|ca| X509::from_der(ca).ok()).any(|ca| {
+        ca.issued(certificate) == X509VerifyResult::OK
+            && ca
+                .public_key()
+                .and_then(|key| certificate.verify(&key))
+                .unwrap_or(false)
+    });
+    drop(ErrorStack::get());
+    issued
 }
 
 fn issuer_serial(issuer: &str, serial: &str) -> Vec<u8> {
@@ -166,18 +184,42 @@ fn certificate_issuer(certificate: &X509) -> String {
 
 fn written_issuer(text: &str) -> Option<String> {
     let mut rdns = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => current.push(chars.next()?),
-            ',' => rdns.push(std::mem::take(&mut current)),
-            c => current.push(c),
+    let mut current = Vec::new();
+    let mut quoted = false;
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        match byte {
+            b'"' if quoted && rest.first() == Some(&b'"') => {
+                current.push(b'"');
+                rest = &rest[1..];
+            }
+            b'"' => quoted = !quoted,
+            b'\\' => match rest
+                .get(..2)
+                .filter(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+            {
+                Some(pair) => {
+                    current.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
+                    rest = &rest[2..];
+                }
+                None => {
+                    let (&escaped, after) = rest.split_first()?;
+                    current.push(escaped);
+                    rest = after;
+                }
+            },
+            b',' if !quoted => rdns.push(std::mem::take(&mut current)),
+            byte => current.push(byte),
         }
+    }
+    if quoted {
+        return None;
     }
     rdns.push(current);
     let mut written = Vec::new();
     for rdn in rdns {
+        let rdn = String::from_utf8(rdn).ok()?;
         let (name, value) = rdn.split_once('=')?;
         let name = name.trim();
         if name.is_empty() {
@@ -285,62 +327,123 @@ mod tests {
     use openssl::ec::{EcGroup, EcKey};
     use openssl::hash::MessageDigest;
     use openssl::pkey::PKey;
+    use std::sync::OnceLock;
+
+    use openssl::pkey::{PKeyRef, Private};
     use openssl::x509::extension::{
-        ExtendedKeyUsage, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier,
+        BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName, SubjectKeyIdentifier,
     };
-    use openssl::x509::{X509Builder, X509Extension, X509NameBuilder};
+    use openssl::x509::{X509Builder, X509Extension, X509Name, X509NameBuilder, X509NameRef};
 
     use super::*;
 
-    fn certificate(serial: &[u8], client: bool, more: Vec<X509Extension>) -> Vec<u8> {
-        certificate_for(serial, client, client, more)
+    struct Authority {
+        certificate: X509,
+        key: PKey<Private>,
     }
 
-    fn certificate_for(serial: &[u8], signs: bool, client: bool, more: Vec<X509Extension>) -> Vec<u8> {
+    fn key() -> PKey<Private> {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        let mut issuer = X509NameBuilder::new().unwrap();
-        issuer.append_entry_by_text("DC", "com").unwrap();
-        issuer.append_entry_by_text("DC", "contoso").unwrap();
-        issuer.append_entry_by_text("CN", "CONTOSO-DC-CA").unwrap();
-        let issuer = issuer.build();
-        let mut subject = X509NameBuilder::new().unwrap();
-        subject.append_entry_by_text("CN", "alice").unwrap();
-        let subject = subject.build();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn name(entries: &[(&str, &str)]) -> X509Name {
+        let mut name = X509NameBuilder::new().unwrap();
+        for (field, value) in entries {
+            name.append_entry_by_text(field, value).unwrap();
+        }
+        name.build()
+    }
+
+    fn signed(
+        issuer: &X509NameRef,
+        signer: &PKeyRef<Private>,
+        subject: &X509NameRef,
+        key: &PKeyRef<Private>,
+        serial: &[u8],
+        extensions: Vec<X509Extension>,
+    ) -> X509 {
         let mut builder = X509Builder::new().unwrap();
         builder.set_version(2).unwrap();
         let serial = Asn1Integer::from_bn(&BigNum::from_slice(serial).unwrap()).unwrap();
         builder.set_serial_number(&serial).unwrap();
-        builder.set_issuer_name(&issuer).unwrap();
-        builder.set_subject_name(&subject).unwrap();
-        builder.set_pubkey(&key).unwrap();
+        builder.set_issuer_name(issuer).unwrap();
+        builder.set_subject_name(subject).unwrap();
+        builder.set_pubkey(key).unwrap();
         builder
             .set_not_before(&Asn1Time::days_from_now(0).unwrap())
             .unwrap();
         builder
             .set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
+        let ski = SubjectKeyIdentifier::new()
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(ski).unwrap();
+        for extension in extensions {
+            builder.append_extension(extension).unwrap();
+        }
+        builder.sign(signer, MessageDigest::sha256()).unwrap();
+        builder.build()
+    }
+
+    fn authority(subject: &[(&str, &str)], above: Option<&Authority>) -> Authority {
+        let key = key();
+        let subject = name(subject);
+        let constraints = vec![
+            BasicConstraints::new().critical().ca().build().unwrap(),
+            KeyUsage::new().critical().key_cert_sign().build().unwrap(),
+        ];
+        let certificate = match above {
+            Some(above) => signed(
+                above.certificate.subject_name(),
+                &above.key,
+                &subject,
+                &key,
+                &[1],
+                constraints,
+            ),
+            None => signed(&subject, &key, &subject, &key, &[1], constraints),
+        };
+        Authority { certificate, key }
+    }
+
+    fn contoso() -> &'static Authority {
+        static CONTOSO: OnceLock<Authority> = OnceLock::new();
+        CONTOSO.get_or_init(|| authority(&[("DC", "com"), ("DC", "contoso"), ("CN", "CONTOSO-DC-CA")], None))
+    }
+
+    fn issued(by: &Authority, serial: &[u8], extensions: Vec<X509Extension>) -> Vec<u8> {
+        let subject = name(&[("CN", "alice")]);
+        let certificate = signed(
+            by.certificate.subject_name(),
+            &by.key,
+            &subject,
+            &key(),
+            serial,
+            extensions,
+        );
+        certificate.to_der().unwrap()
+    }
+
+    fn certificate(serial: &[u8], client: bool, more: Vec<X509Extension>) -> Vec<u8> {
+        certificate_for(serial, client, client, more)
+    }
+
+    fn certificate_for(serial: &[u8], signs: bool, client: bool, more: Vec<X509Extension>) -> Vec<u8> {
         let usage = if signs {
             KeyUsage::new().digital_signature().build().unwrap()
         } else {
             KeyUsage::new().key_encipherment().build().unwrap()
         };
-        builder.append_extension(usage).unwrap();
         let extended = if client {
             ExtendedKeyUsage::new().client_auth().build().unwrap()
         } else {
             ExtendedKeyUsage::new().server_auth().build().unwrap()
         };
-        builder.append_extension(extended).unwrap();
-        let ski = SubjectKeyIdentifier::new()
-            .build(&builder.x509v3_context(None, None))
-            .unwrap();
-        builder.append_extension(ski).unwrap();
-        for extension in more {
-            builder.append_extension(extension).unwrap();
-        }
-        builder.sign(&key, MessageDigest::sha256()).unwrap();
-        builder.build().to_der().unwrap()
+        let mut extensions = vec![usage, extended];
+        extensions.extend(more);
+        issued(contoso(), serial, extensions)
     }
 
     /// [MS-WCCE] 2.2.2.7.7.4.
@@ -381,6 +484,46 @@ mod tests {
         assert_eq!(lower, Some(key));
         let display = "X509:<I>CN=CONTOSO-DC-CA,DC=contoso,DC=com<SR>1200000000AC11000000002B";
         assert!(!presented.keys.contains(&alt_security(display).unwrap()));
+    }
+
+    /// [MS-PKCA] 3.1.5.2.1.3, whose issuer is written as a name string: a value that holds a comma is quoted,
+    /// with a quotation mark in it doubled, or escaped as RFC 4514 §2.4 escapes it, by its character or by
+    /// the hexadecimal digits of its UTF-8 bytes.
+    #[test]
+    fn the_written_forms_of_an_issuer() {
+        let ca = authority(
+            &[
+                ("DC", "com"),
+                ("DC", "contoso"),
+                ("O", "Contoso, \"Inc\""),
+                ("CN", "Café CA"),
+            ],
+            None,
+        );
+        let der = issued(
+            &ca,
+            &[2],
+            vec![
+                KeyUsage::new().digital_signature().build().unwrap(),
+                ExtendedKeyUsage::new().client_auth().build().unwrap(),
+            ],
+        );
+        let presented = presented(&der).unwrap();
+        for written in [
+            r#"X509:<I>DC=com,DC=contoso,O="Contoso, ""Inc""",CN=Café CA<SR>02"#,
+            r#"X509:<I>DC=com,DC=contoso,O=Contoso\, \"Inc\",CN=Caf\C3\A9 CA<SR>02"#,
+            r#"X509:<I>DC=com, DC=contoso, O=Contoso\2C \22Inc\22, CN="Café CA"<SR>02"#,
+        ] {
+            let key = alt_security(written).unwrap();
+            assert!(presented.keys.contains(&key), "{written}");
+        }
+        for unread in [
+            r#"X509:<I>DC=com,O="Contoso, Inc.,CN=CA<SR>02"#,
+            r#"X509:<I>DC=com,CN=Caf\C3 CA<SR>02"#,
+            r#"X509:<I>DC=com,CN=CA\<SR>02"#,
+        ] {
+            assert_eq!(alt_security(unread), None, "{unread}");
+        }
     }
 
     #[test]
@@ -431,6 +574,9 @@ mod tests {
         }
     }
 
+    /// RFC 5280 §4.2.1.3, under which a certificate without the key usage extension puts no limit on its
+    /// key's uses, and the rule of `Cache::user_by_certificate` that the purposes of §4.2.1.12 name client
+    /// authentication.
     #[test]
     fn a_certificate_for_another_use_is_refused() {
         for (signs, client) in [(false, false), (true, false), (false, true)] {
@@ -440,16 +586,32 @@ mod tests {
                 "{signs} {client}"
             );
         }
+        let any_use = issued(
+            contoso(),
+            &[7],
+            vec![ExtendedKeyUsage::new().client_auth().build().unwrap()],
+        );
+        assert!(presented(&any_use).is_ok());
+        let no_purpose = issued(
+            contoso(),
+            &[7],
+            vec![KeyUsage::new().digital_signature().build().unwrap()],
+        );
+        assert!(matches!(presented(&no_purpose), Err(Error::Certificate(_))));
         assert!(matches!(
             presented(b"not a certificate"),
             Err(Error::Certificate(_))
         ));
     }
 
+    fn trusted() -> Option<Vec<Vec<u8>>> {
+        Some(vec![contoso().certificate.to_der().unwrap()])
+    }
+
     fn store(
         users: &[(&str, &str)],
         mapped: &[(usize, Vec<u8>)],
-        reads: bool,
+        cas: Option<Vec<Vec<u8>>>,
     ) -> (tempfile::TempDir, crate::Cache) {
         use crate::model::{Identity, User};
         use crate::store::{Naming, NamingKind, Staging};
@@ -468,15 +630,17 @@ mod tests {
                     home: "/var/empty".into(),
                     shell: "/bin/sh".into(),
                     display_name: None,
+                    principal: None,
                     identity: Identity::Ad {
                         sid: sid.parse().unwrap(),
                         guid: [at as u8; 16],
+                        history: Vec::new(),
                     },
                 };
                 (format!("cn={name}"), user)
             })
             .collect();
-        staging.add_users(&held).unwrap();
+        staging.add_users(&held, &[]).unwrap();
         let keys: Vec<(Vec<u8>, String)> = mapped
             .iter()
             .map(|(at, key)| (key.clone(), held[*at].1.name.clone()))
@@ -493,12 +657,11 @@ mod tests {
                 bare: false,
             },
         };
-        let cas = if reads {
-            vec![("ad.example".to_owned(), vec![vec![0x30, 0x01]])]
-        } else {
-            Vec::new()
-        };
-        staging.commit(&[naming], &cas).unwrap();
+        let cas: Vec<(String, Vec<Vec<u8>>)> = cas
+            .into_iter()
+            .map(|cas| ("ad.example".to_owned(), cas))
+            .collect();
+        staging.commit(&[naming], &cas, &[]).unwrap();
         let cache = crate::Cache::open(dir.path()).unwrap();
         (dir, cache)
     }
@@ -511,7 +674,7 @@ mod tests {
         let published_der = certificate(&[1], true, Vec::new());
         let named_der = certificate(&[2], true, Vec::new());
         let shared_der = certificate(&[3], true, Vec::new());
-        let lying_der = certificate(&[4], true, vec![sid_extension_of(bob)]);
+        let claimed_der = certificate(&[4], true, vec![sid_extension_of(bob)]);
         let sid_der = certificate(&[5], true, vec![sid_extension_of(alice)]);
         let serial = alt_security("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>02").unwrap();
         let mapped = vec![
@@ -519,9 +682,9 @@ mod tests {
             (1, serial),
             (0, published(&shared_der)),
             (1, published(&shared_der)),
-            (0, published(&lying_der)),
+            (0, published(&claimed_der)),
         ];
-        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &mapped, true);
+        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &mapped, trusted());
         let by = |der: &[u8]| {
             cache
                 .user_by_certificate(der)
@@ -531,15 +694,12 @@ mod tests {
         assert_eq!(by(&published_der), Some(("ad\\alice".into(), Mapping::Published)));
         assert_eq!(by(&named_der), Some(("ad\\bob".into(), Mapping::IssuerSerial)));
         assert_eq!(by(&shared_der), None);
-        assert_eq!(by(&lying_der), None);
+        assert_eq!(by(&claimed_der), Some(("ad\\bob".into(), Mapping::Sid)));
         assert_eq!(by(&sid_der), Some(("ad\\alice".into(), Mapping::Sid)));
-        assert_eq!(
-            cache.trusted_cas("ad.example").unwrap(),
-            Some(vec![vec![0x30, 0x01]])
-        );
+        assert_eq!(cache.trusted_cas("ad.example").unwrap(), trusted());
         assert_eq!(cache.trusted_cas("other.example").unwrap(), None);
 
-        let (_dir, unread) = store(&[("ad\\alice", alice)], &[], false);
+        let (_dir, unread) = store(&[("ad\\alice", alice)], &[], None);
         assert_eq!(unread.user_by_certificate(&sid_der).unwrap(), None);
         assert_eq!(unread.trusted_cas("ad.example").unwrap(), None);
     }
@@ -558,10 +718,7 @@ mod tests {
         };
         let claimed = certificate(&[6], true, vec![sid_extension_of(bob), uri(alice)]);
         let agreed = certificate(&[7], true, vec![sid_extension_of(alice), uri(alice)]);
-        let both = certificate(&[8], true, Vec::new());
-        let serial = alt_security("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>08").unwrap();
-        let mapped = vec![(0, published(&both)), (1, serial)];
-        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &mapped, true);
+        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &[], trusted());
         let by = |der: &[u8]| {
             cache
                 .user_by_certificate(der)
@@ -570,7 +727,135 @@ mod tests {
         };
         assert_eq!(by(&claimed), None);
         assert_eq!(by(&agreed), Some("ad\\alice".into()));
-        assert_eq!(by(&both), None);
+    }
+
+    /// [MS-PKCA] 3.1.5.2.1.5, whose strong mappings are the issuer and serial number, the subject key
+    /// identifier and the SID, and the rule of `Cache::user_by_certificate` that a certificate maps by its
+    /// publication only where none of them maps it.
+    #[test]
+    fn a_strong_mapping_outweighs_a_publication() {
+        let alice = "S-1-5-21-1-2-3-1104";
+        let bob = "S-1-5-21-1-2-3-1105";
+        let by_serial = certificate(&[0x21], true, Vec::new());
+        let by_ski = certificate(&[0x22], true, Vec::new());
+        let by_sid = certificate(&[0x23], true, vec![sid_extension_of(bob)]);
+        let split = certificate(&[0x24], true, Vec::new());
+        let shared = certificate(&[0x25], true, Vec::new());
+        let serial = |written: &str| {
+            alt_security(&format!(
+                "X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>{written}"
+            ))
+            .unwrap()
+        };
+        let ski = |der: &[u8]| {
+            presented(der)
+                .unwrap()
+                .keys
+                .into_iter()
+                .find(|key| key.first() == Some(&b'k'))
+                .unwrap()
+        };
+        let mapped = vec![
+            (1, serial("21")),
+            (0, published(&by_serial)),
+            (1, ski(&by_ski)),
+            (0, published(&by_ski)),
+            (0, published(&by_sid)),
+            (1, serial("24")),
+            (0, ski(&split)),
+            (0, published(&shared)),
+            (1, published(&shared)),
+        ];
+        let (_dir, cache) = store(&[("ad\\alice", alice), ("ad\\bob", bob)], &mapped, trusted());
+        let by = |der: &[u8]| {
+            cache
+                .user_by_certificate(der)
+                .unwrap()
+                .map(|mapped| (mapped.user.name, mapped.by))
+        };
+        assert_eq!(by(&by_serial), Some(("ad\\bob".into(), Mapping::IssuerSerial)));
+        assert_eq!(
+            by(&by_ski),
+            Some(("ad\\bob".into(), Mapping::SubjectKeyIdentifier))
+        );
+        assert_eq!(by(&by_sid), Some(("ad\\bob".into(), Mapping::Sid)));
+        assert_eq!(by(&split), None);
+        assert_eq!(by(&shared), None);
+    }
+
+    /// `Cache::trusted_cas`, of which the CA that issued an Active Directory user's certificate must be one
+    /// itself, as its name and key identifier and the certificate's signature show, checked without leaving
+    /// an error in OpenSSL's queue.
+    #[test]
+    fn an_active_directory_user_maps_only_from_a_ca_of_its_domain() {
+        let administrator = "S-1-5-21-1-2-3-500";
+        let root = authority(
+            &[("DC", "com"), ("DC", "contoso"), ("CN", "Contoso Root CA")],
+            None,
+        );
+        let below = authority(&[("DC", "com"), ("DC", "contoso"), ("CN", "VPN CA")], Some(&root));
+        let namesake = authority(
+            &[("DC", "com"), ("DC", "contoso"), ("CN", "Contoso Root CA")],
+            None,
+        );
+        let client = |sid: bool| {
+            let mut extensions = vec![
+                KeyUsage::new().digital_signature().build().unwrap(),
+                ExtendedKeyUsage::new().client_auth().build().unwrap(),
+            ];
+            if sid {
+                extensions.push(sid_extension_of(administrator));
+            }
+            extensions
+        };
+        let from_root = issued(&root, &[0x31], client(true));
+        let named_from_root = issued(&root, &[0x32], client(false));
+        let from_below = issued(&below, &[0x33], client(true));
+        let named_from_below = issued(&below, &[0x34], client(false));
+        let from_namesake = issued(&namesake, &[0x35], client(true));
+        let misnamed = signed(
+            below.certificate.subject_name(),
+            &root.key,
+            &name(&[("CN", "alice")]),
+            &key(),
+            &[0x36],
+            client(true),
+        )
+        .to_der()
+        .unwrap();
+        let mapped = vec![
+            (
+                0,
+                alt_security("X509:<I>DC=com,DC=contoso,CN=Contoso Root CA<SR>32").unwrap(),
+            ),
+            (
+                0,
+                alt_security("X509:<I>DC=com,DC=contoso,CN=VPN CA<SR>34").unwrap(),
+            ),
+        ];
+        let cas = Some(vec![root.certificate.to_der().unwrap()]);
+        let (_dir, cache) = store(&[("ad\\administrator", administrator)], &mapped, cas);
+        drop(ErrorStack::get());
+        let by = |der: &[u8]| {
+            cache
+                .user_by_certificate(der)
+                .unwrap()
+                .map(|mapped| (mapped.user.name, mapped.by))
+        };
+        assert_eq!(by(&from_root), Some(("ad\\administrator".into(), Mapping::Sid)));
+        assert_eq!(
+            by(&named_from_root),
+            Some(("ad\\administrator".into(), Mapping::IssuerSerial))
+        );
+        for (refused, der) in [
+            ("below", &from_below),
+            ("named below", &named_from_below),
+            ("namesake", &from_namesake),
+            ("misnamed", &misnamed),
+        ] {
+            assert_eq!(by(der), None, "{refused}");
+        }
+        assert!(ErrorStack::get().errors().is_empty());
     }
 
     #[test]
@@ -592,12 +877,13 @@ mod tests {
                 home: "/home/alice".into(),
                 shell: "/bin/sh".into(),
                 display_name: None,
+                principal: None,
                 identity: Identity::Ipa {
                     unique_id: Some("u".into()),
                     sid: Some(sid.parse().unwrap()),
                 },
             };
-            staging.add_users(&[("uid=alice".into(), user)]).unwrap();
+            staging.add_users(&[("uid=alice".into(), user)], &[]).unwrap();
             staging.index_users().unwrap();
             staging.end_domain().unwrap();
             staging.finish().unwrap();
@@ -610,7 +896,7 @@ mod tests {
             } else {
                 Vec::new()
             };
-            staging.commit(&[naming], &cas).unwrap();
+            staging.commit(&[naming], &cas, &[]).unwrap();
         };
         commit(true);
         let cache = crate::Cache::open(dir.path()).unwrap();

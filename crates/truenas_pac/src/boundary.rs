@@ -4,8 +4,8 @@
 use truenas_rds_common::sid::Sid;
 
 /// Whether the member boundary of [MS-PAC] 4.1.2.2 keeps `sid` in a PAC that enters the member whose own
-/// account domain is `local`. It drops each SID of the AlwaysFilter class and each SID under `local`, and keeps
-/// the rest, Enterprise Domain Controllers (S-1-5-9) and the accounts of every other domain among them.
+/// account domain is `local`. It drops each SID of the AlwaysFilter class and each SID under `local`, and
+/// keeps the rest, Enterprise Domain Controllers (S-1-5-9) and the accounts of every other domain among them.
 pub fn member_keeps(sid: &Sid, local: &Sid) -> bool {
     !always_filtered(sid) && !under(sid, local)
 }

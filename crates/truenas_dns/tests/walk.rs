@@ -472,6 +472,53 @@ fn a_nameserver_without_edns_is_asked_without_the_opt_record() {
     assert_eq!(walk.query_for(1), &query[..]);
 }
 
+/// RFC 6891 §6.2.2 and §7, with the sendings of RFC 1035 §7.3, any of which a reply over UDP may answer.
+#[test]
+fn a_late_formerr_to_a_sending_with_the_opt_record_is_passed_over() {
+    let now = Instant::now();
+    let server = servers(1)[0];
+    let mut walk = walk(vec![server], TIMEOUT, now);
+    let query = walk.query().to_vec();
+    let formerr = reply(&query, FORMERR, false, false);
+    let late = now + STAGGER + STAGGER / 2;
+    assert_eq!(asks(walk.poll(now).0), [Ask::Udp(0)]);
+    assert_eq!(asks(walk.poll(now + STAGGER).0), [Ask::Udp(0)]);
+    walk.on_udp(0, &formerr, late);
+    assert_eq!(asks(walk.poll(late).0), [Ask::Udp(0)]);
+    let plain = walk.query_for(0).to_vec();
+    walk.on_udp(0, &formerr, late);
+    let (steps, wake) = walk.poll(late);
+    assert_eq!(asks(steps), []);
+    assert_eq!(wake, Some(now + 3 * STAGGER));
+    walk.on_udp(0, &reply(&plain, RCODE_NOERROR, false, true), late);
+    assert_eq!(ended(walk.poll(late).0).unwrap().response.answers.len(), 1);
+
+    let mut walk = self::walk(vec![server], TIMEOUT, now);
+    walk.poll(now);
+    walk.poll(now + STAGGER);
+    walk.on_udp(0, &formerr, late);
+    walk.poll(late);
+    walk.on_udp(0, &formerr, late);
+    walk.on_udp(0, &formerr, late);
+    match ended(walk.poll(late).0) {
+        Err(Error::NoNameservers { errors }) => assert_eq!(trace(&errors), [(server, false, Some(FORMERR))]),
+        other => panic!("{other:?}"),
+    }
+
+    let mut walk = self::walk(vec![server], TIMEOUT, now);
+    walk.poll(now);
+    walk.poll(now + STAGGER);
+    walk.on_udp(0, &formerr, late);
+    walk.poll(late);
+    walk.on_udp(0, &reply(&plain, RCODE_NOERROR, true, false), late);
+    assert_eq!(asks(walk.poll(late).0), [Ask::Tcp(0)]);
+    walk.on_tcp(0, &reply(&plain, FORMERR, false, false), late);
+    match ended(walk.poll(late).0) {
+        Err(Error::NoNameservers { errors }) => assert_eq!(trace(&errors), [(server, true, Some(FORMERR))]),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// RFC 6891 §6.2.2.
 #[test]
 fn a_query_for_dnssec_keeps_its_opt_record() {

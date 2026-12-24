@@ -3,11 +3,13 @@
 [package]
 name = "truenas_ds_cache"
 version = "0.1.0"
-description = "A cache of the users and groups of Active Directory, FreeIPA and LDAP domains, read from their directories and kept in LMDB"
+description = """\
+    A cache of the users and groups of Active Directory, FreeIPA and LDAP domains, read from their \
+    directories and kept in LMDB"""
 categories = ["authentication", "database"]
 keywords = ["ldap", "active-directory", "freeipa", "lmdb", "truenas"]
 edition.workspace = true
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-or-later AND Unicode-3.0"
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true

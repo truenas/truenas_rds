@@ -17,19 +17,20 @@ use std::borrow::Cow;
 
 /// The universal tags LDAP uses, and the class and form bits of the others.
 pub mod tag {
-    /// BOOLEAN.
+    /// The tag of a BOOLEAN, which RFC 4511 §5.1 has a sender write as 0xff for TRUE.
     pub const BOOLEAN: u8 = 0x01;
-    /// INTEGER.
+    /// The tag of an INTEGER, whose content is the value in two's complement in the fewest octets (X.690
+    /// §8.3).
     pub const INTEGER: u8 = 0x02;
-    /// OCTET STRING.
+    /// The tag of an OCTET STRING, which RFC 4511 §5.1 has a sender write in the primitive form alone.
     pub const OCTET_STRING: u8 = 0x04;
-    /// NULL.
+    /// The tag of a NULL, whose content is empty (X.690 §8.8).
     pub const NULL: u8 = 0x05;
-    /// ENUMERATED.
+    /// The tag of an ENUMERATED, whose content is that of the INTEGER of its value (X.690 §8.4).
     pub const ENUMERATED: u8 = 0x0a;
-    /// SEQUENCE and SEQUENCE OF.
+    /// The tag of a SEQUENCE or a SEQUENCE OF, which is always constructed (X.690 §8.9).
     pub const SEQUENCE: u8 = 0x30;
-    /// SET and SET OF.
+    /// The tag of a SET or a SET OF, which is always constructed (X.690 §8.11).
     pub const SET: u8 = 0x31;
     /// The constructed form bit.
     pub const CONSTRUCTED: u8 = 0x20;

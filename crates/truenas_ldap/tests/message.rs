@@ -10,12 +10,7 @@ use truenas_ldap::message::{
     SearchResultEntry,
 };
 use truenas_ldap::{Error, Filter, extended};
-
-fn hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
+use truenas_testkit::hex;
 
 fn b(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
@@ -178,6 +173,30 @@ fn s4_5_3_reference() {
     };
     both_ways(message, "30 10 02 01 04 73 0b 04 09 6c 64 61 70 3a 2f 2f 68 2f");
     malformed("30 05 02 01 04 73 00");
+}
+
+/// RFC 4533 §3.3.2 and §3.4.2: a reference that a synchronization reports gone comes with no URIs and a Sync
+/// State Control of delete, while RFC 4511 §4.5.3 holds every other reference to one URI at least.
+#[test]
+fn rfc4533_3_4_2_a_reference_with_no_uris() {
+    let state = hex("30 15 0a 01 03 04 10 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f");
+    let message = Message {
+        id: 1,
+        op: Op::SearchResultReference(vec![]),
+        controls: vec![Control {
+            oid: b("1.3.6.1.4.1.4203.1.9.1.2"),
+            critical: false,
+            value: Some(v(&state)),
+        }],
+    };
+    both_ways(
+        message,
+        "30 3c 02 01 01 73 00 a0 35 30 33 \
+         04 18 31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 34 32 30 33 2e 31 2e 39 2e 31 2e 32 \
+         04 17 30 15 0a 01 03 04 10 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f",
+    );
+    malformed("30 05 02 01 01 73 00");
+    malformed("30 13 02 01 01 73 00 a0 0c 30 0a 04 08 31 2e 32 2e 33 2e 34 35");
 }
 
 /// RFC 4511 §4.1.9 and §4.1.10.

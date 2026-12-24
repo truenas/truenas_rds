@@ -6,7 +6,6 @@
 #![allow(unsafe_code)]
 
 use std::os::raw::c_int;
-use std::process::Command;
 use std::time::Duration;
 use truenas_gssapi::{
     Acceptor, AcceptorCred, Context, ContextFlags, Initiator, InitiatorCred, Name, Oid, OwningAcceptor,
@@ -18,20 +17,18 @@ const CHILD: &str = "TRUENAS_GSSAPI_KDC_CHILD";
 const REQUIRE: &str = "TRUENAS_GSSAPI_REQUIRE_KDC";
 const HOST: &str = "nas.example.test";
 const NO_PAC: &str = "nopac.example.test";
+const STALE: &str = "stale.example.test";
 const USER_PW: &str = "the user password";
 
 #[test]
 fn negotiate_end_to_end() {
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(done) = std::env::var_os(CHILD) {
         child();
+        std::fs::write(done, b"").unwrap();
         return;
     }
     let Some(tools) = Tools::find() else {
-        if std::env::var_os(REQUIRE).is_some() {
-            panic!("{REQUIRE} is set but the MIT KDC tools are not installed");
-        }
-        truenas_testkit::ignored!("MIT KDC tools not installed");
-        return;
+        return truenas_testkit::skip!(REQUIRE, "the MIT KDC tools are not installed");
     };
     let dir = tempfile::tempdir().unwrap();
     let realm = Realm::build(&tools, dir.path(), None);
@@ -42,26 +39,27 @@ fn negotiate_end_to_end() {
         format!("ktadd -k {} HTTP/{HOST}", svc_keytab.display()),
         format!("addprinc -randkey +no_auth_data_required HTTP/{NO_PAC}"),
         format!("ktadd -k {} HTTP/{NO_PAC}", svc_keytab.display()),
+        format!("addprinc -randkey HTTP/{STALE}"),
+        format!(
+            "ktadd -k {} HTTP/{STALE}",
+            realm.dir.join("stale.keytab").display()
+        ),
+        format!("cpw -randkey HTTP/{STALE}"),
     ] {
         realm.kadmin(&query);
     }
     let _kdc = realm.start_kdc();
 
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--test-threads=1",
-            "--nocapture",
-            "--exact",
-            "negotiate_end_to_end",
-        ])
-        .env(CHILD, "1")
-        .env("KRB5_CONFIG", &realm.krb5_conf)
-        .env("KRB5CCNAME", format!("FILE:{}", realm.dir.join("cc").display()))
-        .env("TRUENAS_GSSAPI_TEST_KT", &svc_keytab)
-        .env_remove("KRB5_KTNAME")
-        .status()
-        .unwrap();
-    assert!(status.success(), "child failed; kdc log:\n{}", realm.kdc_log());
+    let stale = realm.dir.join("stale.keytab");
+    let done = realm.run_child(
+        "negotiate_end_to_end",
+        CHILD,
+        &[
+            ("TRUENAS_GSSAPI_TEST_KT", svc_keytab.as_os_str()),
+            ("TRUENAS_GSSAPI_TEST_STALE_KT", stale.as_os_str()),
+        ],
+    );
+    assert!(done.exists(), "the child ran no test");
 }
 
 fn child() {
@@ -124,9 +122,118 @@ fn child() {
     });
 
     truenas_testkit::check!("initiators", || initiator_exchanges(&kt));
+    truenas_testkit::check!("steps_past_the_end", || steps_past_the_end(&kt));
+    truenas_testkit::check!("claimed_protection", || claimed_protection(&kt));
     truenas_testkit::check!("pac", || pac_of_the_ticket(&kt));
     truenas_testkit::check!("impersonation", || impersonation(&kt));
     truenas_testkit::check!("service_name", || service_name(&kt));
+    let stale = std::env::var("TRUENAS_GSSAPI_TEST_STALE_KT").unwrap();
+    truenas_testkit::check!("error_token", || error_token(&stale));
+}
+
+/// RFC 4121 §4.1.1.1, whose flags in the checksum of the initial token tell the acceptor what protection the
+/// initiator claims, and `InitiatorCred::claim_only_requested_protection`, under which it claims
+/// confidentiality and integrity only where the initiator asks for them.
+fn claimed_protection(keytab: &str) {
+    let cred = AcceptorCred::from_keytab(&format!("FILE:{keytab}"), None).expect("acquire acceptor cred");
+    let base = ContextFlags::MUTUAL | ContextFlags::REPLAY | ContextFlags::SEQUENCE;
+    let protection = ContextFlags::CONF | ContextFlags::INTEG;
+    for mech in [Oid::spnego(), Oid::krb5()] {
+        for asked in [base, base | ContextFlags::INTEG] {
+            let mut tickets = InitiatorCred::acquire().unwrap();
+            tickets.claim_only_requested_protection().unwrap();
+            let mut initiator = Initiator::new(service(), &mech)
+                .with_credential(tickets)
+                .with_flags(asked);
+            let mut acceptor = Acceptor::new(&cred);
+            exchange(&mut initiator, &mut acceptor).expect("exchange");
+            assert_eq!(acceptor.flags() & protection, asked & protection, "{mech}");
+            assert_eq!(initiator.flags() & protection, asked & protection, "{mech}");
+        }
+    }
+}
+
+/// RFC 2743 §2.2.1 and §2.2.2: each side takes the tokens of its exchange and no other. An empty token after
+/// the initiator's first step and a step of either side once its context is established are refused, and the
+/// contexts that the exchange established still verify and carry messages.
+fn steps_past_the_end(keytab: &str) {
+    let cred = AcceptorCred::from_keytab(&format!("FILE:{keytab}"), None).expect("acquire acceptor cred");
+    for mech in [Oid::spnego(), Oid::krb5()] {
+        let mut initiator = Initiator::new(service(), &mech);
+        let Step::Continue { token: first } = initiator.step(&[]).unwrap() else {
+            panic!("{mech}: an initiator that asked for mutual authentication completed in one leg");
+        };
+        let err = initiator.step(&[]).unwrap_err();
+        assert_eq!(
+            err.routine(),
+            Some(RoutineError::DEFECTIVE_TOKEN),
+            "{mech}: {err}"
+        );
+        let mut acceptor = Acceptor::new(&cred);
+        let mut token = first.clone();
+        while !token.is_empty() && !acceptor.is_established() {
+            let (Step::Continue { token: reply } | Step::Complete { token: reply }) =
+                acceptor.step(&token).expect("accept");
+            token = Vec::new();
+            if !reply.is_empty() && !initiator.is_established() {
+                let (Step::Continue { token: next } | Step::Complete { token: next }) =
+                    initiator.step(&reply).expect("initiate");
+                token = next;
+            }
+        }
+        assert!(initiator.is_established() && acceptor.is_established(), "{mech}");
+        for late in [&first[..], b"a token past the end of the exchange"] {
+            let err = initiator.step(late).unwrap_err();
+            assert_eq!(
+                err.routine(),
+                Some(RoutineError::DEFECTIVE_TOKEN),
+                "{mech}: {err}"
+            );
+            let err = acceptor.step(late).unwrap_err();
+            assert_eq!(
+                err.routine(),
+                Some(RoutineError::DEFECTIVE_TOKEN),
+                "{mech}: {err}"
+            );
+        }
+        assert!(initiator.is_established() && acceptor.is_established(), "{mech}");
+        let pac = acceptor.source_pac().unwrap().expect("the PAC of the ticket");
+        assert_eq!(
+            truenas_pac::Pac::decode(&pac).unwrap().client().unwrap().name,
+            "user"
+        );
+        let mut ours = initiator.into_context().unwrap();
+        let mut theirs = acceptor.into_context().unwrap();
+        let (sealed, _) = ours.wrap(true, MESSAGE).unwrap();
+        assert_eq!(theirs.unwrap(&sealed).unwrap().message, MESSAGE, "{mech}");
+        let (sealed, _) = theirs.wrap(true, MESSAGE).unwrap();
+        assert_eq!(ours.unwrap(&sealed).unwrap().message, MESSAGE, "{mech}");
+    }
+}
+
+/// RFC 4121 §4.1: an acceptor whose key table holds only an earlier key of its principal refuses the AP-REQ
+/// and owes the initiator a KRB-ERROR.
+fn error_token(stale: &str) {
+    const KRB5: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+    let cred = AcceptorCred::from_keytab(&format!("FILE:{stale}"), None).expect("acquire acceptor cred");
+    let name = Name::import(format!("HTTP@{STALE}"), &Oid::nt_hostbased_service()).unwrap();
+    let mut initiator = Initiator::new(name, &Oid::krb5());
+    let Step::Continue { token } = initiator.step(&[]).unwrap() else {
+        panic!("a Kerberos initiator that asked for mutual authentication completed in one leg");
+    };
+    let mut acceptor = Acceptor::new(&cred);
+    let error = acceptor.step(&token).unwrap_err();
+    let owed = error.token();
+    // RFC 2743 §3.1, the GSS-API framing around the mechanism's OID, then TOK_ID 03 00 and the KRB-ERROR's
+    // [APPLICATION 30].
+    assert_eq!(owed.first(), Some(&0x60), "{owed:02x?}");
+    let at = owed
+        .windows(KRB5.len())
+        .position(|window| window == KRB5)
+        .expect("the mechanism's OID")
+        + KRB5.len();
+    assert_eq!(owed[at..at + 3], [0x03, 0x00, 0x7e], "{owed:02x?}");
+    assert!(!acceptor.is_established());
 }
 
 /// [MS-SFU] 1.3.1 and 3.2.5.1.2, the service's ticket to itself in the user's name, which names the user and
@@ -208,9 +315,9 @@ fn exchange(initiator: &mut Initiator, acceptor: &mut Acceptor<'_>) -> truenas_g
     }
 }
 
-/// [MS-KILE] 3.1.5.11, an application names the SPN of its service. The host keeps the form it was given, in lower
-/// case, under the realm that krb5.conf's `domain_realm` maps it to or the referral realm, and the ticket that the
-/// initiator gets is for that principal.
+/// [MS-KILE] 3.1.5.11, an application names the SPN of its service. The host keeps the form it was given, in
+/// lower case, under the realm that krb5.conf's `domain_realm` maps it to or the referral realm, and the
+/// ticket that the initiator gets is for that principal.
 fn service_name(keytab: &str) {
     let name = Name::service("HTTP", &HOST.to_ascii_uppercase()).unwrap();
     assert_eq!(name.display().unwrap(), format!("HTTP/{HOST}@EXAMPLE.TEST"));
@@ -310,6 +417,8 @@ fn initiator_exchanges(keytab: &str) {
     assert_eq!(err.routine(), Some(RoutineError::BAD_BINDINGS), "{err}");
 }
 
+/// RFC 2743 §1.2.3, under which a token taken twice, one after a gap and one older than a token already taken
+/// are refused, and `Context::unwrap_in_place`, which burns a token that it refuses.
 fn replays(ours: &mut Context, theirs: &mut Context) {
     let first = ours.wrap(true, MESSAGE).unwrap().0;
     let second = ours.wrap(true, MESSAGE).unwrap().0;
@@ -317,8 +426,10 @@ fn replays(ours: &mut Context, theirs: &mut Context) {
     assert_eq!(theirs.unwrap(&first).unwrap().message, MESSAGE);
     let err = theirs.unwrap(&first).unwrap_err();
     assert_eq!(err.supplementary(), Supplementary::DUPLICATE_TOKEN, "{err}");
-    let err = theirs.unwrap_in_place(&mut first.clone()).unwrap_err();
+    let mut replayed = first.clone();
+    let err = theirs.unwrap_in_place(&mut replayed).unwrap_err();
     assert_eq!(err.supplementary(), Supplementary::DUPLICATE_TOKEN, "{err}");
+    assert_eq!(replayed, vec![0; first.len()], "a refused token kept its bytes");
     let err = theirs.unwrap(&third).unwrap_err();
     assert_eq!(err.supplementary(), Supplementary::GAP_TOKEN, "{err}");
     let err = theirs.unwrap(&second).unwrap_err();
@@ -446,6 +557,7 @@ fn messages_both_ways(exchange: &mut Exchange) {
     let opened = context.unwrap(&initiator.wrap(false, message)).unwrap();
     assert_eq!(opened.message, message);
     assert!(!opened.confidential);
+    unwrapped_token_stays(context, initiator);
 
     let err = context.unwrap(b"this is not a wrap token").unwrap_err();
     assert!(
@@ -502,6 +614,20 @@ fn messages_both_ways(exchange: &mut Exchange) {
     *damaged.last_mut().unwrap() ^= 1;
     let err = context.unwrap_in_place(&mut damaged).unwrap_err();
     assert_eq!(err.routine(), Some(RoutineError::BAD_SIG), "{err}");
+}
+
+/// RFC 4121 §4.2.4, whose checksum of a token without confidentiality covers its header with EC and RRC set
+/// to zero, and `Context::unwrap`, which leaves the token that it opens as it was.
+fn unwrapped_token_stays(context: &mut Context, initiator: &RawInitiator) {
+    let token = initiator.wrap(false, MESSAGE);
+    let held = token.clone();
+    let opened = context.unwrap(std::hint::black_box(&token)).unwrap();
+    assert_eq!(opened.message, MESSAGE);
+    assert_eq!(
+        std::hint::black_box(&token),
+        &held,
+        "the token changed as it was opened"
+    );
 }
 
 mod gss {
@@ -736,9 +862,9 @@ impl RawInitiator {
             value: std::ptr::null_mut(),
         };
         let mut minor = 0;
-        // SAFETY: the context is null on the first call and owned afterwards;
-        // the input borrows the caller's token and the output is released
-        // below after copying.
+        // SAFETY: the context is null on the first call and owned after it. The
+        // input borrows the caller's token for the call, and the output is
+        // released below once it is copied.
         let major = unsafe {
             gss::gss_init_sec_context(
                 &mut minor,

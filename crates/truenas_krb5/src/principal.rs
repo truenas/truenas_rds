@@ -30,6 +30,15 @@ impl Principal {
         raw.to_owned(&ctx)
     }
 
+    /// Parse `name` as an enterprise name of RFC 6806 §5, such as a user principal name. Its first `@` is
+    /// part of the one component, and the realm is what follows a second `@`, or the host's default realm
+    /// where there is none. The name type is `KRB5_NT_ENTERPRISE_PRINCIPAL`.
+    pub fn parse_enterprise(name: &str) -> Result<Principal> {
+        let ctx = Context::new()?;
+        let raw = RawPrincipal::parse_enterprise(&ctx, name)?;
+        raw.to_owned(&ctx)
+    }
+
     /// Render the principal back to its string form, with the library's
     /// quoting rules.
     pub fn unparse(&self) -> Result<String> {
@@ -52,11 +61,36 @@ pub(crate) struct RawPrincipal {
 
 impl RawPrincipal {
     pub(crate) fn parse(ctx: &Context, name: &str) -> Result<RawPrincipal> {
+        RawPrincipal::parse_with(ctx, name, 0)
+    }
+
+    pub(crate) fn parse_enterprise(ctx: &Context, name: &str) -> Result<RawPrincipal> {
+        RawPrincipal::parse_with(ctx, name, ffi::KRB5_PRINCIPAL_PARSE_ENTERPRISE)
+    }
+
+    pub(crate) fn parse_as(ctx: &Context, name: &str, enterprise: bool) -> Result<RawPrincipal> {
+        if enterprise {
+            RawPrincipal::parse_enterprise(ctx, name)
+        } else {
+            RawPrincipal::parse(ctx, name)
+        }
+    }
+
+    fn parse_with(ctx: &Context, name: &str, flags: std::os::raw::c_int) -> Result<RawPrincipal> {
         let cname = cstring(name, "principal")?;
         let mut raw: ffi::krb5_principal = std::ptr::null_mut();
         // SAFETY: the context and the out-parameter are valid and the name is
         // NUL-terminated, and a failure allocates nothing.
-        let code = unsafe { ffi::krb5_parse_name(ctx.raw(), cname.as_ptr(), &mut raw) };
+        let code = unsafe { ffi::krb5_parse_name_flags(ctx.raw(), cname.as_ptr(), flags, &mut raw) };
+        ctx.check(code)?;
+        Ok(RawPrincipal { raw, ctx: ctx.raw() })
+    }
+
+    pub(crate) fn of_cache(ctx: &Context, cache: ffi::krb5_ccache) -> Result<RawPrincipal> {
+        let mut raw: ffi::krb5_principal = std::ptr::null_mut();
+        // SAFETY: the cache is live on the context and `raw` is an out-parameter, and a failure allocates
+        // nothing.
+        let code = unsafe { ffi::krb5_cc_get_principal(ctx.raw(), cache, &mut raw) };
         ctx.check(code)?;
         Ok(RawPrincipal { raw, ctx: ctx.raw() })
     }
@@ -105,8 +139,8 @@ impl RawPrincipal {
 
 impl Drop for RawPrincipal {
     fn drop(&mut self) {
-        // SAFETY: `raw` came from `krb5_parse_name` on `ctx`, which the
-        // owning wrapper keeps alive for this value's whole life.
+        // SAFETY: `raw` is a principal that the library allocated on `ctx`,
+        // which the owning wrapper keeps alive for this value's whole life.
         unsafe { ffi::krb5_free_principal(self.ctx, self.raw) };
     }
 }

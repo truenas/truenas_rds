@@ -66,7 +66,7 @@ impl SidType {
 pub struct Name {
     /// The domain, which may be empty.
     pub domain: String,
-    /// The name within it.
+    /// The name within it, which is empty for a domain's own SID.
     pub name: String,
     /// What kind of thing it is.
     pub kind: SidType,

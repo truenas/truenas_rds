@@ -13,15 +13,23 @@ publish = false
 
 [features]
 # Loops of `truenas_rds_common` for the tests of the clients.
-event_loop = ["dep:truenas_rds_common", "dep:libc"]
+event_loop = ["dep:truenas_rds_common", "dep:libc", "dep:truenas_ros"]
 # What the live suites share, with certificates from the `openssl` crate.
 live = ["dep:openssl"]
+# Keys and certificates for the suites' TLS servers, from the `openssl` crate.
+tls = ["dep:openssl"]
 
 [dependencies]
 tempfile = "3"
 openssl = { version = "0.10", optional = true }
 truenas_rds_common = { path = "../truenas_rds_common", optional = true }
 libc = { version = "0.2", optional = true }
+
+# `held_loop` makes its connection with the types of `truenas_ros`'s client and gives back its id.
+[dependencies.truenas_ros]
+workspace = true
+features = ["net-client"]
+optional = true
 
 [lints]
 workspace = true

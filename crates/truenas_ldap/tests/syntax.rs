@@ -3,7 +3,7 @@
 //! RFC 4517 §3.3.
 
 use truenas_ldap::syntax::{
-    AttributeType, DirectoryString, DistinguishedName, GeneralizedTime, Ia5String, Integer, OctetString,
+    AttributeType, DirectoryString, DistinguishedName, GeneralizedTime, Ia5String, Integer, OctetString, Oid,
     Syntax,
 };
 use truenas_ldap::{Attribute, Entry, Error};
@@ -16,6 +16,7 @@ fn oids() {
     assert_eq!(GeneralizedTime::OID, "1.3.6.1.4.1.1466.115.121.1.24");
     assert_eq!(Ia5String::OID, "1.3.6.1.4.1.1466.115.121.1.26");
     assert_eq!(Integer::OID, "1.3.6.1.4.1.1466.115.121.1.27");
+    assert_eq!(Oid::OID, "1.3.6.1.4.1.1466.115.121.1.38");
     assert_eq!(OctetString::OID, "1.3.6.1.4.1.1466.115.121.1.40");
 }
 
@@ -122,17 +123,46 @@ fn generalized_time() {
     }
 }
 
-/// RFC 4517 §3.3.9 and RFC 4514.
+/// RFC 4517 §3.3.9 and RFC 4514, whose §3 lets a reader take a DN that a server sent with a backslash
+/// before a character that needs no escape.
 #[test]
 fn distinguished_name() {
     let dn = "UID=jsmith,DC=example,DC=net";
     assert_eq!(DistinguishedName::decode(dn.as_bytes()).unwrap(), dn);
     assert_eq!(DistinguishedName::decode(b"").unwrap(), "");
+    let escaped = r"CN=NAS1,OU=Lab\?,DC=ad,DC=test";
+    assert_eq!(DistinguishedName::decode(escaped.as_bytes()).unwrap(), escaped);
     assert!(matches!(
         DistinguishedName::decode(b"\xff=a"),
         Err(Error::Malformed(_))
     ));
     assert!(DistinguishedName::decode(b"not a dn").is_err());
+}
+
+/// RFC 4517 §3.3.26, with its examples, and the `oid` of RFC 4512 §1.4, which is a `descr` or a `numericoid`.
+#[test]
+fn oid() {
+    for oid in ["1.2.3.4", "cn", "0.0", "a-1"] {
+        assert_eq!(Oid::decode(oid.as_bytes()).unwrap(), oid);
+    }
+    for refused in [
+        &b""[..],
+        b"1",
+        b"1.",
+        b".1",
+        b"01.2",
+        b"1..2",
+        b"1.2a",
+        b"-cn",
+        b"c n",
+        b"c_n",
+        b"\xff",
+    ] {
+        assert!(
+            matches!(Oid::decode(refused), Err(Error::Malformed(_))),
+            "{refused:?}"
+        );
+    }
 }
 
 /// RFC 4517 §3.3.25.
@@ -197,5 +227,6 @@ fn nothing_panics() {
         let _ = Integer::decode(value);
         let _ = GeneralizedTime::decode(value);
         let _ = DistinguishedName::decode(value);
+        let _ = Oid::decode(value);
     }
 }

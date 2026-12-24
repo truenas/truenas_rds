@@ -10,7 +10,8 @@ use crate::ccache::Ccache;
 use crate::context::{Context, SecretCString, cstring};
 use crate::error::Error;
 use crate::ffi;
-use crate::principal::{Principal, RawPrincipal};
+use crate::init::{InitOptions, context, request_settings};
+use crate::principal::RawPrincipal;
 
 const CHANGEPW: &CStr = c"kadmin/changepw";
 
@@ -84,7 +85,7 @@ impl From<Error> for PasswordError {
 /// `kadmin/changepw`, which `password` gets here. The ticket is not stored.
 /// The KDC holds the new password to the principal's policy.
 pub fn change_password(principal: &str, password: &str, new_password: &str) -> Result<(), PasswordError> {
-    change_password_of(principal, password, new_password, None)
+    change_password_with(principal, password, new_password, &InitOptions::default())
 }
 
 /// [`change_password`] at the KDC `kdc`, as `host` or `host:port`, in place of the KDCs that `krb5.conf` and
@@ -96,20 +97,22 @@ pub fn change_password_at(
     new_password: &str,
     kdc: &str,
 ) -> Result<(), PasswordError> {
-    change_password_of(principal, password, new_password, Some(kdc))
+    change_password_with(principal, password, new_password, &at(kdc))
 }
 
-fn change_password_of(
+/// [`change_password`] with the settings of `options` that apply to the initial ticket for `kadmin/changepw`:
+/// the KDC to ask, as [`change_password_at`] names it, whether the principal is an enterprise name, and the
+/// armour. Its other settings do not apply.
+pub fn change_password_with(
     principal: &str,
     password: &str,
     new_password: &str,
-    kdc: Option<&str>,
+    options: &InitOptions,
 ) -> Result<(), PasswordError> {
-    change(principal, new_password, kdc, |ctx, client, creds, opt| {
+    change(principal, new_password, options, |ctx, client, creds, opt| {
         let cpassword = SecretCString::new(password, "password")?;
-        // SAFETY: every handle here was created on `ctx`. The password is
-        // NUL-terminated and only read. No prompter is installed, so a
-        // password that must change fails rather than prompting.
+        // SAFETY: every handle here was created on `ctx`, and the password is
+        // NUL-terminated and only read.
         let code = unsafe {
             ffi::krb5_get_init_creds_password(
                 ctx.raw(),
@@ -135,7 +138,7 @@ pub fn change_password_keytab(
     keytab: Option<&str>,
     new_password: &str,
 ) -> Result<(), PasswordError> {
-    change_password_keytab_of(principal, keytab, new_password, None)
+    change_password_keytab_of(principal, keytab, new_password, &InitOptions::default())
 }
 
 /// [`change_password_keytab`] at the KDC `kdc`, as [`change_password_at`] names it.
@@ -145,16 +148,23 @@ pub fn change_password_keytab_at(
     new_password: &str,
     kdc: &str,
 ) -> Result<(), PasswordError> {
-    change_password_keytab_of(principal, keytab, new_password, Some(kdc))
+    change_password_keytab_of(principal, keytab, new_password, &at(kdc))
+}
+
+fn at(kdc: &str) -> InitOptions {
+    InitOptions {
+        kdc: Some(kdc.to_owned()),
+        ..InitOptions::default()
+    }
 }
 
 fn change_password_keytab_of(
     principal: &str,
     keytab: Option<&str>,
     new_password: &str,
-    kdc: Option<&str>,
+    options: &InitOptions,
 ) -> Result<(), PasswordError> {
-    change(principal, new_password, kdc, |ctx, client, creds, opt| {
+    change(principal, new_password, options, |ctx, client, creds, opt| {
         let mut kt: ffi::krb5_keytab = std::ptr::null_mut();
         let code = match keytab {
             Some(name) => {
@@ -212,7 +222,7 @@ impl Ccache {
 fn change(
     principal: &str,
     new_password: &str,
-    kdc: Option<&str>,
+    options: &InitOptions,
     acquire: impl FnOnce(
         &Context,
         &RawPrincipal,
@@ -220,11 +230,8 @@ fn change(
         *mut ffi::krb5_get_init_creds_opt,
     ) -> Result<(), Error>,
 ) -> Result<(), PasswordError> {
-    let ctx = match kdc {
-        None => Context::new()?,
-        Some(kdc) => Context::with_kdc(&Principal::parse(principal)?.realm, kdc)?,
-    };
-    let client = RawPrincipal::parse(&ctx, principal)?;
+    let ctx = context(principal, options)?;
+    let client = RawPrincipal::parse_as(&ctx, principal, options.enterprise)?;
     let new = SecretCString::new(new_password, "password")?;
 
     let mut opt: *mut ffi::krb5_get_init_creds_opt = std::ptr::null_mut();
@@ -241,7 +248,8 @@ fn change(
     // SAFETY: all-zero is a valid `krb5_creds` of null pointers and zero
     // lengths.
     let mut creds: ffi::krb5_creds = unsafe { std::mem::zeroed() };
-    let acquired = acquire(&ctx, &client, &mut creds, opt);
+    let acquired =
+        request_settings(&ctx, opt, options).and_then(|()| acquire(&ctx, &client, &mut creds, opt));
     // SAFETY: allocated above and freed once.
     unsafe { ffi::krb5_get_init_creds_opt_free(ctx.raw(), opt) };
     acquired.map_err(PasswordError::from).and_then(|()| {

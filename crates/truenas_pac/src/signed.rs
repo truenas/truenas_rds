@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 use crate::error::{Error, Result};
-use crate::{Buffer, CLIENT_INFO, buffers, client};
+use crate::{Buffer, CLIENT_INFO, FILETIME_OF_1970, buffers, client};
 
 const SERVER_SIGNATURE: u32 = 0x6;
 const KDC_SIGNATURE: u32 = 0x7;
-const FILETIME_OF_1970: u64 = 116_444_736_000_000_000;
 
 /// The type of a server signature, [MS-PAC] 2.8: a keyed checksum and the enctype of the key that it is
 /// made under. The types of RFC 8009 and RFC 6803 are the ones a KDC makes under keys of those RFCs'
@@ -88,6 +87,8 @@ impl SignatureType {
 pub struct Signed {
     kind: SignatureType,
     signature: Vec<u8>,
+    kdc_kind: u32,
+    kdc_signature: Vec<u8>,
     covered: Vec<u8>,
 }
 
@@ -100,8 +101,9 @@ impl Signed {
     /// The buffers are laid out as [`Pac::decode`](crate::Pac::decode) requires, and no two of them overlap.
     /// There is one server signature, one KDC signature and one client information. The server signature is
     /// of a [`SignatureType`] and of that type's length. The KDC signature is made under the KDC's own key,
-    /// of whatever type that key takes, so only its `SignatureType` must be there. The client information
-    /// names `client`, and its `ClientId` is `auth_time` as a `FILETIME` ([MS-DTYP] 2.3.3).
+    /// of whatever type that key takes. Where that type is a `SignatureType`, the signature is of the type's
+    /// length, and an RODC's two-byte identifier may follow it. The client information names `client`, and
+    /// its `ClientId` is `auth_time` as a `FILETIME` ([MS-DTYP] 2.3.3).
     ///
     /// The covered bytes are the PAC with every byte after the `SignatureType` of both signatures zeroed.
     pub fn check(bytes: &[u8], client: &str, auth_time: u32) -> Result<Signed> {
@@ -133,9 +135,7 @@ impl Signed {
             "a second client information",
         )?;
         let (kind, signature) = signature_of(bytes, server)?;
-        if kdc.size < 4 {
-            return Err(Error::new("a signature shorter than its type", kdc.start));
-        }
+        let (kdc_kind, kdc_signature) = kdc_signature_of(bytes, kdc)?;
         let named = client::decode(info.span(bytes), info.start)?;
         if named.name != client {
             return Err(Error::new(
@@ -156,6 +156,8 @@ impl Signed {
         Ok(Signed {
             kind,
             signature: signature.to_vec(),
+            kdc_kind,
+            kdc_signature: kdc_signature.to_vec(),
             covered,
         })
     }
@@ -168,6 +170,18 @@ impl Signed {
     /// The server signature.
     pub fn signature(&self) -> &[u8] {
         &self.signature
+    }
+
+    /// The type of the KDC signature, as the PAC gives it.
+    pub fn kdc_signature_type(&self) -> u32 {
+        self.kdc_kind
+    }
+
+    /// The KDC signature, which a DC checks for a server ([MS-APDS] 3.2.5.5). Where its type is a
+    /// [`SignatureType`] it is of that type's length, without an RODC's identifier. Otherwise it is the rest
+    /// of its buffer.
+    pub fn kdc_signature(&self) -> &[u8] {
+        &self.kdc_signature
     }
 
     /// The bytes that the server signature is a keyed checksum of, under key usage 17,
@@ -205,4 +219,23 @@ fn signature_of<'a>(bytes: &'a [u8], buffer: &Buffer) -> Result<(SignatureType, 
         ));
     }
     Ok((kind, &span[4..4 + kind.size()]))
+}
+
+fn kdc_signature_of<'a>(bytes: &'a [u8], buffer: &Buffer) -> Result<(u32, &'a [u8])> {
+    let span = buffer.span(bytes);
+    let word = span
+        .get(..4)
+        .ok_or_else(|| Error::new("a signature shorter than its type", buffer.start))?;
+    let kind = u32::from_le_bytes(word.try_into().expect("four bytes"));
+    let rest = &span[4..];
+    match SignatureType::of(kind) {
+        Some(named) if rest.len() == named.size() || rest.len() == named.size() + 2 => {
+            Ok((kind, &rest[..named.size()]))
+        }
+        Some(_) => Err(Error::new(
+            "a KDC signature whose length is not its type's",
+            buffer.start,
+        )),
+        None => Ok((kind, rest)),
+    }
 }

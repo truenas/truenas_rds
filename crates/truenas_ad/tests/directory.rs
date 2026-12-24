@@ -6,10 +6,13 @@
 use std::str::FromStr;
 use std::time::{Duration, UNIX_EPOCH};
 
+use std::borrow::Cow;
 use truenas_ad::{
-    Account, Error, ForestMember, Group, Sid, Trust, control, escape, forest_domains, token_groups,
+    Account, DIRSYNC, DirSync, Error, ForestMember, Group, NOTIFICATION, Sid, Trust, control, current_time,
+    dirsync, dirsync_flags, dns_name, escape, forest_domains, notification, token_groups,
 };
-use truenas_ldap::{Attribute, Entry};
+
+use truenas_ldap::{Attribute, Control, Entry};
 
 /// [MS-DTYP] 2.3.3.
 const NEW_YEAR_2026: u64 = 1_767_225_600;
@@ -476,4 +479,137 @@ fn token_groups_from_an_entry() {
         token_groups(&without),
         Err(Error::Missing("tokenGroups"))
     ));
+}
+
+/// [MS-ADTS] 3.1.1.3.4.1.3 and X.690 §8.3: the DirSyncRequestValue, its flags a 32-bit signed INTEGER.
+#[test]
+fn the_dirsync_request() {
+    let first = dirsync(
+        dirsync_flags::OBJECT_SECURITY | dirsync_flags::INCREMENTAL_VALUES,
+        0x10_0000,
+        b"",
+    );
+    assert_eq!((first.oid.as_ref(), first.critical), (DIRSYNC, true));
+    #[rustfmt::skip]
+    let want: &[u8] = &[
+        // A SEQUENCE of 13 bytes: Flags 0x80000001, MaxBytes 0x100000 and an empty Cookie.
+        0x30, 0x0d, 0x02, 0x04, 0x80, 0x00, 0x00, 0x01, 0x02, 0x03, 0x10, 0x00, 0x00, 0x04, 0x00,
+    ];
+    assert_eq!(first.value.as_deref(), Some(want));
+    let next = dirsync(dirsync_flags::ANCESTORS_FIRST_ORDER, 0, b"ck");
+    #[rustfmt::skip]
+    let want: &[u8] = &[
+        // Flags 0x800, MaxBytes 0 and the Cookie `ck`.
+        0x30, 0x0b, 0x02, 0x02, 0x08, 0x00, 0x02, 0x01, 0x00, 0x04, 0x02, b'c', b'k',
+    ];
+    assert_eq!(next.value.as_deref(), Some(want));
+}
+
+/// [MS-ADTS] 3.1.1.3.4.1.3: the DirSyncResponseValue among a done's controls.
+#[test]
+fn the_dirsync_response() {
+    let control = |value: &[u8]| Control {
+        oid: Cow::Borrowed(DIRSYNC),
+        critical: false,
+        value: Some(Cow::Owned(value.to_vec())),
+    };
+    // MoreResults 1, the unused 0 and CookieServer `abc`.
+    let more = [
+        0x30, 0x0b, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x04, 0x03, b'a', b'b', b'c',
+    ];
+    assert_eq!(
+        DirSync::from_controls(&[control(&more)]).unwrap(),
+        DirSync {
+            more: true,
+            cookie: b"abc".to_vec(),
+        }
+    );
+    let last = [0x30, 0x08, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x04, 0x00];
+    assert_eq!(
+        DirSync::from_controls(&[control(&last)]).unwrap(),
+        DirSync {
+            more: false,
+            cookie: Vec::new(),
+        }
+    );
+    assert!(matches!(DirSync::from_controls(&[]), Err(Error::Missing(_))));
+    let longer = [
+        0x30, 0x0a, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x04, 0x00, 0x05, 0x00,
+    ];
+    assert!(matches!(
+        DirSync::from_controls(&[control(&longer)]),
+        Err(Error::Malformed(_))
+    ));
+}
+
+/// [MS-ADTS] 3.1.1.3.4.1.9: the change notification control is critical and carries no value.
+#[test]
+fn the_notification_control() {
+    let control = notification();
+    assert_eq!(
+        (control.oid.as_ref(), control.critical, control.value),
+        (NOTIFICATION, true, None)
+    );
+}
+
+/// [MS-ADTS] 3.1.1.3.2.2 and RFC 4517 §3.3.13: a DC's `currentTime` is a Generalized Time in UTC.
+#[test]
+fn the_current_time_of_a_dc() {
+    for (text, seconds) in [
+        ("19700101000000.0Z", 0),
+        ("20000101000000.0Z", 946_684_800),
+        ("20240229120000.0Z", 1_709_208_000),
+        ("20380119031407Z", 2_147_483_647),
+        ("20380119031407,5Z", 2_147_483_647),
+        ("20161231235960.0Z", 1_483_228_800),
+        ("20170101000000.0Z", 1_483_228_800),
+    ] {
+        assert_eq!(current_time(text).unwrap(), seconds, "{text}");
+    }
+    for bad in [
+        "20000101000000.0",
+        "20000101000000.0+0100",
+        "20000101000000-",
+        "200001010000000",
+        "20001301000000.0Z",
+        "20230229000000.0Z",
+        "20000431000000.0Z",
+        "2000010100000Z",
+        "20000101240000.0Z",
+        "20000101006000.0Z",
+        "20161231235961.0Z",
+        "20000101000000.Z",
+        "2000010100000x.0Z",
+    ] {
+        assert!(matches!(current_time(bad), Err(Error::Malformed(_))), "{bad}");
+    }
+}
+
+/// [MS-ADTS] 3.1.1.1.5: a domain's naming context is its DNS name's labels, each as `DC=`.
+#[test]
+fn the_dns_name_of_a_naming_context() {
+    assert_eq!(dns_name("DC=ad,DC=example").as_deref(), Some("ad.example"));
+    assert_eq!(
+        dns_name("dc=Child,dc=AD,dc=Example").as_deref(),
+        Some("child.ad.example")
+    );
+    for not_a_domain in [
+        "",
+        "OU=x,DC=example",
+        "DC=a+DC=b,DC=example",
+        "DC=,DC=example",
+        "DC=#0400",
+    ] {
+        assert_eq!(dns_name(not_a_domain), None, "{not_a_domain:?}");
+    }
+}
+
+/// RFC 4514 §3, which lets a reader take forms other than the ones it writes: a naming context in which a
+/// server escaped a character that needs no escape names the domain of its labels.
+#[test]
+fn a_naming_context_as_a_server_escapes_it() {
+    assert_eq!(
+        dns_name("DC=ad\\-east,DC=example").as_deref(),
+        Some("ad-east.example")
+    );
 }

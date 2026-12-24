@@ -449,12 +449,21 @@ impl<'a> Reply<'a> {
         Ok(Some((wire_sid(sid)?, SidType::from_code(kind))))
     }
 
-    /// The domain and name of a SID, and what kind of thing it names.
+    /// The domain and name of a SID, and what kind of thing it names. The name must be present, except that
+    /// of a domain's own SID, which winbindd gives as empty.
     pub fn lookup(&self) -> Result<Name> {
+        let kind = SidType::from_code(get_u32(self.fixed, RSP_DATA + 2 * FSTRING));
+        let name = fstring(self.fixed, RSP_DATA + FSTRING);
+        let name = match kind {
+            SidType::Domain => std::str::from_utf8(name)
+                .map_err(|_| Error::Malformed("name"))?
+                .to_owned(),
+            _ => identity(name, "name")?,
+        };
         Ok(Name {
             domain: descriptive(fstring(self.fixed, RSP_DATA)),
-            name: identity(fstring(self.fixed, RSP_DATA + FSTRING), "name")?,
-            kind: SidType::from_code(get_u32(self.fixed, RSP_DATA + 2 * FSTRING)),
+            name,
+            kind,
         })
     }
 

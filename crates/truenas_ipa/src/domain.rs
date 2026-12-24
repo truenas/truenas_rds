@@ -207,8 +207,7 @@ impl Domain {
     }
 }
 
-/// The change that makes the domain derive the NT hash of an SMB service from its RC4 key, as
-/// `ipa-client-samba` does after making the keys.
+/// The change that makes the domain derive the NT hash of an SMB service from its RC4 key.
 pub fn nt_hash_regeneration() -> Vec<Modification> {
     vec![Modification::Add(attribute("ipaNTHash", &[MAGIC_REGEN]))]
 }

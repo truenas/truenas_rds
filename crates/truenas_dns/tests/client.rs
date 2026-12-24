@@ -7,18 +7,21 @@
 
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
-use truenas_testkit::event_loop::{Answer, new_loop_configured, wait};
+use truenas_testkit::dns_name;
+use truenas_testkit::event_loop::{
+    Answer, free_on_second_ask, freed, held_loop, new_loop_configured, turn_until, wait,
+};
 
 use truenas_dns::client::{Loop, Resolver};
 use truenas_dns::message::{RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
-use truenas_dns::{Data, Dnssec, Error, Failure, Target};
+use truenas_dns::{Data, Dnssec, Error, Failure, Step, Target, Walk};
 use truenas_ros::net::ClientConfig;
 
 const NAME: &str = "_ldap._tcp.dc._msdcs.example.test";
@@ -35,6 +38,7 @@ const TC: u16 = 0x0200;
 const AD: u16 = 0x0020;
 
 /// RFC 1035 §4.1.1.
+const FORMERR: u8 = 1;
 const SERVFAIL: u8 = 2;
 const REFUSED: u8 = 5;
 
@@ -97,17 +101,6 @@ fn wait_all<T: 'static>(
     outcomes.take()
 }
 
-/// RFC 1035 §3.1.
-fn encoded(name: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for label in name.split('.').filter(|label| !label.is_empty()) {
-        bytes.push(label.len() as u8);
-        bytes.extend_from_slice(label.as_bytes());
-    }
-    bytes.push(0);
-    bytes
-}
-
 /// RFC 1035 §4.1.2.
 fn question(query: &[u8]) -> (String, u16) {
     let mut at = HEADER_LEN;
@@ -138,7 +131,9 @@ fn reply(query: &[u8], flags: u16, records: &[Vec<u8>], answers: u16) -> Vec<u8>
     for count in [1, answers, 0, additional] {
         bytes.extend_from_slice(&count.to_be_bytes());
     }
-    bytes.extend_from_slice(&query[HEADER_LEN..query.len() - OPT_LEN]);
+    let opt = u16::from_be_bytes([query[10], query[11]]) > 0;
+    let end = if opt { query.len() - OPT_LEN } else { query.len() };
+    bytes.extend_from_slice(&query[HEADER_LEN..end]);
     for record in records {
         bytes.extend_from_slice(record);
     }
@@ -156,12 +151,12 @@ fn srv(priority: u16, weight: u16, target: &str) -> Vec<u8> {
     let mut data = priority.to_be_bytes().to_vec();
     data.extend_from_slice(&weight.to_be_bytes());
     data.extend_from_slice(&PORT.to_be_bytes());
-    data.extend_from_slice(&encoded(target));
+    data.extend_from_slice(&dns_name(target));
     answer(SRV_IN, &data)
 }
 
 fn a(name: &str, ip: Ipv4Addr) -> Vec<u8> {
-    let mut bytes = encoded(name);
+    let mut bytes = dns_name(name);
     bytes.extend_from_slice(&A_IN);
     bytes.extend_from_slice(&TTL);
     bytes.extend_from_slice(&4_u16.to_be_bytes());
@@ -570,14 +565,12 @@ fn an_idle_connection_closes() {
     });
     assert_eq!(targets(&found.unwrap()), [(DC1, 0), (DC2, 5)]);
     let answered = Instant::now();
-    let deadline = answered + IDLE + PROMPTLY;
-    let at = loop {
-        if let Ok(at) = close.try_recv() {
-            break at;
-        }
-        assert!(Instant::now() < deadline, "the connection stayed open");
-        lp.turn(Some(Duration::from_millis(50))).unwrap();
-    };
+    let mut closed = None;
+    turn_until(&mut lp, IDLE + PROMPTLY, || {
+        closed = close.try_recv().ok();
+        closed.is_some()
+    });
+    let at = closed.unwrap();
     assert!(at.duration_since(answered) < IDLE + PROMPTLY);
 }
 
@@ -600,17 +593,16 @@ fn a_connect_that_completes_after_the_end_is_closed() {
     drop(listener.accept().unwrap());
     drop(filler);
     listener.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + LIMIT;
-    let mut late = loop {
-        lp.turn(Some(Duration::from_millis(20))).unwrap();
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "the connect never completed");
-            }
-            Err(err) => panic!("{err}"),
+    let mut accepted = None;
+    turn_until(&mut lp, LIMIT, || match listener.accept() {
+        Ok((stream, _)) => {
+            accepted = Some(stream);
+            true
         }
-    };
+        Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+        Err(err) => panic!("{err}"),
+    });
+    let mut late = accepted.unwrap();
     late.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let closing = Instant::now() + IDLE / 2;
     let mut buffer = [0; UDP_LIMIT];
@@ -650,6 +642,21 @@ fn a_fallback_waits_for_a_connection() {
     for targets_found in found {
         assert_eq!(targets(&targets_found.unwrap()), [(DC1, 0), (DC2, 5)]);
     }
+}
+
+/// The module doc of `client`: a fallback whose connect finds every connection of the loop in use asks the
+/// loop's evictor for one each time, so the connection that the evictor lets go at a later ask makes way for
+/// it.
+#[test]
+fn a_fallback_has_the_loop_make_room() {
+    let Some((mut lp, held, _holder)) = held_loop() else {
+        return;
+    };
+    free_on_second_ask(&mut lp, move |lp| lp.close_now(held));
+    let resolver = Resolver::new(vec![truncating(LOOPBACKS[0], write_dcs)]);
+    let found = wait(&mut lp, |lp, done| resolver.srv(lp, NAME, done));
+    assert_eq!(targets(&found.unwrap()), [(DC1, 0), (DC2, 5)]);
+    assert!(freed(&lp));
 }
 
 #[test]
@@ -767,6 +774,39 @@ fn the_hosts_file_comes_first() {
     resolver.set_hosts(Some(dir.join("absent")));
     let found = wait(&mut lp, |lp, done| resolver.resolve_name(lp, "nas", done));
     assert!(matches!(found, Err(Error::NoNameservers { .. })), "{found:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `Resolver::resolve_name`, which reads the hosts file again whenever its time of change, its size or its
+/// inode changes.
+#[test]
+fn a_hosts_file_changed_within_its_time_of_change_is_read_again() {
+    let Some(mut lp) = new_loop_configured(config(false)) else {
+        return;
+    };
+    let dir = scratch("hosts-stamp");
+    let path = dir.join("hosts");
+    let mut resolver = Resolver::new(Vec::new());
+    resolver.set_hosts(Some(path.clone()));
+    let found = |lp: &mut Loop| {
+        let found = wait(lp, |lp, done| resolver.resolve_name(lp, "nas", done));
+        found.unwrap().addresses
+    };
+    std::fs::write(&path, "192.0.2.7 nas\n").unwrap();
+    assert_eq!(found(&mut lp), ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut rewritten = std::fs::File::create(&path).unwrap();
+    rewritten.write_all(b"2001:db8::8 nas\n").unwrap();
+    rewritten.set_modified(modified).unwrap();
+    drop(rewritten);
+    assert_eq!(found(&mut lp), ["2001:db8::8".parse::<IpAddr>().unwrap()]);
+    let other = dir.join("hosts.new");
+    std::fs::write(&other, "2001:db8::9 nas\n").unwrap();
+    let replacement = std::fs::File::options().write(true).open(&other).unwrap();
+    replacement.set_modified(modified).unwrap();
+    drop(replacement);
+    std::fs::rename(&other, &path).unwrap();
+    assert_eq!(found(&mut lp), ["2001:db8::9".parse::<IpAddr>().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -970,24 +1010,123 @@ fn a_nameserver_without_edns_answers_a_plain_query() {
     assert_eq!(seen[0].0, seen[1].0);
 }
 
-/// resolv.conf(5).
+/// RFC 6891 §7, under which a nameserver without EDNS answers a query that carries the OPT record with
+/// FORMERR, §6.2.2, under which it is asked again without the record, and RFC 7766 §6.2.1, under which that
+/// query goes on the connection that the first went on.
+#[test]
+fn a_formerr_over_tcp_is_asked_again_on_the_same_connection() {
+    for match_replies in [false, true] {
+        let Some(mut lp) = new_loop_configured(config(match_replies)) else {
+            return;
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        let server = truncating_with(LOOPBACKS[0], move |mut stream| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            while let Some(query) = read_message(&mut stream) {
+                let edns = u16::from_be_bytes([query[10], query[11]]) > 0;
+                log.lock().unwrap().push(edns);
+                let answer = if edns {
+                    reply(&query, flags(FORMERR, false), &[], 0)
+                } else {
+                    numbered(&query)
+                };
+                let _ = stream.write_all(&framed(&answer));
+            }
+        });
+        let mut resolver = Resolver::new(vec![server]);
+        resolver.set_stagger(Duration::from_secs(60));
+        let answer = wait(&mut lp, |lp, done| {
+            resolver.resolve(lp, "h5.example.test", TYPE_A, done)
+        });
+        let answer = answer.unwrap_or_else(|err| panic!("match_replies {match_replies}: {err}"));
+        assert!(matches!(answer.records[0].data, Data::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 5)));
+        assert_eq!(answer.nameserver, server, "match_replies {match_replies}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [true, false],
+            "match_replies {match_replies}"
+        );
+        assert_eq!(
+            connections.load(Ordering::Relaxed),
+            1,
+            "match_replies {match_replies}"
+        );
+    }
+}
+
+/// resolv.conf(5) and RFC 4007 §11.
 #[test]
 fn a_resolver_from_resolv_conf_takes_its_options() {
     let dir = scratch("resolv");
     let path = dir.join("resolv.conf");
     std::fs::write(
         &path,
-        "nameserver 192.0.2.53\noptions rotate timeout:3 attempts:2\n",
+        "nameserver 192.0.2.53\nnameserver fe80::53%2\noptions rotate timeout:3 attempts:2\n",
     )
     .unwrap();
     let resolver = Resolver::from_resolv_conf(&path).unwrap();
+    let scoped = SocketAddrV6::new("fe80::53".parse().unwrap(), 53, 0, 2);
     assert_eq!(
         resolver.servers(),
-        ["192.0.2.53:53".parse::<SocketAddr>().unwrap()]
+        ["192.0.2.53:53".parse::<SocketAddr>().unwrap(), scoped.into()]
     );
     assert_eq!(resolver.config().stagger, Duration::from_secs(3));
     assert_eq!(resolver.config().attempts, Some(2));
     assert!(resolver.rotates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// resolv.conf(5) on `timeout` and `attempts`, with the rounds of RFC 1123 §6.1.3.3.
+#[test]
+fn a_resolver_from_resolv_conf_waits_out_its_rounds() {
+    let dir = scratch("rounds");
+    let path = dir.join("resolv.conf");
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        Resolver::from_resolv_conf(&path).unwrap().config().clone()
+    };
+    let seconds = Duration::from_secs;
+    let two = read("nameserver 192.0.2.53\nnameserver 192.0.2.54\noptions timeout:10\n");
+    assert_eq!(two.timeout, seconds(60));
+    let begun = Instant::now();
+    let mut walk = Walk::new(1, "host.example.test", TYPE_A, &two, begun).unwrap();
+    let mut asked = Vec::new();
+    let mut at = begun;
+    loop {
+        let (steps, wake) = walk.poll(at);
+        if let [Step::Done(outcome)] = &steps[..] {
+            assert!(matches!(outcome, Err(Error::Timeout { .. })), "{outcome:?}");
+            break;
+        }
+        for step in steps {
+            match step {
+                Step::Udp(server) => asked.push((at - begun, server)),
+                other => panic!("{other:?}"),
+            }
+        }
+        at = wake.unwrap();
+    }
+    assert_eq!(
+        asked,
+        [
+            (seconds(0), 0),
+            (seconds(10), 1),
+            (seconds(20), 0),
+            (seconds(40), 1)
+        ]
+    );
+    assert_eq!(at - begun, seconds(60));
+    let three = "nameserver 192.0.2.53\nnameserver 192.0.2.54\nnameserver 192.0.2.55\n";
+    assert_eq!(read(&format!("{three}options attempts:3\n")).timeout, seconds(21));
+    let twice = "nameserver 192.0.2.53\nnameserver 192.0.2.53\n";
+    assert_eq!(read(&format!("{twice}options timeout:5\n")).timeout, seconds(15));
+    assert_eq!(
+        read("nameserver 192.0.2.53\noptions timeout:2 attempts:1\n").timeout,
+        seconds(10)
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

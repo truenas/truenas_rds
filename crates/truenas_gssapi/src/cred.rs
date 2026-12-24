@@ -127,10 +127,33 @@ impl InitiatorCred {
             elements: descs.as_mut_ptr(),
         };
         let mut minor: ffi::OM_uint32 = 0;
-        // SAFETY: a live credential this value owns and changes alone, and
-        // a set whose descriptors borrow `mechs` and `descs` for this call;
-        // the library copies what it keeps.
+        // SAFETY: this value alone owns and changes the live credential, and the
+        // set borrows `mechs` and `descs` only for the call, since the library
+        // copies what it keeps.
         let major = unsafe { ffi::gss_set_neg_mechs(&mut minor, self.raw, &mut set) };
+        check(major, minor, None)?;
+        Ok(())
+    }
+
+    /// Claim confidentiality and integrity in the initial token of a Kerberos context under this credential
+    /// only where the initiator asks for them, through the library's `GSS_KRB5_CRED_NO_CI_FLAGS_X`. The
+    /// library otherwise claims both in every initial token, and the acceptor reports what the token claims.
+    pub fn claim_only_requested_protection(&mut self) -> Result<()> {
+        let mut empty = ffi::gss_buffer_desc {
+            length: 0,
+            value: std::ptr::null_mut(),
+        };
+        let mut minor: ffi::OM_uint32 = 0;
+        // SAFETY: a live credential that this value owns and changes alone, the library's own descriptor of
+        // the option, and an empty buffer that the option does not read.
+        let major = unsafe {
+            ffi::gss_set_cred_option(
+                &mut minor,
+                &mut self.raw,
+                ffi::GSS_KRB5_CRED_NO_CI_FLAGS_X,
+                &mut empty,
+            )
+        };
         check(major, minor, None)?;
         Ok(())
     }

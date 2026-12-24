@@ -49,9 +49,9 @@ impl Name {
     /// a PAC among them, as its bytes claim them.
     pub fn import(name: impl AsRef<[u8]>, name_type: &Oid) -> Result<Name> {
         if *name_type == Oid::nt_export_name() && name.as_ref().starts_with(&[0x04, 0x02]) {
-            return Err(Error::synthetic(
-                (RoutineError::BAD_NAME as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "an exported name in the composite form".to_owned(),
+            return Err(Error::refused(
+                RoutineError::BAD_NAME,
+                "an exported name in the composite form",
             ));
         }
         let mut buffer = borrowed(name.as_ref());
@@ -68,19 +68,30 @@ impl Name {
     /// The Kerberos principal `service/host@realm` of `service` on `host`, imported as
     /// [`Oid::nt_krb5_principal`]. The host is used as given, in lower case, and is never canonicalized
     /// through DNS as a host-based name may be, because [MS-KILE] 3.1.5.11 has an application name the SPN
-    /// of its service. The realm is the one that krb5.conf's `domain_realm` maps the host to, or the
-    /// referral realm where none does, as for a host-based name. A service or host that is empty or holds
-    /// `/`, `@`, `\` or NUL is refused with the routine error `BAD_NAME`.
+    /// of its service. A host of one label, which holds no `.` and no `:`, is qualified as the library
+    /// qualifies a host-based name that it does not canonicalize. Its domain is krb5.conf's
+    /// `qualify_shortname`, or the first search domain of the system's resolver where that is not set, and an
+    /// empty `qualify_shortname` leaves the host as it is. The realm is the one that krb5.conf's
+    /// `domain_realm` maps the host to, or the referral realm where none does, as for a host-based name. A
+    /// service or host that is empty or holds `/`, `@`, `\` or NUL is refused with the routine error
+    /// `BAD_NAME`.
     pub fn service(service: &str, host: &str) -> Result<Name> {
         let plain = |part: &str| !part.is_empty() && !part.contains(['/', '@', '\\', '\0']);
+        let refused = || {
+            Err(Error::refused(
+                RoutineError::BAD_NAME,
+                "a service or host that a principal cannot hold",
+            ))
+        };
         if !plain(service) || !plain(host) {
-            return Err(Error::synthetic(
-                (RoutineError::BAD_NAME as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "a service or host that a principal cannot hold".to_owned(),
-            ));
+            return refused();
         }
-        let host = host.to_ascii_lowercase();
-        let realm = crate::pac::Krb5::new()?.host_realm(&host)?;
+        let krb5 = crate::pac::Krb5::new()?;
+        let host = krb5.qualified(&host.to_ascii_lowercase())?;
+        if !plain(&host) {
+            return refused();
+        }
+        let realm = krb5.host_realm(&host)?;
         Name::import(format!("{service}/{host}@{realm}"), &Oid::nt_krb5_principal())
     }
 
@@ -195,12 +206,8 @@ impl Name {
             )
         };
         check(major, minor, mech)?;
-        String::from_utf8(out.to_vec()).map_err(|_| {
-            Error::synthetic(
-                (RoutineError::FAILURE as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "a local name that is not UTF-8".to_owned(),
-            )
-        })
+        String::from_utf8(out.to_vec())
+            .map_err(|_| Error::refused(RoutineError::FAILURE, "a local name that is not UTF-8"))
     }
 
     /// Whether two names refer to the same entity, as far as the library

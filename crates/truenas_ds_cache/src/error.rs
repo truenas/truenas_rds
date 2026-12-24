@@ -49,27 +49,17 @@ pub enum Error {
     },
     /// A directory holds an entry that the cache cannot map as the domain's daemon would.
     Mapping {
-        /// The domain.
+        /// The DNS name of the domain whose directory holds the entry.
         domain: String,
         /// The entry's name or DN.
         entry: String,
         /// What cannot be mapped.
         reason: String,
     },
-    /// Two entries of a domain hold one name, uid, gid, SID or UUID, so the cache cannot map both. An
-    /// account deleted and made again under its name before the next check for removals gives this.
-    Shared {
-        /// The domain.
-        domain: String,
-        /// The second entry's name or DN.
-        entry: String,
-        /// What it shares, and with which entry.
-        reason: String,
-    },
     /// After a build, the domain's daemon answered for an entry other than the cache does. The build
     /// was not kept.
     Verify {
-        /// The domain.
+        /// The DNS name of the domain whose daemon answered.
         domain: String,
         /// The entry's name.
         name: String,
@@ -85,6 +75,9 @@ pub enum Error {
     Busy(&'static str),
     /// Another build of the cache at the path is under way.
     Building(PathBuf),
+    /// A build of another version of this crate has rewritten the cache at the path since it was opened. The
+    /// cache must be opened again.
+    Stale(PathBuf),
     /// The file that a build holds locked could not be opened or locked.
     Lock(std::io::Error),
 }
@@ -136,11 +129,6 @@ impl fmt::Display for Error {
                 domain,
                 entry,
                 reason,
-            }
-            | Error::Shared {
-                domain,
-                entry,
-                reason,
             } => write!(f, "{domain}: {entry}: {reason}"),
             Error::Referred(uri) => write!(f, "a read met a continuation reference to {uri}"),
             Error::Verify {
@@ -156,6 +144,11 @@ impl fmt::Display for Error {
             Error::Building(path) => {
                 write!(f, "another build of the cache at {} is under way", path.display())
             }
+            Error::Stale(path) => write!(
+                f,
+                "the cache at {} has changed version since it was opened and must be opened again",
+                path.display()
+            ),
             Error::Lock(err) => write!(f, "the lock of a build: {err}"),
         }
     }

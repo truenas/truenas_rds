@@ -81,6 +81,12 @@ impl State {
     }
 
     fn step(&mut self, cred: ffi::gss_cred_id_t, token: &[u8]) -> Result<Step> {
+        if self.established {
+            return Err(Error::refused(
+                RoutineError::DEFECTIVE_TOKEN,
+                "a token once the context is established",
+            ));
+        }
         let mut input = borrowed(token);
         let mut bindings = self.bindings.as_deref().map(channel_bindings);
         let bindings = bindings.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
@@ -119,15 +125,16 @@ impl State {
             self.mech = Some(oid);
         }
 
-        let supplementary = crate::error::check(major, minor, self.mech.as_ref())?;
+        let supplementary = crate::error::check(major, minor, self.mech.as_ref())
+            .map_err(|error| error.with_token(out.to_vec()))?;
 
         self.flags = ContextFlags::from_bits_retain(ret_flags);
         if continues(supplementary)? {
             Ok(Step::Continue { token: out.to_vec() })
         } else if self.bindings.is_some() && !self.flags.contains(ContextFlags::CHANNEL_BOUND) {
-            Err(Error::synthetic(
-                (RoutineError::BAD_BINDINGS as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "an initiator that sent no channel bindings".to_owned(),
+            Err(Error::refused(
+                RoutineError::BAD_BINDINGS,
+                "an initiator that sent no channel bindings",
             ))
         } else {
             self.established = true;
@@ -148,9 +155,9 @@ impl State {
 
     fn take_context(&mut self, keytab: &Keytab) -> Result<Context> {
         if !self.established {
-            return Err(Error::synthetic(
-                (RoutineError::NO_CONTEXT as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-                "the context is not established".to_string(),
+            return Err(Error::refused(
+                RoutineError::NO_CONTEXT,
+                "the context is not established",
             ));
         }
         let raw = std::mem::replace(&mut self.context, std::ptr::null_mut());
@@ -204,11 +211,12 @@ impl<'cred> Acceptor<'cred> {
 
     /// Feed one initiator token.
     ///
-    /// On failure this returns `Err` and drops any error token the mechanism
-    /// produced.
+    /// On failure this returns `Err`, which carries any error token that the
+    /// mechanism produced as [`Error::token`](crate::Error::token).
     ///
-    /// Calling again after [`Step::Complete`] is a usage error the library
-    /// reports, not a panic here.
+    /// A step once the context is established is refused with the routine
+    /// error `DEFECTIVE_TOKEN` before the library sees it, and the context
+    /// stays as it was.
     pub fn step(&mut self, token: &[u8]) -> Result<Step> {
         self.state.step(self.cred.raw(), token)
     }

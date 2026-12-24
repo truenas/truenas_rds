@@ -6,14 +6,42 @@
 mod common;
 
 use std::io::ErrorKind;
+use std::os::unix::net::UnixListener;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use common::{Answer, sss, winbind};
+use truenas_ds_client::sss::PamStatus;
 use truenas_ds_client::{Backend, Client, Error, Sid, Status, UnixId};
+
+const UMASK_CHILD: &str = "TRUENAS_DS_UMASK_CHILD";
 
 fn sid(text: &str) -> Sid {
     text.parse().unwrap()
+}
+
+/// `Client::connect_as`, whose socket directory no other user may write to: the scripted daemons' directories
+/// take their modes from the suite and not from the umask, so the client trusts them under a umask of 002.
+#[test]
+fn scripted_daemons_under_a_wide_umask() {
+    if std::env::var_os(UMASK_CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scripted_daemons_under_a_wide_umask", "--nocapture"])
+            .env(UMASK_CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the suite under a umask of 002: {status}");
+        return;
+    }
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
+    let winbind = winbind::Fake::answering(|_| winbind::ok(b""));
+    let mut client = Client::connect_as(Backend::Winbind, winbind.dir(), winbind.uid()).unwrap();
+    client.winbind().unwrap().ping().unwrap();
+    let pam = sss::Fake::pam(|_| Answer::Bytes(sss::reply(0xf3, &sss::words(&[0, 0]))));
+    let checked = pam.connect_pam().account("alice", "sshd").unwrap();
+    assert_eq!(checked.status, PamStatus::Success);
 }
 
 #[test]
@@ -86,6 +114,26 @@ fn winbindd_group_lists_gain_the_primary_group() {
     assert_eq!(gids, [70513, 70600]);
     assert_eq!(client.groups_of("DOM\\ghost").unwrap(), None);
     assert_eq!(fake.commands(), [1, 6, 1]);
+}
+
+/// `Client::groups_of`: a user that winbindd has an entry for and whose groups it then fails to list is
+/// `Error::Failed`, since `None` is for a user that the daemon has no entry for.
+#[test]
+fn winbindd_failing_the_groups_of_a_found_user_is_an_error() {
+    use winbind::{failed, response, text_at, u32_at};
+    let fake = winbind::Fake::answering(|request| match request.command() {
+        1 => {
+            // The entry's name, its uid at 520 and its gid at 524.
+            let bytes = text_at(response(2, b""), 8, &request.text());
+            Answer::Bytes(u32_at(u32_at(bytes, 520, 70001), 524, 70513))
+        }
+        6 => failed(),
+        other => panic!("unexpected command {other}"),
+    });
+    let mut client = Client::connect_as(Backend::Winbind, fake.dir(), fake.uid()).unwrap();
+    let err = client.groups_of("DOM\\alice").unwrap_err();
+    assert!(matches!(err, Error::Failed), "{err:?}");
+    assert_eq!(fake.commands(), [1, 6]);
 }
 
 #[test]
@@ -206,6 +254,46 @@ fn what_sssd_alone_answers() {
         "{err:?}"
     );
     assert_eq!(client.user_by_uid(1).unwrap(), None);
+}
+
+/// `Client::set_timeout`: the wait bounds the connection to the PAM responder that the handle opens at its
+/// first account check, from the connect on, so a responder that never greets is given up after the wait.
+#[test]
+fn the_pam_connection_opens_under_the_handles_wait() {
+    let fake =
+        sss::Fake::answering(|request| Answer::Bytes(sss::reply(request.command, &sss::results(0, b""))));
+    let _silent = UnixListener::bind(fake.dir().join("pam")).unwrap();
+    let mut client = Client::connect_as(Backend::Sss, fake.dir(), fake.uid()).unwrap();
+    client.set_timeout(Some(Duration::from_millis(300))).unwrap();
+    let started = Instant::now();
+    let err = client.account("alice", "sshd").unwrap_err();
+    assert!(
+        matches!(&err, Error::Io(io) if io.kind() == ErrorKind::WouldBlock),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// `Client::set_timeout`: a wait that the handle's connections refuse leaves the handle's wait as it was, so
+/// the connection to the PAM responder that the handle opens later takes the wait that held before.
+#[test]
+fn a_refused_wait_is_not_kept() {
+    let fake =
+        sss::Fake::answering(|request| Answer::Bytes(sss::reply(request.command, &sss::results(0, b""))));
+    let responder = sss::pam_once(UnixListener::bind(fake.dir().join("pam")).unwrap());
+    let mut client = Client::connect_as(Backend::Sss, fake.dir(), fake.uid()).unwrap();
+    let err = client.set_timeout(Some(Duration::ZERO)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Io(io) if io.kind() == ErrorKind::InvalidInput),
+        "{err:?}"
+    );
+    let checked = client.account("alice", "sshd").unwrap().unwrap();
+    assert_eq!(checked.status, PamStatus::Success);
+    responder.join().unwrap();
 }
 
 #[test]

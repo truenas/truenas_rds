@@ -20,6 +20,8 @@ rustix = { version = "1", features = ["net"] }
 [dev-dependencies]
 # The fork suite forks and waits through libc.
 libc = "0.2"
+# The handle's suite runs a copy of itself under a umask that it sets.
+rustix = { version = "1", features = ["fs", "process"] }
 tempfile = "3"
 truenas_ds_cache = { path = "../truenas_ds_cache" }
 # The Samba AD and Active Directory suites ask the KDC and the directory
@@ -28,6 +30,8 @@ truenas_krb5 = { path = "../truenas_krb5" }
 # The Active Directory suite accepts a ticket of its own and reads the token in its PAC.
 truenas_gssapi = { path = "../truenas_gssapi" }
 truenas_pac = { path = "../truenas_pac" }
+# The Active Directory suite has the DC check a PAC over a secure channel.
+truenas_netlogon = { path = "../truenas_netlogon" }
 truenas_ldap = { path = "../truenas_ldap" }
 # The Active Directory suite makes the certificates that it maps.
 openssl = "0.10"

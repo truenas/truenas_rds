@@ -287,17 +287,22 @@ fn refusals() {
     malformed(&bytes, "record data of the wrong length");
 }
 
+/// RFC 1035 §4.1.1, §4.1.3 and §3.4.1 and RFC 3596 §2.2: a reply that holds a changed byte of its ID, of a
+/// TTL or of an address still parses, whatever the byte. The reply has an ID of 2 bytes, four TTLs of 4 bytes
+/// and addresses of 4 and 16 bytes.
 #[test]
 fn nothing_panics() {
     let reply = reply();
+    let values = [0x00, 0x3f, 0x40, 0x80, 0xc0, 0xc1, 0xff];
+    let mut parsed = 0usize;
     for end in 0..reply.len() {
         let _ = message::parse(&reply[..end]);
     }
     for at in 0..reply.len() {
-        for value in [0x00, 0x3f, 0x40, 0x80, 0xc0, 0xc1, 0xff] {
+        for value in values {
             let mut bytes = reply.clone();
             bytes[at] = value;
-            let _ = message::parse(&bytes);
+            parsed += usize::from(message::parse(&bytes).is_ok());
         }
     }
     let mut state = SEED;
@@ -308,8 +313,10 @@ fn nothing_panics() {
             let at = random as usize % bytes.len();
             bytes[at] = random.to_be_bytes()[0];
         }
-        let _ = message::parse(&bytes);
+        parsed += usize::from(message::parse(&bytes).is_ok());
     }
+    let floor = (2 + 4 * 4 + 4 + 16) * values.len();
+    assert!(parsed >= floor, "{parsed} parsed, fewer than {floor}");
 }
 
 /// RFC 1035 §3.2.2 and §3.2.4 and RFC 3596 §2.1 and RFC 2782 and RFC 1035 §4.1.1 and §4.2.
@@ -380,6 +387,69 @@ fn an_soa_record() {
     let mut short = soa_reply(38, &[]);
     short.pop();
     assert!(message::parse(&short).is_err());
+}
+
+/// RFC 1035 §8 and §5.1, with the mailbox of §8's example.
+#[test]
+fn the_mailbox_of_an_soa_record() {
+    let reply = |local: &[u8]| {
+        let mut bytes = vec![
+            // The header: QR, AA, RD and RA, one question and one answer.
+            0x12, 0x34, 0x85, 0x80, 0, 1, 0, 1, 0, 0, 0, 0,
+        ];
+        // At 12, the question: `ISI.EDU`, TYPE SOA, CLASS IN.
+        bytes.extend_from_slice(b"\x03ISI\x03EDU\x00\x00\x06\x00\x01");
+        // The answer: its owner points to 12, then TYPE SOA, CLASS IN, a TTL of 3600 and the length.
+        bytes.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x0e, 0x10, 0x00]);
+        bytes.push((6 + 1 + local.len() + 2 + 20) as u8);
+        // MNAME `ns1` and a pointer to 12, then RNAME, its local part as one label and a pointer to 12.
+        bytes.extend_from_slice(b"\x03ns1\xc0\x0c");
+        bytes.push(local.len() as u8);
+        bytes.extend_from_slice(local);
+        bytes.extend_from_slice(&[0xc0, 0x0c]);
+        // SERIAL 1, REFRESH 2, RETRY 3, EXPIRE 4, MINIMUM 5.
+        bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5]);
+        message::parse(&bytes).unwrap().answers
+    };
+    let soa = |rname: &str| Record {
+        name: "ISI.EDU".into(),
+        class: CLASS_IN,
+        ttl: 3600,
+        data: Data::Soa(Soa {
+            mname: "ns1.ISI.EDU".into(),
+            rname: rname.into(),
+            serial: 1,
+            refresh: 2,
+            retry: 3,
+            expire: 4,
+            minimum: 5,
+        }),
+    };
+    assert_eq!(reply(b"Action.domains"), [soa(r"Action\.domains.ISI.EDU")]);
+    assert_eq!(reply(b"a\\ b"), [soa(r"a\\\032b.ISI.EDU")]);
+}
+
+/// RFC 2308 §3 and RFC 1035 §8.
+#[test]
+fn a_negative_answer_whose_zone_has_a_dotted_mailbox() {
+    let mut bytes = vec![
+        // The header: QR, AA, RD and RA, the code NXDOMAIN, one question and one authority record.
+        0x12, 0x34, 0x85, 0x83, 0, 1, 0, 0, 0, 1, 0, 0,
+    ];
+    // At 12, the question: `missing.ISI.EDU`, TYPE A, CLASS IN, with `ISI.EDU` at 20.
+    bytes.extend_from_slice(b"\x07missing\x03ISI\x03EDU\x00\x00\x01\x00\x01");
+    // The zone's SOA: its owner points to 20, then TYPE SOA, CLASS IN, a TTL of 3600 and 43 bytes of data.
+    bytes.extend_from_slice(&[
+        0xc0, 0x14, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x0e, 0x10, 0x00, 43,
+    ]);
+    // MNAME `ns1` and a pointer to 20, then RNAME `Action.domains` as one label and a pointer to 20.
+    bytes.extend_from_slice(b"\x03ns1\xc0\x14\x0eAction.domains\xc0\x14");
+    // SERIAL 1, REFRESH 2, RETRY 3, EXPIRE 4, MINIMUM 5.
+    bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5]);
+    let response = message::parse(&bytes).unwrap();
+    assert_eq!(response.rcode, RCODE_NXDOMAIN);
+    assert_eq!(response.question.unwrap().name, "missing.ISI.EDU");
+    assert!(response.answers.is_empty() && response.additional.is_empty());
 }
 
 /// RFC 1035 §3.3.12.

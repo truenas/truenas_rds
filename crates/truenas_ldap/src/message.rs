@@ -11,6 +11,7 @@
 //! OID or a URI, must be UTF-8. A diagnostic message is decoded lossily.
 
 use crate::ber::{Node, Reader, tag};
+use crate::controls::SYNC_STATE;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use std::borrow::Cow;
@@ -265,7 +266,9 @@ impl<'a> Message<'a> {
         Node::Constructed(tag::SEQUENCE, parts)
     }
 
-    /// One message, which must fill `buf` exactly.
+    /// One message, which must fill `buf` exactly. An unsolicited notification whose `responseName` follows
+    /// its `extendedResp` in the message, as [MS-ADTS] 5.1.1.6 lays out the Notice of Disconnection, has that
+    /// name read into the response.
     pub fn decode(buf: &'a [u8]) -> Result<Message<'a>> {
         let mut outer = Reader::new(buf);
         let mut r = outer.constructed(tag::SEQUENCE, "an LDAPMessage")?;
@@ -275,7 +278,14 @@ impl<'a> Message<'a> {
             return Err(Error::Malformed("a message ID past maxInt"));
         }
         let (op_tag, op_contents) = r.element()?;
-        let op = Op::decode(op_tag, op_contents)?;
+        let mut op = Op::decode(op_tag, op_contents)?;
+        if id == 0
+            && let Op::ExtendedResponse(response) = &mut op
+            && response.name.is_none()
+            && let Some(name) = r.optional(RESPONSE_NAME)?
+        {
+            response.name = Some(utf8(name, "an extended response name")?);
+        }
         let mut controls = Vec::new();
         if let Some(list) = r.optional(tag::context(0, true))? {
             let mut list = Reader::new(list);
@@ -284,6 +294,13 @@ impl<'a> Message<'a> {
             }
         }
         skip_rest(r)?;
+        if matches!(&op, Op::SearchResultReference(uris) if uris.is_empty())
+            && !controls.iter().any(|control| control.oid == SYNC_STATE)
+        {
+            return Err(Error::Malformed(
+                "a search result reference with no URIs and no Sync State Control",
+            ));
+        }
         Ok(Message {
             id: id as MessageId,
             op,
@@ -316,7 +333,9 @@ pub enum Op<'a> {
     SearchResultEntry(SearchResultEntry<'a>),
     /// `searchResDone` (§4.5.2).
     SearchResultDone(LdapResult<'a>),
-    /// `searchResRef`, the URIs of a continuation reference (§4.5.3).
+    /// `searchResRef`, the URIs of a continuation reference (§4.5.3). They are none only in a reference that
+    /// carries a Sync State Control, which RFC 4533 §3.3.2 and §3.4.2 send empty for a reference that is
+    /// unchanged or gone.
     SearchResultReference(Vec<Str<'a>>),
     /// `modifyRequest` (§4.6).
     ModifyRequest(ModifyRequest<'a>),
@@ -415,7 +434,7 @@ impl<'a> Op<'a> {
             SEARCH_RESULT_ENTRY => Op::SearchResultEntry(SearchResultEntry::decode(&mut r)?),
             SEARCH_RESULT_DONE => Op::SearchResultDone(LdapResult::decode_components(&mut r)?),
             SEARCH_RESULT_REFERENCE => {
-                return Ok(Op::SearchResultReference(uri_list(
+                return Ok(Op::SearchResultReference(uris(
                     contents,
                     "a search result reference",
                 )?));
@@ -492,7 +511,7 @@ pub struct BindRequest<'a> {
 pub enum Authentication<'a> {
     /// `simple`, the password.
     Simple(Bytes<'a>),
-    /// `sasl`.
+    /// `sasl`, a step of a SASL mechanism's exchange.
     Sasl {
         /// The SASL mechanism.
         mechanism: Str<'a>,
@@ -590,7 +609,8 @@ impl<'a> BindRequest<'a> {
 /// A `BindResponse` (§4.2.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindResponse<'a> {
-    /// The result.
+    /// The `LDAPResult` that the response begins with, whose code is `saslBindInProgress` while a SASL bind
+    /// goes on.
     pub result: LdapResult<'a>,
     /// The `serverSaslCreds`.
     pub server_sasl_creds: Option<Bytes<'a>>,
@@ -654,7 +674,7 @@ pub enum DerefAliases {
 pub struct SearchRequest<'a> {
     /// The `baseObject`.
     pub base: Str<'a>,
-    /// The `scope`.
+    /// How far below `base` the search looks.
     pub scope: Scope,
     /// The `derefAliases`.
     pub deref: DerefAliases,
@@ -664,7 +684,7 @@ pub struct SearchRequest<'a> {
     pub time_limit: i32,
     /// The `typesOnly`.
     pub types_only: bool,
-    /// The `filter`.
+    /// Which entries to give of those within the scope.
     pub filter: Filter<'a>,
     /// The `attributes`, selectors of what to return.
     pub attributes: Vec<Str<'a>>,
@@ -788,7 +808,7 @@ impl<'a> PartialAttribute<'a> {
         )
     }
 
-    fn decode(contents: &'a [u8], at_least_one: bool) -> Result<PartialAttribute<'a>> {
+    pub(crate) fn decode(contents: &'a [u8], at_least_one: bool) -> Result<PartialAttribute<'a>> {
         let mut r = Reader::new(contents);
         let name = utf8(
             r.expect(tag::OCTET_STRING, "an attribute description")?,
@@ -838,7 +858,7 @@ fn attribute_list<'a>(
 pub struct SearchResultEntry<'a> {
     /// The `objectName`, a DN.
     pub dn: Str<'a>,
-    /// The `attributes`.
+    /// The attributes that the search asked for, without their values where it asked for types only.
     pub attributes: Vec<PartialAttribute<'a>>,
 }
 
@@ -895,9 +915,9 @@ pub enum ModifyOperation {
 /// One change of a `ModifyRequest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change<'a> {
-    /// The `operation`.
+    /// Whether the values are added, deleted or put in place of the attribute's.
     pub operation: ModifyOperation,
-    /// The `modification`.
+    /// The attribute and the values that the operation applies.
     pub modification: PartialAttribute<'a>,
 }
 
@@ -1158,7 +1178,7 @@ impl<'a> ExtendedRequest<'a> {
 /// An `ExtendedResponse` (§4.12).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtendedResponse<'a> {
-    /// The result.
+    /// The `LDAPResult` that the response begins with.
     pub result: LdapResult<'a>,
     /// The `responseName`, an OID.
     pub name: Option<Str<'a>>,
@@ -1268,12 +1288,17 @@ pub(crate) fn skip_rest(mut r: Reader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn uri_list<'a>(contents: &'a [u8], what: &'static str) -> Result<Vec<Str<'a>>> {
+fn uris<'a>(contents: &'a [u8], what: &'static str) -> Result<Vec<Str<'a>>> {
     let mut r = Reader::new(contents);
     let mut uris = Vec::new();
     while !r.is_empty() {
         uris.push(utf8(r.expect(tag::OCTET_STRING, what)?, what)?);
     }
+    Ok(uris)
+}
+
+fn uri_list<'a>(contents: &'a [u8], what: &'static str) -> Result<Vec<Str<'a>>> {
+    let uris = uris(contents, what)?;
     if uris.is_empty() {
         return Err(Error::Malformed("a list of URIs that is empty"));
     }

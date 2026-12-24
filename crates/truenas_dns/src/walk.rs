@@ -64,6 +64,16 @@ impl Config {
             attempts: None,
         }
     }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn time_of_rounds(&self, rounds: u32) -> Duration {
+        let stagger = self.stagger.max(MIN_STAGGER);
+        let servers =
+            u32::try_from(self.nameservers.iter().collect::<HashSet<_>>().len()).unwrap_or(u32::MAX);
+        (0..rounds).fold(Duration::ZERO, |time, round| {
+            time.saturating_add(gap(stagger, round).saturating_mul(servers))
+        })
+    }
 }
 
 /// A reply that ends a walk, with the nameserver that sent it.
@@ -94,6 +104,7 @@ pub struct Walk {
     query: Vec<u8>,
     plain: Vec<u8>,
     edns: Vec<bool>,
+    unanswered: Vec<u32>,
     fallback: bool,
     resend: Vec<usize>,
     attempts: Option<u32>,
@@ -132,6 +143,7 @@ impl Walk {
             query: message::query_with(id, name, qtype, config.dnssec)?,
             plain: message::query_plain(id, name, qtype, config.dnssec)?,
             edns: vec![true; failed.len()],
+            unanswered: vec![0; failed.len()],
             fallback: !config.dnssec.dnssec_ok,
             resend: Vec::new(),
             attempts: config.attempts,
@@ -206,7 +218,14 @@ impl Walk {
             };
             steps.push(Step::Udp(at));
             self.next = at + 1;
-            self.next_at = later(now, self.gap());
+            self.next_at = later(now, gap(self.stagger, self.round));
+        }
+        for step in &steps {
+            if let Step::Udp(at) = step
+                && self.edns[*at]
+            {
+                self.unanswered[*at] += 1;
+            }
         }
         let askable = (0..self.servers.len()).any(|at| self.askable(at));
         let wake = if askable {
@@ -264,10 +283,7 @@ impl Walk {
                     now,
                 );
             }
-            Judged::Reply => {
-                self.over_tcp.remove(&server);
-                self.answered(server, true, response, now);
-            }
+            Judged::Reply => self.answered(server, true, response, now),
         }
     }
 
@@ -320,14 +336,23 @@ impl Walk {
     }
 
     fn refused(&mut self, server: usize, tcp: bool, rcode: u8, now: Instant) {
-        if rcode == RCODE_FORMERR && self.fallback && self.edns[server] {
-            self.edns[server] = false;
-            if tcp {
-                self.tcp_due.push(server);
-            } else {
-                self.resend.push(server);
+        if rcode == RCODE_FORMERR && self.fallback {
+            let owed = !tcp && self.unanswered[server] > 0;
+            if owed {
+                self.unanswered[server] -= 1;
             }
-            return;
+            if self.edns[server] {
+                self.edns[server] = false;
+                if tcp {
+                    self.tcp_due.push(server);
+                } else {
+                    self.resend.push(server);
+                }
+                return;
+            }
+            if owed {
+                return;
+            }
         }
         self.fail(server, tcp, Failure::Rcode(rcode), now);
     }
@@ -360,14 +385,14 @@ impl Walk {
         Some(first)
     }
 
-    fn gap(&self) -> Duration {
-        self.stagger.saturating_mul(1 << self.round.min(MAX_DOUBLINGS))
-    }
-
     fn end(&mut self, outcome: Result<Reply>) -> (Vec<Step>, Option<Instant>) {
         self.ended = true;
         (vec![Step::Done(outcome)], None)
     }
+}
+
+fn gap(stagger: Duration, round: u32) -> Duration {
+    stagger.saturating_mul(1 << round.min(MAX_DOUBLINGS))
 }
 
 fn later(now: Instant, after: Duration) -> Instant {

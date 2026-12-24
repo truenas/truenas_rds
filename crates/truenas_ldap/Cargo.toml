@@ -20,15 +20,15 @@ client = [
   "dep:truenas_ktls",
   "dep:truenas_dns",
   "truenas_dns/client",
-  "dep:truenas_rds_common",
+  "truenas_rds_common/event_loop",
 ]
 
 [dependencies]
 truenas_gssapi = { path = "../truenas_gssapi" }
 # The resolver that a connect looks its host up through, on the loop.
 truenas_dns = { path = "../truenas_dns", default-features = false, optional = true }
-# The loop that the client runs on.
-truenas_rds_common = { path = "../truenas_rds_common", optional = true }
+# The base64 of LDIF, and the loop that the client runs on.
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false }
 
 [dependencies.truenas_ros]
 workspace = true
@@ -45,7 +45,7 @@ truenas_krb5 = { path = "../truenas_krb5" }
 # The userspace TLS server that the client suite's TLS cases run against.
 openssl = "0.10"
 # Names each step of the live suites in the log.
-truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop", "tls"] }
 
 [lints]
 workspace = true
@@ -65,6 +65,18 @@ path = "tests/dn.rs"
 [[test]]
 name = "extended"
 path = "tests/extended.rs"
+
+[[test]]
+name = "controls"
+path = "tests/controls.rs"
+
+[[test]]
+name = "schema"
+path = "tests/schema.rs"
+
+[[test]]
+name = "ldif"
+path = "tests/ldif.rs"
 
 [[test]]
 name = "syntax"

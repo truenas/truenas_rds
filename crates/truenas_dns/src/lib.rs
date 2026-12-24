@@ -25,14 +25,9 @@
 //!
 //! ```no_run
 //! # #[cfg(feature = "client")] {
-//! use truenas_dns::client::{self, Frames, Loop, Resolver};
-//! use truenas_ros::net::ClientConfig;
+//! use truenas_dns::client::{self, Options, Resolver};
 //!
-//! let config = ClientConfig {
-//!     match_replies: false,
-//!     ..ClientConfig::default()
-//! };
-//! let mut lp = Loop::new(config, client::frames as Frames)?;
+//! let mut lp = client::new_loop(&Options::default())?;
 //! let resolver = Resolver::system()?;
 //! resolver.srv(&mut lp, "_ldap._tcp.dc._msdcs.example.test", |lp, targets| {
 //!     for target in targets.expect("the targets of the service") {

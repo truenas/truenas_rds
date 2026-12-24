@@ -74,7 +74,7 @@ impl Entry {
 pub struct Attribute {
     /// The attribute's description, which is its name and any options.
     pub name: String,
-    /// The values.
+    /// The values in the order that the server gave them.
     pub values: Vec<Vec<u8>>,
 }
 

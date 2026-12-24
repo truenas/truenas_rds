@@ -96,7 +96,6 @@ impl Krb5 {
         }
     }
 
-    /// The realm that krb5.conf maps `host` to, or the referral realm, which is empty, where it maps none.
     pub(crate) fn host_realm(&self, host: &str) -> Result<String> {
         let host = cstring(host, "a host")?;
         let mut realms: *mut *mut c_char = std::ptr::null_mut();
@@ -117,6 +116,53 @@ impl Krb5 {
         // SAFETY: the list came from `krb5_get_host_realm` on this context and is freed once.
         unsafe { ffi::krb5_free_host_realm(self.raw, realms) };
         Ok(realm)
+    }
+
+    pub(crate) fn qualified(&self, host: &str) -> Result<String> {
+        if host.contains(['.', ':']) {
+            return Ok(host.to_owned());
+        }
+        let domain = match self.libdefault(c"qualify_shortname")? {
+            Some(domain) => domain,
+            None => primary_domain().unwrap_or_default(),
+        };
+        Ok(if domain.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{host}.{domain}").to_ascii_lowercase()
+        })
+    }
+
+    fn libdefault(&self, relation: &CStr) -> Result<Option<String>> {
+        let mut profile: ffi::profile_t = std::ptr::null_mut();
+        // SAFETY: the context is live, and the profile is an out-parameter that is released below.
+        let code = unsafe { ffi::krb5_get_profile(self.raw, &mut profile) };
+        self.check(code, "the configuration")?;
+        let mut value: *mut c_char = std::ptr::null_mut();
+        // SAFETY: the profile is live, the names are NUL-terminated with the third and the default absent,
+        // and the value is an out-parameter that is released below.
+        let code = unsafe {
+            ffi::profile_get_string(
+                profile,
+                c"libdefaults".as_ptr(),
+                relation.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut value,
+            )
+        };
+        // SAFETY: the value is null or a NUL-terminated string that the library allocated, which is copied
+        // before it is released, and the profile came from `krb5_get_profile` and is released once.
+        let found = unsafe {
+            let found = (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned());
+            ffi::profile_release_string(value);
+            ffi::profile_release(profile);
+            found
+        };
+        if code != 0 {
+            return Err(failure("the configuration", code as ffi::krb5_error_code));
+        }
+        Ok(found)
     }
 
     fn principal(&self, name: &str) -> Result<Principal<'_>> {
@@ -258,10 +304,24 @@ impl Drop for Table<'_> {
 }
 
 fn failure(what: &str, code: ffi::krb5_error_code) -> Error {
-    Error::synthetic(
-        (RoutineError::FAILURE as u32) << ffi::GSS_C_ROUTINE_ERROR_OFFSET,
-        format!("{what}: Kerberos error {code}"),
-    )
+    Error::refused(RoutineError::FAILURE, &format!("{what}: Kerberos error {code}"))
+}
+
+fn primary_domain() -> Option<String> {
+    let mut state = MaybeUninit::<ffi::res_state>::zeroed();
+    // SAFETY: a zeroed state at least as large as the resolver's, which a success makes the resolver's to
+    // release.
+    if unsafe { ffi::res_ninit(state.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the successful call above filled the search list, whose first entry is null or a NUL-terminated
+    // string that lives until the state is released, after the copy.
+    unsafe {
+        let first = (*state.as_ptr()).dnsrch[0];
+        let domain = (!first.is_null()).then(|| CStr::from_ptr(first).to_string_lossy().into_owned());
+        ffi::res_nclose(state.as_mut_ptr());
+        domain
+    }
 }
 
 #[cfg(test)]
@@ -495,8 +555,8 @@ mod tests {
         assert!(verifies(&pac, AUTHTIME, CLIENT, &table).unwrap());
     }
 
-    /// RFC 6680 §7.5 and [MS-PAC] 2.8.4, a PAC that only the library or only the crate accepts is refused. The
-    /// library's mark is that it authenticated the whole attribute.
+    /// RFC 6680 §7.5 and [MS-PAC] 2.8.4, a PAC that only the library or only the crate accepts is refused.
+    /// The library's mark is that it authenticated the whole attribute.
     #[test]
     fn the_library_and_the_crate_must_both_accept_a_pac() {
         let context = Context::new();

@@ -14,7 +14,8 @@ pub enum Error {
     Malformed(&'static str),
     /// A request or a value that this crate will not send.
     Refused(&'static str),
-    /// A filter or a DN in its string form that does not parse, with the byte offset where it stops.
+    /// A filter, a DN or a schema description in its string form that does not parse, with the byte offset
+    /// where it stops.
     Syntax {
         /// What was being parsed.
         what: &'static str,

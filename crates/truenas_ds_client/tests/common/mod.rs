@@ -7,7 +7,7 @@ pub mod sss;
 pub mod winbind;
 
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,12 @@ pub enum Answer {
     Bytes(Vec<u8>),
     Last(Vec<u8>),
     Hang,
+}
+
+pub fn socket_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
 }
 
 pub struct Stand<R> {
@@ -34,10 +40,14 @@ impl<R: Clone + Send + 'static> Stand<R> {
         read: fn(&mut UnixStream) -> Option<R>,
         mut answer: impl FnMut(&R) -> Answer + Send + 'static,
     ) -> Stand<R> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_dir();
         let path = dir.path().join(socket);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let listener = UnixListener::bind(path).unwrap();
+        let parent = path.parent().unwrap();
+        if parent != dir.path() {
+            std::fs::create_dir_all(parent).unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (record, stopping) = (seen.clone(), stop.clone());

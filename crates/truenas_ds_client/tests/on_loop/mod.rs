@@ -37,6 +37,41 @@ pub fn dns_resolve(
     sync(|lp, done| resolver.resolve(lp, name, rtype, done))
 }
 
+pub fn netbios_host(server: &str, domain: &str) -> truenas_ad::Result<String> {
+    use std::net::ToSocketAddrs;
+
+    let address = (server, 389)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .expect("an address of the DC");
+    let locator = truenas_ad::client::Locator::new(Resolver::system()?);
+    sync(|lp, done| {
+        locator.ping(lp, address, domain, move |lp, found| {
+            done(lp, found.map(|found| found.netbios_host))
+        })
+    })
+}
+
+pub fn open_channel(
+    dc: truenas_netlogon::client::Dc,
+    machine: truenas_netlogon::client::Machine,
+) -> truenas_netlogon::client::Result<truenas_netlogon::client::Channel> {
+    let resolver = Resolver::system().map_err(truenas_netlogon::client::Error::Resolve)?;
+    sync(|lp, done| truenas_netlogon::client::Channel::open(lp, &resolver, dc, machine, done))
+}
+
+pub fn verify_pac(
+    channel: &truenas_netlogon::client::Channel,
+    pac: &truenas_pac::Signed,
+) -> truenas_netlogon::client::Result<bool> {
+    sync(|lp, done| channel.verify_pac(lp, pac, done))
+}
+
+pub fn close_channel(channel: truenas_netlogon::client::Channel) {
+    LOOP.with(|lp| channel.close(&mut lp.borrow_mut()));
+}
+
 pub fn refresh(config: &Config, secrets: Secrets) -> truenas_ds_cache::Result<Report> {
     let secrets = Rc::new(secrets);
     sync(|lp, done| truenas_ds_cache::refresh(lp, config, secrets, done))

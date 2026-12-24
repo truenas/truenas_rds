@@ -15,6 +15,11 @@ use crate::sasl::{GssInitiator, GssMechanism, Mechanism, Protection, RECEIVE_MAX
 /// whose members a server gives in one entry is one message, so the bound is set well past any directory's
 /// largest.
 pub const MESSAGE_MAX: usize = 256 << 20;
+
+/// How many operations a session abandons after one before it drops that one's message ID, as
+/// [`Connection`] says.
+pub const ABANDONED_KEPT: usize = 1024;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use truenas_ros::secrets::scrub_vec;
@@ -37,17 +42,17 @@ pub enum Framing {
 pub enum Operation {
     /// A bind, simple or SASL.
     Bind,
-    /// A search.
+    /// A search (RFC 4511 §4.5), whose entries and references come before it is done.
     Search,
-    /// A modify.
+    /// A change to an entry's attributes (RFC 4511 §4.6).
     Modify,
-    /// An add.
+    /// The addition of an entry (RFC 4511 §4.7).
     Add,
-    /// A delete.
+    /// The removal of an entry, which must have no entries below it (RFC 4511 §4.8).
     Delete,
-    /// A modify DN.
+    /// A rename or a move of an entry (RFC 4511 §4.9).
     ModifyDn,
-    /// A compare.
+    /// A comparison of a value with an attribute of an entry (RFC 4511 §4.10).
     Compare,
     /// An extended operation.
     Extended,
@@ -81,7 +86,7 @@ pub enum Event {
     Entry {
         /// The search's message ID.
         id: MessageId,
-        /// The entry.
+        /// The entry as the server sent it (RFC 4511 §4.5.2).
         entry: SearchResultEntry<'static>,
         /// The controls that came with it.
         controls: Vec<Control<'static>>,
@@ -90,7 +95,7 @@ pub enum Event {
     Reference {
         /// The search's message ID.
         id: MessageId,
-        /// The URIs.
+        /// The URIs of the servers that hold what the search missed, each an LDAP URL (RFC 4511 §4.5.3).
         uris: Vec<String>,
         /// The controls that came with it.
         controls: Vec<Control<'static>>,
@@ -99,7 +104,7 @@ pub enum Event {
     Intermediate {
         /// The operation's message ID.
         id: MessageId,
-        /// The response.
+        /// The response, whose name and value the operation defines (RFC 4511 §4.13).
         response: IntermediateResponse<'static>,
         /// The controls that came with it.
         controls: Vec<Control<'static>>,
@@ -145,9 +150,16 @@ enum Pending {
 }
 
 /// One LDAP session.
+///
+/// An abandoned operation's message ID is kept so that what the server sent for it before it took the abandon
+/// is dropped and does not close the session. The ID is dropped once the operation's final response comes,
+/// once a later bind is answered, since a server ends every operation before it answers a bind (RFC 4511
+/// §4.2.1), or once [`ABANDONED_KEPT`] operations have been abandoned after it, since an abandoned search
+/// ends with no response (§4.11).
 pub struct Connection {
     next_id: MessageId,
     pending: HashMap<MessageId, Pending>,
+    abandoned: VecDeque<MessageId>,
     exclusive: Option<Exclusive>,
     tls: bool,
     layer: Option<SecurityLayer>,
@@ -155,6 +167,7 @@ pub struct Connection {
     outbound: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
     closed: bool,
+    binds: u64,
 }
 
 impl std::fmt::Debug for Connection {
@@ -181,6 +194,7 @@ impl Connection {
         Connection {
             next_id: 1,
             pending: HashMap::new(),
+            abandoned: VecDeque::new(),
             exclusive: None,
             tls,
             layer: None,
@@ -188,6 +202,7 @@ impl Connection {
             outbound: VecDeque::new(),
             events: VecDeque::new(),
             closed: false,
+            binds: 0,
         }
     }
 
@@ -213,6 +228,12 @@ impl Connection {
     /// The security layer in effect, if one is.
     pub fn layer(&self) -> Option<&SecurityLayer> {
         self.layer.as_ref()
+    }
+
+    /// How many binds the session has begun. Each may change the identity that the server holds the session
+    /// to be, whatever its result, since a bind that fails leaves the session anonymous (RFC 4511 §4.2.1).
+    pub fn binds(&self) -> u64 {
+        self.binds
     }
 
     /// The operations in flight.
@@ -283,6 +304,7 @@ impl Connection {
         name: &str,
         auth: Authentication<'_>,
         mechanism: Option<Mechanism>,
+        controls: &[Control<'_>],
     ) -> Result<MessageId> {
         self.ready()?;
         if self.in_flight() > 0 {
@@ -297,18 +319,29 @@ impl Connection {
             name: Cow::Borrowed(name),
             auth,
         };
-        self.send(id, Op::BindRequest(request), &[])?;
+        self.send(id, Op::BindRequest(request), controls)?;
         self.pending.insert(id, Pending::Live(Operation::Bind));
         self.exclusive = Some(Exclusive::Bind {
             first: id,
             step: id,
             mechanism,
         });
+        self.binds += 1;
         Ok(id)
     }
 
     /// A simple bind as `dn` with `password`, neither of which may be empty (RFC 4513 §5.1.2 and §5.1.3).
     pub fn bind_simple(&mut self, dn: &str, password: &[u8]) -> Result<MessageId> {
+        self.bind_simple_with(dn, password, &[])
+    }
+
+    /// [`Connection::bind_simple`] with the request controls `controls` (RFC 4511 §4.1.11).
+    pub fn bind_simple_with(
+        &mut self,
+        dn: &str,
+        password: &[u8],
+        controls: &[Control<'_>],
+    ) -> Result<MessageId> {
         if password.is_empty() {
             return Err(Error::Refused(
                 "an empty password, which a server may take as an anonymous bind",
@@ -319,12 +352,17 @@ impl Connection {
                 "a password with an empty DN, which a server may take as an anonymous bind",
             ));
         }
-        self.bind(dn, Authentication::Simple(Cow::Borrowed(password)), None)
+        self.bind(
+            dn,
+            Authentication::Simple(Cow::Borrowed(password)),
+            None,
+            controls,
+        )
     }
 
     /// An anonymous simple bind, with no name and no password (RFC 4513 §5.1.1).
     pub fn bind_anonymous(&mut self) -> Result<MessageId> {
-        self.bind("", Authentication::Simple(Cow::Borrowed(&[])), None)
+        self.bind("", Authentication::Simple(Cow::Borrowed(&[])), None, &[])
     }
 
     /// A SASL EXTERNAL bind, as `authzid` or, when empty, as the identity the transport authenticated.
@@ -332,7 +370,7 @@ impl Connection {
         let mut mechanism = Mechanism::external(authzid);
         let credentials = mechanism.start()?;
         let auth = sasl_auth(mechanism.name(), credentials.as_deref());
-        self.bind("", auth, Some(mechanism))
+        self.bind("", auth, Some(mechanism), &[])
     }
 
     /// A GSSAPI or GSS-SPNEGO bind through `initiator` with `protection`, as `authzid` or, when empty, as the
@@ -351,20 +389,22 @@ impl Connection {
         let mut mechanism = Mechanism::gss(mechanism, initiator, protection, authzid)?;
         let credentials = mechanism.start()?;
         let auth = sasl_auth(mechanism.name(), credentials.as_deref());
-        self.bind("", auth, Some(mechanism))
+        self.bind("", auth, Some(mechanism), &[])
     }
 
-    /// A search.
+    /// Send a search of `request` with `controls`, and give the message ID that each of its [`Event`]s
+    /// carries.
     pub fn search(&mut self, request: &SearchRequest<'_>, controls: &[Control<'_>]) -> Result<MessageId> {
         self.request(Operation::Search, Op::SearchRequest(request.clone()), controls)
     }
 
-    /// A modify.
+    /// Send a modify of `request` with `controls`, and give the message ID that its [`Event::Done`] carries.
     pub fn modify(&mut self, request: &ModifyRequest<'_>, controls: &[Control<'_>]) -> Result<MessageId> {
         self.request(Operation::Modify, Op::ModifyRequest(request.clone()), controls)
     }
 
-    /// An add.
+    /// Send an add of `request` with `controls`, and give the message ID that its [`Event::Done`] carries. An
+    /// attribute with no values is refused.
     pub fn add(&mut self, request: &AddRequest<'_>, controls: &[Control<'_>]) -> Result<MessageId> {
         if request.attributes.iter().any(|a| a.values.is_empty()) {
             return Err(Error::Refused("an added attribute with no values"));
@@ -372,12 +412,14 @@ impl Connection {
         self.request(Operation::Add, Op::AddRequest(request.clone()), controls)
     }
 
-    /// A delete of the entry `dn`.
+    /// Send a delete of the entry `dn` with `controls`, and give the message ID that its [`Event::Done`]
+    /// carries.
     pub fn delete(&mut self, dn: &str, controls: &[Control<'_>]) -> Result<MessageId> {
         self.request(Operation::Delete, Op::DelRequest(Cow::Borrowed(dn)), controls)
     }
 
-    /// A modify DN.
+    /// Send a modify DN of `request` with `controls`, and give the message ID that its [`Event::Done`]
+    /// carries.
     pub fn modify_dn(
         &mut self,
         request: &ModifyDnRequest<'_>,
@@ -390,7 +432,7 @@ impl Connection {
         )
     }
 
-    /// A compare.
+    /// Send a compare of `request` with `controls`, and give the message ID that its [`Event::Done`] carries.
     pub fn compare(&mut self, request: &CompareRequest<'_>, controls: &[Control<'_>]) -> Result<MessageId> {
         self.request(Operation::Compare, Op::CompareRequest(request.clone()), controls)
     }
@@ -469,6 +511,13 @@ impl Connection {
         let abandon_id = self.allocate();
         self.send(abandon_id, Op::AbandonRequest(id), &[])?;
         self.pending.insert(id, Pending::Abandoned);
+        self.abandoned.push_back(id);
+        if self.abandoned.len() > ABANDONED_KEPT
+            && let Some(oldest) = self.abandoned.pop_front()
+            && self.pending.get(&oldest) == Some(&Pending::Abandoned)
+        {
+            self.pending.remove(&oldest);
+        }
         Ok(())
     }
 
@@ -479,6 +528,7 @@ impl Connection {
         self.send(id, Op::UnbindRequest, &[])?;
         self.closed = true;
         self.pending.clear();
+        self.abandoned.clear();
         Ok(())
     }
 
@@ -539,6 +589,12 @@ impl Connection {
         self.closed = true;
         self.exclusive = None;
         self.pending.clear();
+        self.abandoned.clear();
+    }
+
+    fn forget_abandoned(&mut self, id: MessageId) {
+        self.pending.remove(&id);
+        self.abandoned.retain(|&abandoned| abandoned != id);
     }
 
     fn handle(&mut self, message: Message<'static>) -> Result<()> {
@@ -563,7 +619,7 @@ impl Connection {
             Some(Pending::Live(operation)) => *operation,
             Some(Pending::Abandoned) => {
                 if is_final(&op) {
-                    self.pending.remove(&id);
+                    self.forget_abandoned(id);
                 }
                 return Ok(());
             }
@@ -657,6 +713,11 @@ impl Connection {
             return Err(Error::Malformed("a bind response to another step"));
         }
         self.pending.remove(&id);
+        for abandoned in std::mem::take(&mut self.abandoned) {
+            if self.pending.get(&abandoned) == Some(&Pending::Abandoned) {
+                self.pending.remove(&abandoned);
+            }
+        }
         match result.code {
             ResultCode::SASL_BIND_IN_PROGRESS => {
                 let Some(mut mechanism) = mechanism else {

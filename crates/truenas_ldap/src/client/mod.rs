@@ -26,7 +26,7 @@ mod url;
 mod walk;
 
 pub use crate::owned::{Attribute, Entry, Extended, Found, Modification, Query};
-pub use ldap::{Done, Ldap};
+pub use ldap::{Done, Ldap, Stream, Streamed};
 pub use pool::{Lease, Pool};
 pub use range::Range;
 pub use truenas_dns::client::Resolver;

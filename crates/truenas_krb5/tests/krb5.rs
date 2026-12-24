@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: MIT
 //! RFC 3961 Appendix A.4 and RFC 8009 Appendix A and RFC 3962.
 
+mod raw;
+
+use std::os::unix::fs::FileExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use truenas_krb5::{
-    Ccache, EncType, ErrCode, InitOptions, KeySpec, Keytab, Principal, PrincipalType, kinit_password_with,
-    string_to_key,
+    Armor, Ccache, EncType, ErrCode, InitOptions, KeySpec, Keytab, PasswordError, Principal, PrincipalType,
+    change_password_with, etype_info, kinit_password, kinit_password_with, string_to_key,
 };
 
 const MARKER: &str = "TRUENAS_KRB5_HERMETIC";
@@ -67,6 +70,113 @@ fn parse_splits_realm_components_and_type() {
         assert_eq!(p.components, ["HTTP", "nas.example.test"]);
         assert_eq!(p.principal_type(), Some(PrincipalType::KRB5_NT_PRINCIPAL));
         assert_eq!(p.unparse().unwrap(), "HTTP/nas.example.test@EXAMPLE.TEST");
+    });
+}
+
+/// RFC 6806 §5: an enterprise name is one component of the type NT-ENTERPRISE, and its realm follows a
+/// second `@`.
+#[test]
+fn an_enterprise_name_is_one_component() {
+    hermetic("an_enterprise_name_is_one_component", || {
+        let upn = Principal::parse_enterprise("alice@contoso.example").unwrap();
+        assert_eq!(upn.realm, "EXAMPLE.TEST");
+        assert_eq!(upn.components, ["alice@contoso.example"]);
+        assert_eq!(upn.name_type, 10);
+        assert_eq!(upn.unparse().unwrap(), "alice\\@contoso.example@EXAMPLE.TEST");
+        let routed = Principal::parse_enterprise("alice@contoso.example@AD.EXAMPLE.TEST").unwrap();
+        assert_eq!(routed.realm, "AD.EXAMPLE.TEST");
+        assert_eq!(routed.components, ["alice@contoso.example"]);
+        let plain = Principal::parse("alice@contoso.example").unwrap();
+        assert_eq!(plain.realm, "contoso.example");
+        assert_eq!(plain.components, ["alice"]);
+    });
+}
+
+/// RFC 6806 §5: an enterprise name is asked of its own realm's KDC, and not of a realm named after its
+/// suffix.
+#[test]
+fn an_enterprise_name_is_asked_in_its_realm() {
+    hermetic("an_enterprise_name_is_asked_in_its_realm", || {
+        let options = InitOptions {
+            kdc: Some("127.0.0.1:1".into()),
+            enterprise: true,
+            ..InitOptions::default()
+        };
+        let err = kinit_password_with("alice@contoso.example", "pw", Some("MEMORY:x"), &options).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_KDC_UNREACH), "{err}");
+        let err = etype_info("alice@contoso.example", &options).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_KDC_UNREACH), "{err}");
+        let err = change_password_with("alice@contoso.example", "pw", "new", &options).unwrap_err();
+        assert!(
+            matches!(&err, PasswordError::Krb5(err) if err.kind() == Some(ErrCode::KRB5_KDC_UNREACH)),
+            "{err}"
+        );
+    });
+}
+
+/// RFC 6113 §5.4.1.1: armour that must be had is read before the KDC is asked, and armour that may be had
+/// is not.
+#[test]
+fn armour_from_a_cache_that_is_not_there() {
+    hermetic("armour_from_a_cache_that_is_not_there", || {
+        let missing = "FILE:/nonexistent/truenas_krb5.armour".to_string();
+        let demanded = InitOptions {
+            armor: Some(Armor::Demand(missing.clone())),
+            ..InitOptions::default()
+        };
+        let err = kinit_password_with("user", "pw", Some("MEMORY:x"), &demanded).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_FCC_NOFILE), "{err}");
+        let err = etype_info("user", &demanded).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_FCC_NOFILE), "{err}");
+        let err = change_password_with("user", "pw", "new", &demanded).unwrap_err();
+        assert!(
+            matches!(&err, PasswordError::Krb5(err) if err.kind() == Some(ErrCode::KRB5_FCC_NOFILE)),
+            "{err}"
+        );
+        let tried = InitOptions {
+            armor: Some(Armor::Try(missing)),
+            ..InitOptions::default()
+        };
+        let err = kinit_password_with("user", "pw", Some("MEMORY:x"), &tried).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_REALM_UNKNOWN), "{err}");
+    });
+}
+
+/// `kinit_keytab`, whose failure destroys a `MEMORY` cache that held no principal and keeps one that did, and
+/// keeps a cache of any other type.
+#[test]
+fn a_failed_acquisition_leaves_no_memory_cache() {
+    hermetic("a_failed_acquisition_leaves_no_memory_cache", || {
+        raw::write_config_only("MEMORY:held", "user@EXAMPLE.TEST");
+        let err = kinit_password("user", "pw", Some("MEMORY:held")).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_REALM_UNKNOWN), "{err}");
+        let held = Ccache::open("MEMORY:held").unwrap().principal().unwrap();
+        assert_eq!(held.components, ["user"]);
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        let err = kinit_password("user", "pw", Some(&format!("FILE:{}", empty.display()))).unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_REALM_UNKNOWN), "{err}");
+        assert!(empty.exists(), "a file cache went with a failed call");
+        if truenas_testkit::under_memcheck() {
+            truenas_testkit::ignored!(
+                "memory_caches",
+                "memcheck replaces the allocator whose figures the step reads"
+            );
+            return;
+        }
+        let refuse = |round: usize| {
+            for at in 0..1000 {
+                let name = format!("MEMORY:refused-{round}-{at}");
+                let err = kinit_password("user", "pw", Some(&name)).unwrap_err();
+                assert_eq!(err.kind(), Some(ErrCode::KRB5_REALM_UNKNOWN), "{err}");
+            }
+        };
+        refuse(0);
+        let before = raw::heap_in_use();
+        refuse(1);
+        let grown = raw::heap_in_use().saturating_sub(before);
+        assert!(grown < 64 * 1024, "{grown} bytes held after a thousand refusals");
     });
 }
 
@@ -299,12 +409,50 @@ fn lifetimes_the_library_cannot_take() {
             Duration::from_millis(999),
             Duration::from_secs(1 << 31),
         ] {
+            for options in [
+                InitOptions {
+                    lifetime: Some(lifetime),
+                    ..InitOptions::default()
+                },
+                InitOptions {
+                    renewable: Some(lifetime),
+                    ..InitOptions::default()
+                },
+            ] {
+                let err = kinit_password_with("user", "pw", Some("MEMORY:x"), &options).unwrap_err();
+                assert_eq!(err.code(), libc::EINVAL, "{lifetime:?}: {err}");
+            }
+        }
+    });
+}
+
+/// [MS-KKDCP] 2.1.
+#[test]
+fn kdcs_the_library_cannot_take() {
+    hermetic("kdcs_the_library_cannot_take", || {
+        let ca = Some(std::path::PathBuf::from("/etc/ssl/certs/ca.pem"));
+        for (kdc, proxy_ca) in [
+            (Some("https://127.0.0.1:1/Kdc Proxy"), None),
+            (Some("https:///KdcProxy"), None),
+            (Some("http://127.0.0.1:1/KdcProxy"), None),
+            (Some("127.0.0.1:88"), ca.clone()),
+            (None, ca.clone()),
+            (
+                Some("https://127.0.0.1:1/KdcProxy"),
+                Some("relative/ca.pem".into()),
+            ),
+            (
+                Some("https://127.0.0.1:1/KdcProxy"),
+                Some("/etc/ssl/a\nb.pem".into()),
+            ),
+        ] {
             let options = InitOptions {
-                lifetime: Some(lifetime),
+                kdc: kdc.map(str::to_owned),
+                proxy_ca,
                 ..InitOptions::default()
             };
-            let err = kinit_password_with("user", "pw", Some("MEMORY:x"), &options).unwrap_err();
-            assert_eq!(err.code(), libc::EINVAL, "{lifetime:?}: {err}");
+            let err = kinit_password_with("user@EXAMPLE.TEST", "pw", Some("MEMORY:x"), &options).unwrap_err();
+            assert_eq!(err.code(), libc::EINVAL, "{kdc:?}: {err}");
         }
     });
 }
@@ -376,6 +524,109 @@ fn keytab_round_trips_through_bytes() {
         assert_eq!(a[0].vno, 3);
         assert_eq!(a[0].key.contents, [0xa5; 32]);
         assert!(!a[0].key.deprecated());
+    });
+}
+
+/// `Keytab::rotate`, which derives every key before it removes an entry, so a key that the library refuses
+/// leaves the table as it was. RC4 takes no iteration count, RFC 4757 §3.
+#[test]
+fn a_refused_key_leaves_the_table_as_it_was() {
+    hermetic("a_refused_key_leaves_the_table_as_it_was", || {
+        let principal = "host/nas.example.test@EXAMPLE.TEST";
+        let aes256 = EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96;
+        let aes128 = EncType::ENCTYPE_AES128_CTS_HMAC_SHA1_96;
+        let kt = Keytab::from_bytes(&[]).unwrap();
+        kt.add_entry(principal, aes256, 1, KeySpec::Key(&[0x11; 32]))
+            .unwrap();
+        kt.add_entry(principal, aes256, 2, KeySpec::Key(&[0x22; 32]))
+            .unwrap();
+        kt.add_entry(principal, aes128, 2, KeySpec::Key(&[0x33; 16]))
+            .unwrap();
+        let spec = KeySpec::Salted {
+            password: "a new password",
+            salt: b"EXAMPLE.TESThostnas.example.test",
+            iterations: Some(4096),
+        };
+        let err = kt
+            .rotate(&[principal], &[aes256, EncType::ENCTYPE_ARCFOUR_HMAC], 2, spec)
+            .unwrap_err();
+        assert_eq!(err.kind(), Some(ErrCode::KRB5_ERR_BAD_S2K_PARAMS), "{err}");
+        let held: Vec<(u32, i32, Vec<u8>)> = kt
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.vno, entry.key.enctype, entry.key.contents.clone())
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (1, aes256.raw(), vec![0x11; 32]),
+                (2, aes256.raw(), vec![0x22; 32]),
+                (2, aes128.raw(), vec![0x33; 16]),
+            ]
+        );
+    });
+}
+
+/// `Keytab::rotate`, under which the entry of a principal that is not UTF-8 belongs to another principal and
+/// stays.
+#[test]
+fn a_rotation_passes_over_a_principal_that_is_not_utf8() {
+    hermetic("a_rotation_passes_over_a_principal_that_is_not_utf8", || {
+        let mut table = vec![
+            0x05, 0x02, // file format version
+            0x00, 0x00, 0x00, 0x47, // entry size
+            0x00, 0x01, // number of components
+            0x00, 0x0c, b'E', b'X', b'A', b'M', b'P', b'L', b'E', b'.', b'T', b'E', b'S', b'T', // realm
+            0x00, 0x04, b'c', b'a', b'f', 0xe9, // component
+            0x00, 0x00, 0x00, 0x01, // name type
+            0x00, 0x00, 0x00, 0x00, // timestamp
+            0x01, // key version, eight bits
+            0x00, 0x12, // enctype
+            0x00, 0x20, // key length
+        ];
+        table.extend([0x44; 32]); // key
+        table.extend([0x00, 0x00, 0x00, 0x01]); // key version, 32 bits
+        let kt = Keytab::from_bytes(&table).unwrap();
+        let principal = "host/nas.example.test@EXAMPLE.TEST";
+        let aes256 = EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96;
+        kt.rotate(&[principal], &[aes256], 2, KeySpec::Key(&[0x55; 32]))
+            .unwrap();
+        let held: Vec<_> = kt.entries().unwrap().collect();
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert_eq!(held[0].as_ref().unwrap_err().code(), libc::EINVAL);
+        let rotated = held[1].as_ref().unwrap();
+        assert_eq!(rotated.principal.components, ["host", "nas.example.test"]);
+        assert_eq!((rotated.vno, &rotated.key.contents[..]), (2, &[0x55; 32][..]));
+    });
+}
+
+/// `Keytab::from_bytes`, whose table is zeroed before its descriptor closes, since key bytes are scrubbed
+/// before they are released.
+#[test]
+fn a_table_in_memory_is_zeroed_as_it_goes() {
+    hermetic("a_table_in_memory_is_zeroed_as_it_goes", || {
+        let kt = Keytab::from_bytes(&[]).unwrap();
+        let aes256 = EncType::ENCTYPE_AES256_CTS_HMAC_SHA1_96;
+        kt.add_entry(
+            "host/nas.example.test@EXAMPLE.TEST",
+            aes256,
+            1,
+            KeySpec::Key(&[0x5a; 32]),
+        )
+        .unwrap();
+        let name = kt.name().unwrap();
+        let held = std::fs::File::open(name.strip_prefix("FILE:").unwrap()).unwrap();
+        let len = usize::try_from(held.metadata().unwrap().len()).unwrap();
+        let mut before = vec![0; len];
+        held.read_exact_at(&mut before, 0).unwrap();
+        assert!(before.windows(32).any(|key| key == [0x5a; 32]), "{before:02x?}");
+        drop(kt);
+        let mut after = vec![0xff; len];
+        held.read_exact_at(&mut after, 0).unwrap();
+        assert_eq!(after, vec![0; len]);
     });
 }
 
@@ -509,62 +760,6 @@ fn handles_are_send() {
     is_send::<Keytab>();
     is_send::<Ccache>();
     is_send::<Principal>();
-}
-
-mod raw {
-    #![allow(unsafe_code)]
-    use std::ffi::{CString, c_char, c_int, c_uint, c_void};
-
-    #[repr(C)]
-    struct KData {
-        magic: c_int,
-        length: c_uint,
-        data: *mut c_char,
-    }
-
-    unsafe extern "C" {
-        fn krb5_init_context(ctx: *mut *mut c_void) -> c_int;
-        fn krb5_free_context(ctx: *mut c_void);
-        fn krb5_parse_name(ctx: *mut c_void, name: *const c_char, princ: *mut *mut c_void) -> c_int;
-        fn krb5_free_principal(ctx: *mut c_void, princ: *mut c_void);
-        fn krb5_cc_resolve(ctx: *mut c_void, name: *const c_char, cache: *mut *mut c_void) -> c_int;
-        fn krb5_cc_initialize(ctx: *mut c_void, cache: *mut c_void, princ: *mut c_void) -> c_int;
-        fn krb5_cc_set_config(
-            ctx: *mut c_void,
-            cache: *mut c_void,
-            princ: *mut c_void,
-            key: *const c_char,
-            data: *mut KData,
-        ) -> c_int;
-        fn krb5_cc_close(ctx: *mut c_void, cache: *mut c_void) -> c_int;
-    }
-
-    pub fn write_config_only(ccname: &str, client: &str) {
-        let cname = CString::new(client).unwrap();
-        let ccn = CString::new(ccname).unwrap();
-        let key = CString::new("pa_type").unwrap();
-        let mut value = *b"2";
-        // SAFETY: every handle is made and freed on the one context, and the
-        // configuration value outlives the call.
-        unsafe {
-            let mut ctx: *mut c_void = std::ptr::null_mut();
-            assert_eq!(krb5_init_context(&mut ctx), 0);
-            let mut princ: *mut c_void = std::ptr::null_mut();
-            assert_eq!(krb5_parse_name(ctx, cname.as_ptr(), &mut princ), 0);
-            let mut cc: *mut c_void = std::ptr::null_mut();
-            assert_eq!(krb5_cc_resolve(ctx, ccn.as_ptr(), &mut cc), 0);
-            assert_eq!(krb5_cc_initialize(ctx, cc, princ), 0);
-            let mut data = KData {
-                magic: 0,
-                length: value.len() as c_uint,
-                data: value.as_mut_ptr().cast(),
-            };
-            assert_eq!(krb5_cc_set_config(ctx, cc, princ, key.as_ptr(), &mut data), 0);
-            krb5_cc_close(ctx, cc);
-            krb5_free_principal(ctx, princ);
-            krb5_free_context(ctx);
-        }
-    }
 }
 
 #[test]

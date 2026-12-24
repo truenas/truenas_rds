@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A computer's account in a domain, without I/O: the entry that creates it, the changes to its password and
-//! to its service principal names, and the salt that its keys are made with.
+//! to its service principal names, and the salt that its keys are made with. Each value here that holds a
+//! password is one that [`unicode_pwd`] writes, which the caller must burn once it is sent.
 
+use truenas_ldap::dn::{self, Dn};
 use truenas_ldap::{Attribute, Entry, Modification};
 
 use crate::directory::{control, escape, optional, required};
@@ -15,22 +17,55 @@ pub const COMPUTERS_CONTAINER: &str = "AA312825768811D1ADED00C04FD8D5CD";
 
 /// The bits of `msDS-SupportedEncryptionTypes`, [MS-KILE] 2.2.7.
 pub mod enctypes {
-    /// DES-CBC-CRC.
+    /// Keys of enctype 1, DES-CBC-CRC of RFC 3961.
     pub const DES_CBC_CRC: u32 = 0x0000_0001;
-    /// DES-CBC-MD5.
+    /// Keys of enctype 3, DES-CBC-MD5 of RFC 3961.
     pub const DES_CBC_MD5: u32 = 0x0000_0002;
-    /// RC4-HMAC.
+    /// Keys of enctype 23, RC4-HMAC of RFC 4757.
     pub const RC4_HMAC: u32 = 0x0000_0004;
-    /// AES128-CTS-HMAC-SHA1-96.
+    /// Keys of enctype 17, AES128-CTS-HMAC-SHA1-96 of RFC 3962.
     pub const AES128_CTS_HMAC_SHA1_96: u32 = 0x0000_0008;
-    /// AES256-CTS-HMAC-SHA1-96.
+    /// Keys of enctype 18, AES256-CTS-HMAC-SHA1-96 of RFC 3962.
     pub const AES256_CTS_HMAC_SHA1_96: u32 = 0x0000_0010;
     /// AES session keys in place of RC4 ones.
     pub const AES256_CTS_HMAC_SHA1_96_SK: u32 = 0x0000_0020;
-    /// AES128-CTS-HMAC-SHA256-128.
+    /// Keys of enctype 19, AES128-CTS-HMAC-SHA256-128 of RFC 8009.
     pub const AES128_CTS_HMAC_SHA256_128: u32 = 0x0000_0040;
-    /// AES256-CTS-HMAC-SHA384-192.
+    /// Keys of enctype 20, AES256-CTS-HMAC-SHA384-192 of RFC 8009.
     pub const AES256_CTS_HMAC_SHA384_192: u32 = 0x0000_0080;
+
+    /// The enctypes of RFC 3961 whose keys an account that offers the bits `offered` holds, strongest first:
+    /// 20 and 19 for the AES-SHA2 bits of RFC 8009, then 18 and 17 for the AES-SHA1 bits of RFC 3962. The DES
+    /// and RC4 bits give none.
+    pub fn keys(offered: u32) -> Vec<i32> {
+        [
+            (AES256_CTS_HMAC_SHA384_192, 20),
+            (AES128_CTS_HMAC_SHA256_128, 19),
+            (AES256_CTS_HMAC_SHA1_96, 18),
+            (AES128_CTS_HMAC_SHA1_96, 17),
+        ]
+        .into_iter()
+        .filter(|(bit, _)| offered & bit != 0)
+        .map(|(_, enctype)| enctype)
+        .collect()
+    }
+}
+
+/// The salt of the keys of a user account, [MS-KILE] 3.1.1.2: the realm, which is `domain` in upper case,
+/// then the account's name. The name is that of `upn`, the account's `userPrincipalName`, where it has one:
+/// the part before its last `@`, with every `/` dropped. It is `account`, the `sAMAccountName` as the
+/// directory holds it, where it has none. A service account that is a user account takes the same salt. An
+/// account renamed since its password was set keeps the salt of its old name, which
+/// `truenas_krb5::etype_info` reads from the KDC.
+pub fn user_salt(domain: &str, account: &str, upn: Option<&str>) -> String {
+    let name = match upn {
+        Some(upn) => upn
+            .rsplit_once('@')
+            .map_or(upn, |(name, _)| name)
+            .replace('/', ""),
+        None => account.to_owned(),
+    };
+    format!("{}{name}", domain.to_ascii_uppercase())
 }
 
 /// The DN that names the well-known object `guid` of the naming context `base`, [MS-ADTS] 3.1.1.3.1.2.4.
@@ -45,6 +80,7 @@ pub struct Computer {
     domain: String,
     container: String,
     dns_host_name: String,
+    aliases: Vec<String>,
     /// The bits of [`enctypes`] that `msDS-SupportedEncryptionTypes` holds.
     pub enctypes: u32,
     /// `operatingSystem` and `operatingSystemVersion`, where they are given.
@@ -58,14 +94,7 @@ impl Computer {
     /// must be a DNS label of 1 to 15 letters, digits and hyphens that is not all digits, because the DNS
     /// name of the computer is made of it. The account offers the AES enctypes and no others.
     pub fn new(name: &str, domain: &str, container: &str) -> Result<Computer> {
-        let name_ok = (1..=15).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            && !name.starts_with('-')
-            && !name.ends_with('-')
-            && !name.bytes().all(|byte| byte.is_ascii_digit());
-        if !name_ok {
+        if !netbios_name(name) {
             return Err(Error::Invalid(
                 "a computer name that is not 1 to 15 letters, digits and hyphens",
             ));
@@ -78,6 +107,7 @@ impl Computer {
             domain: domain.to_ascii_lowercase(),
             container: container.to_owned(),
             dns_host_name: format!("{}.{}", name.to_ascii_lowercase(), domain.to_ascii_lowercase()),
+            aliases: Vec::new(),
             enctypes: enctypes::AES128_CTS_HMAC_SHA1_96 | enctypes::AES256_CTS_HMAC_SHA1_96,
             os: None,
             upn: false,
@@ -108,13 +138,62 @@ impl Computer {
     /// Give the computer the DNS name `name`, as a host whose DNS name is not its NetBIOS name has. Its
     /// service principal names and its user principal name follow it, and its salt does not. A DC lets
     /// the account itself, or one made through a quota of machine accounts, hold only a name under the
-    /// computer's name and the domain or an allowed suffix, [MS-ADTS] 3.1.1.5.3.1.1.2.
+    /// computer's name and the domain or an allowed suffix, [MS-ADTS] 3.1.1.5.3.1.1.2. A name that an alias's
+    /// DNS name is already is refused, since the account's SPNs would hold it twice.
     pub fn set_dns_host_name(&mut self, name: &str) -> Result<()> {
         if !truenas_dns::name::is_plain_name(name) {
             return Err(Error::Invalid("a DNS host name that is not a DNS name"));
         }
-        self.dns_host_name = name.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        if self.additional_dns_host_names().contains(&name) {
+            return Err(Error::Invalid("a DNS host name that an alias has"));
+        }
+        self.dns_host_name = name;
         Ok(())
+    }
+
+    /// Give the computer the NetBIOS aliases `aliases`, each under the rules of [`Computer::new`] for a name,
+    /// as a host that answers to more names than its own has. Each alias gets the service principal names
+    /// that the computer's name has and a DNS name in the domain, which `msDS-AdditionalDnsHostName` holds,
+    /// [MS-ADTS] 3.1.1.5.3.1.1.3. An alias that is the computer's name or another alias is refused, and so is
+    /// one whose DNS name is the computer's, since the account's SPNs would hold that name twice.
+    pub fn set_aliases(&mut self, aliases: &[&str]) -> Result<()> {
+        let mut upper: Vec<String> = Vec::with_capacity(aliases.len());
+        for alias in aliases {
+            if !netbios_name(alias) {
+                return Err(Error::Invalid(
+                    "an alias that is not 1 to 15 letters, digits and hyphens",
+                ));
+            }
+            let alias = alias.to_ascii_uppercase();
+            if alias == self.name || upper.contains(&alias) {
+                return Err(Error::Invalid("an alias that the computer has already"));
+            }
+            if self.alias_dns_name(&alias) == self.dns_host_name {
+                return Err(Error::Invalid("an alias whose DNS name is the computer's"));
+            }
+            upper.push(alias);
+        }
+        self.aliases = upper;
+        Ok(())
+    }
+
+    /// The computer's NetBIOS aliases, in upper case.
+    pub fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
+    /// The DNS names of the aliases, which `msDS-AdditionalDnsHostName` holds: each alias in lower case in
+    /// the domain.
+    pub fn additional_dns_host_names(&self) -> Vec<String> {
+        self.aliases
+            .iter()
+            .map(|alias| self.alias_dns_name(alias))
+            .collect()
+    }
+
+    fn alias_dns_name(&self, alias: &str) -> String {
+        format!("{}.{}", alias.to_ascii_lowercase(), self.domain)
     }
 
     /// The DN of the account.
@@ -123,13 +202,31 @@ impl Computer {
     }
 
     /// The account's service principal names: `HOST/` and `RestrictedKrbHost/`, each with the computer's name
-    /// and with its DNS name.
+    /// and with its DNS name, and then each with every alias and with the alias's DNS name.
     pub fn spns(&self) -> Vec<String> {
+        let mut spns = self.own_spns();
+        spns.extend(self.alias_spns());
+        spns
+    }
+
+    fn own_spns(&self) -> Vec<String> {
         let dns = self.dns_host_name();
         ["HOST", "RestrictedKrbHost"]
             .into_iter()
             .flat_map(|class| [format!("{class}/{}", self.name), format!("{class}/{dns}")])
             .collect()
+    }
+
+    fn alias_spns(&self) -> Vec<String> {
+        let mut spns = Vec::new();
+        for alias in &self.aliases {
+            let dns = self.alias_dns_name(alias);
+            for class in ["HOST", "RestrictedKrbHost"] {
+                spns.push(format!("{class}/{alias}"));
+                spns.push(format!("{class}/{dns}"));
+            }
+        }
+        spns
     }
 
     /// The account's user principal name, `host/<DNS name>@<realm>`.
@@ -149,14 +246,19 @@ impl Computer {
     }
 
     /// The principals that a key table of the account holds: the account itself and the host principals of
-    /// its names, each in the realm.
+    /// its names and of its aliases, each in the realm.
     pub fn principals(&self) -> Vec<String> {
         let realm = self.realm();
-        vec![
+        let mut principals = vec![
             format!("{}@{realm}", self.account()),
             format!("host/{}@{realm}", self.name.to_ascii_lowercase()),
             format!("host/{}@{realm}", self.dns_host_name()),
-        ]
+        ];
+        for alias in &self.aliases {
+            principals.push(format!("host/{}@{realm}", alias.to_ascii_lowercase()));
+            principals.push(format!("host/{}@{realm}", self.alias_dns_name(alias)));
+        }
+        principals
     }
 
     /// The filter for the account by its name.
@@ -181,14 +283,33 @@ impl Computer {
                 [control::WORKSTATION_TRUST_ACCOUNT.to_string()],
             ),
             text(schema::DNS_HOST_NAME.name(), [self.dns_host_name()]),
-            text(schema::SERVICE_PRINCIPAL_NAME.name(), self.spns()),
+            text(schema::SERVICE_PRINCIPAL_NAME.name(), self.own_spns()),
             unicode_pwd(password),
         ]
     }
 
-    /// The changes that set the user principal name and the operating system where they are given, which
-    /// [`Computer::entry`] leaves out. There are none where neither is given.
+    /// The changes that set the user principal name, the operating system and the aliases where they are
+    /// given, which [`Computer::entry`] leaves out. There are none where none is given.
     pub fn settings(&self) -> Vec<Modification> {
+        let mut changes = self.named();
+        if !self.aliases.is_empty() {
+            changes.push(self.additional_dns_host_names_change());
+            changes.push(Modification::Add(text(
+                schema::SERVICE_PRINCIPAL_NAME.name(),
+                self.alias_spns(),
+            )));
+        }
+        changes
+    }
+
+    fn additional_dns_host_names_change(&self) -> Modification {
+        Modification::Replace(text(
+            schema::ADDITIONAL_DNS_HOST_NAME.name(),
+            self.additional_dns_host_names(),
+        ))
+    }
+
+    pub(crate) fn named(&self) -> Vec<Modification> {
         let mut changes = Vec::new();
         if self.upn {
             changes.push(Modification::Replace(text(
@@ -218,28 +339,117 @@ impl Computer {
         ))]
     }
 
-    /// The changes that make an existing account this one, with `password` as its password set by an
-    /// administrator. `control` is the account's `userAccountControl`, of which the change keeps every bit
-    /// but the disabled bit and the bits of the account's type, so that what was set on the account, its
-    /// delegation among them, stays as it was, [MS-ADTS] 2.2.16. The account keeps its DN.
-    pub fn changes(&self, password: &str, control: u32) -> Vec<Modification> {
+    /// The changes that make `account`, which exists, this one, with `password` as its password set by an
+    /// administrator. Of the account's `userAccountControl` they keep every bit but the disabled bit and the
+    /// bits of the account's type, so that what was set on the account, its delegation among them, stays as
+    /// it was, [MS-ADTS] 2.2.16. The service principal names become those that the account holds and the
+    /// computer's, a name compared whatever its case, so that one set for another service or host stays.
+    /// `msDS-AdditionalDnsHostName` becomes the aliases' DNS names where the computer has aliases and is left
+    /// as it is where it has none. The user principal name, the operating system and the enctypes are left
+    /// out, since a DC may refuse them to the creator of an account that a quota made. The account keeps its
+    /// DN.
+    pub fn changes(&self, account: &ComputerAccount, password: &str) -> Vec<Modification> {
         let mut changes = vec![
             Modification::Replace(text(
                 schema::USER_ACCOUNT_CONTROL.name(),
-                [rejoined(control).to_string()],
+                [rejoined(account.control).to_string()],
             )),
             Modification::Replace(text(schema::DNS_HOST_NAME.name(), [self.dns_host_name()])),
-            Modification::Replace(text(schema::SERVICE_PRINCIPAL_NAME.name(), self.spns())),
-            Modification::Replace(unicode_pwd(password)),
         ];
-        changes.extend(self.enctypes_change());
-        changes.extend(self.settings());
+        if !self.aliases.is_empty() {
+            changes.push(self.additional_dns_host_names_change());
+        }
+        let mut spns = account.spns.clone();
+        for spn in self.spns() {
+            if !spns.iter().any(|held| held.to_lowercase() == spn.to_lowercase()) {
+                spns.push(spn);
+            }
+        }
+        changes.push(Modification::Replace(text(
+            schema::SERVICE_PRINCIPAL_NAME.name(),
+            spns,
+        )));
+        changes.push(Modification::Replace(unicode_pwd(password)));
         changes
     }
 }
 
-/// The `userAccountControl` of an account that a rejoin takes over, from its `control` before: enabled, of a
-/// member computer, and with every other bit as it was.
+fn netbios_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The DN of the container that `ou` names in the domain whose naming context is `base`. A DN is taken
+/// without the spaces around its commas and plus signs and around the equals sign after each attribute type,
+/// since RFC 4514 §3 lets a reader take forms other than its own. It is read as a server writes one, with a
+/// backslash allowed before a character that needs no escape. It is given back in the form of RFC 4514 §2,
+/// so `OU=Lab\?` comes back as `OU=Lab?`. `Computers` is `CN=Computers` of the domain. Any other value is
+/// a path of organizational units that `/` separates, outermost first, so `A/B` is `OU=B,OU=A,<base>`. Each
+/// name of a path is the organizational unit's name as it is, which the function escapes as RFC 4514 §2.4
+/// requires, and an empty name is passed over. An empty `ou` is refused, since the container a computer goes
+/// in by default is the one that `Directory::computers_container` finds.
+pub fn container(ou: &str, base: &str) -> Result<String> {
+    if ou.contains('=') {
+        let dn = unspaced(ou);
+        if let Ok(read) = Dn::parse_received(&dn) {
+            return Ok(read.to_string());
+        }
+    }
+    if ou.eq_ignore_ascii_case("Computers") {
+        return Ok(format!("CN=Computers,{base}"));
+    }
+    let names: Vec<&str> = ou.split('/').filter(|name| !name.is_empty()).collect();
+    if names.is_empty() {
+        return Err(Error::Invalid("an organizational unit with no name"));
+    }
+    let mut container = String::new();
+    for name in names.iter().rev() {
+        container.push_str("OU=");
+        container.push_str(&dn::escape(name.as_bytes()));
+        container.push(',');
+    }
+    container.push_str(base);
+    Ok(container)
+}
+
+fn unspaced(dn: &str) -> String {
+    let mut out = String::with_capacity(dn.len());
+    let mut spaces = 0;
+    let mut after_separator = true;
+    let mut in_type = true;
+    let mut chars = dn.chars();
+    while let Some(c) = chars.next() {
+        if c == ' ' {
+            spaces += 1;
+            continue;
+        }
+        if matches!(c, ',' | '+') || (c == '=' && in_type) {
+            out.push(c);
+            spaces = 0;
+            after_separator = true;
+            in_type = c != '=';
+            continue;
+        }
+        if !after_separator {
+            out.extend(std::iter::repeat_n(' ', spaces));
+        }
+        spaces = 0;
+        after_separator = false;
+        out.push(c);
+        if c == '\\'
+            && let Some(escaped) = chars.next()
+        {
+            out.push(escaped);
+        }
+    }
+    out
+}
+
 fn rejoined(control: u32) -> u32 {
     let kinds = control::TEMP_DUPLICATE_ACCOUNT
         | control::NORMAL_ACCOUNT
@@ -249,12 +459,23 @@ fn rejoined(control: u32) -> u32 {
     (control & !(control::ACCOUNT_DISABLE | kinds)) | control::WORKSTATION_TRUST_ACCOUNT
 }
 
-/// `unicodePwd` holding `password`: the password in quotation marks as UTF-16LE, [MS-ADTS] 3.1.1.3.1.5.1.
+/// `unicodePwd` holding `password`: the password in quotation marks as UTF-16LE, [MS-ADTS] 3.1.1.3.1.5.1. The
+/// value is written once into a buffer of its final length, so that no other copy of the password is left in
+/// freed memory. The caller must burn the value once it is sent.
 pub fn unicode_pwd(password: &str) -> Attribute {
-    let quoted = format!("\"{password}\"");
+    let quote = u16::from(b'"');
+    let units = || {
+        std::iter::once(quote)
+            .chain(password.encode_utf16())
+            .chain(std::iter::once(quote))
+    };
+    let mut value = Vec::with_capacity(2 * units().count());
+    for unit in units() {
+        value.extend_from_slice(&unit.to_le_bytes());
+    }
     Attribute {
         name: schema::UNICODE_PWD.name().into(),
-        values: vec![quoted.encode_utf16().flat_map(u16::to_le_bytes).collect()],
+        values: vec![value],
     }
 }
 
@@ -301,6 +522,8 @@ pub struct ComputerAccount {
     pub dns_host_name: Option<String>,
     /// `servicePrincipalName`.
     pub spns: Vec<String>,
+    /// `msDS-AdditionalDnsHostName`.
+    pub additional_dns_host_names: Vec<String>,
     /// `userPrincipalName`.
     pub user_principal_name: Option<String>,
     /// `msDS-SupportedEncryptionTypes`.
@@ -320,6 +543,7 @@ impl ComputerAccount {
         "userAccountControl",
         "dNSHostName",
         "servicePrincipalName",
+        "msDS-AdditionalDnsHostName",
         "userPrincipalName",
         "msDS-SupportedEncryptionTypes",
         "msDS-KeyVersionNumber",
@@ -337,6 +561,9 @@ impl ComputerAccount {
             spns: schema::SERVICE_PRINCIPAL_NAME
                 .values(entry)
                 .map_err(|_| Error::Malformed("a service principal name"))?,
+            additional_dns_host_names: schema::ADDITIONAL_DNS_HOST_NAME
+                .values(entry)
+                .map_err(|_| Error::Malformed("an additional DNS host name"))?,
             user_principal_name: optional(entry, schema::USER_PRINCIPAL_NAME)?,
             enctypes: optional(entry, schema::SUPPORTED_ENCRYPTION_TYPES)?.map(i32::cast_unsigned),
             kvno: required(entry, schema::KEY_VERSION_NUMBER)?.cast_unsigned(),

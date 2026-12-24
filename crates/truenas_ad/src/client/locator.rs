@@ -18,8 +18,8 @@ use truenas_ros::net::client::{SockId, TimerId};
 #[cfg(feature = "cache")]
 use crate::cache::DcCache;
 use crate::error::{Error, Result};
-use crate::locate::{Action, DomainController, LDAP_PORT, Next, Pings, STAGGER, Search, TIMEOUT};
-use crate::ping::{DcFlags, MAX_MESSAGE_ID, Netlogon};
+use crate::locate::{Action, DomainController, LDAP_PORT, Next, Pings, STAGGER, Search, TIMEOUT, Wanted};
+use crate::ping::{DcFlags, MAX_MESSAGE_ID, Netlogon, Ping};
 
 const RETRY: Duration = Duration::from_millis(5);
 
@@ -27,6 +27,7 @@ const RETRY: Duration = Duration::from_millis(5);
 struct Outcome {
     found: Option<DomainController>,
     silent: Vec<SocketAddr>,
+    unknown: bool,
 }
 
 type Answer = Box<dyn FnOnce(&mut Loop, Result<Outcome>)>;
@@ -44,6 +45,8 @@ pub struct Locator {
     stagger: Duration,
     timeout: Duration,
     ping_port: u16,
+    host: Option<String>,
+    next_closest: bool,
     #[cfg(feature = "cache")]
     cache: Option<DcCache>,
 }
@@ -56,9 +59,32 @@ impl Locator {
             stagger: STAGGER,
             timeout: TIMEOUT,
             ping_port: LDAP_PORT,
+            host: None,
+            next_closest: false,
             #[cfg(feature = "cache")]
             cache: None,
         }
+    }
+
+    /// Set the client's NetBIOS name, which each ping carries as its `Host`, as [`Search::set_host`] says. A
+    /// locator without one sends none.
+    pub fn set_host(&mut self, host: Option<&str>) {
+        self.host = host.map(str::to_owned);
+    }
+
+    /// Set whether a search that turns to the client's own site tries the next-closest site before the
+    /// domain's DCs, the P flag of [MS-NRPC] 3.5.4.3.1. It is off unless this sets it.
+    pub fn set_next_closest(&mut self, next_closest: bool) {
+        self.next_closest = next_closest;
+    }
+
+    fn prepared(&self, mut search: Search) -> Search {
+        search.set_ping_port(self.ping_port);
+        if let Some(host) = &self.host {
+            search.set_host(host);
+        }
+        search.set_next_closest(self.next_closest);
+        search
     }
 
     /// Set the cache of the DCs that [`Locator::find`] tries first, and keeps what it finds in. A locator
@@ -111,14 +137,53 @@ impl Locator {
         needs: DcFlags,
         done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
     ) {
-        let mut search = Search::new(domain, site, needs);
-        search.set_ping_port(self.ping_port);
+        let wanted = Wanted {
+            needs,
+            ..Wanted::default()
+        };
+        self.find_with(lp, domain, site, &wanted, done);
+    }
+
+    /// Run `done` with a domain controller of `domain` that is what `wanted` says, found as [`Locator::find`]
+    /// finds one. A DC that has the flags of `wanted.prefers` is taken over one without them within a round
+    /// of pings, and a search for an account passes over a DC that does not hold it.
+    pub fn find_with(
+        &self,
+        lp: &mut Loop,
+        domain: &str,
+        site: Option<&str>,
+        wanted: &Wanted,
+        done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
+    ) {
+        let mut search = self.prepared(Search::wanting(domain, site, wanted));
         self.remember(&mut search);
         Finding {
             locator: self.clone(),
             search,
             done: Box::new(done),
             from_cache: false,
+            keeps: true,
+        }
+        .step(lp);
+    }
+
+    /// Run `done` with a domain controller of the domain whose GUID is `guid` in the forest `forest`, found
+    /// through the record that a domain keeps through a rename, as [`Search::by_guid`] says. The cache is
+    /// neither asked nor told, since it keeps DCs by the domain's name.
+    pub fn find_by_guid(
+        &self,
+        lp: &mut Loop,
+        guid: [u8; 16],
+        forest: &str,
+        wanted: &Wanted,
+        done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
+    ) {
+        Finding {
+            locator: self.clone(),
+            search: self.prepared(Search::by_guid(guid, forest, wanted)),
+            done: Box::new(done),
+            from_cache: false,
+            keeps: false,
         }
         .step(lp);
     }
@@ -134,13 +199,13 @@ impl Locator {
         needs: DcFlags,
         done: impl FnOnce(&mut Loop, Result<DomainController>) + 'static,
     ) {
-        let mut search = Search::new(domain, site, needs);
-        search.set_ping_port(self.ping_port);
+        let search = self.prepared(Search::new(domain, site, needs));
         Finding {
             locator: self.clone(),
             search,
             done: Box::new(done),
             from_cache: false,
+            keeps: true,
         }
         .step(lp);
     }
@@ -238,25 +303,29 @@ impl Locator {
             done(lp, reply);
         });
         let locator = self.clone();
-        let domain = domain.to_owned();
+        let ping = self.prepared(Search::new(domain, None, DcFlags(0))).ping();
         lp.timer(Duration::ZERO, move |lp| {
-            locator.round(lp, &domain, &[address], None, answer);
+            locator.round(lp, &ping, &[address], None, DcFlags(0), answer);
         });
     }
 
     fn round(
         &self,
         lp: &mut Loop,
-        domain: &str,
+        ping: &Ping,
         addresses: &[SocketAddr],
         needs: Option<DcFlags>,
+        prefers: DcFlags,
         answer: Answer,
     ) {
         if addresses.is_empty() {
             return later(lp, answer, Ok(Outcome::default()));
         }
-        let pings =
-            random_id(lp).and_then(|id| Pings::new(domain, addresses, id, needs, self.stagger, self.timeout));
+        let pings = random_id(lp).and_then(|id| {
+            let mut pings = Pings::new(ping, addresses, id, needs, self.stagger, self.timeout)?;
+            pings.set_prefers(prefers);
+            Ok(pings)
+        });
         match pings {
             Ok(pings) => {
                 let round = Rc::new(RefCell::new(Round {
@@ -279,6 +348,7 @@ struct Finding {
     search: Search,
     done: Found,
     from_cache: bool,
+    keeps: bool,
 }
 
 impl Finding {
@@ -298,20 +368,26 @@ impl Finding {
                 addresses(lp, resolver, &name, then);
             }
             Step::Ping(addresses) => {
-                let domain = self.search.domain().to_owned();
-                let needs = self.search.needs();
+                let ping = self.search.ping();
+                let (needs, prefers) = (self.search.needs(), self.search.prefers());
                 let locator = self.locator.clone();
                 let remembering = self.search.remembering();
                 let answer: Answer = Box::new(move |lp, outcome| match outcome {
                     Ok(outcome) if remembering => {
                         let (locator, domain) = (self.locator.clone(), self.search.domain().to_owned());
                         locator.forget(lp, domain, outcome.silent, move |lp| {
+                            if outcome.unknown {
+                                self.search.answered_unknown();
+                            }
                             self.search.pinged(outcome.found);
                             self.from_cache = matches!(self.search.next(), Next::Done);
                             self.step(lp);
                         });
                     }
                     Ok(outcome) => {
+                        if outcome.unknown {
+                            self.search.answered_unknown();
+                        }
                         self.search.pinged(outcome.found);
                         self.step(lp);
                     }
@@ -320,13 +396,13 @@ impl Finding {
                         self.step(lp);
                     }
                 });
-                locator.round(lp, &domain, &addresses, Some(needs), answer);
+                locator.round(lp, &ping, &addresses, Some(needs), prefers, answer);
             }
             Step::Done => {
                 let domain = self.search.domain().to_owned();
                 let (locator, done) = (self.locator, self.done);
                 match self.search.finish() {
-                    Ok(found) if !self.from_cache => {
+                    Ok(found) if self.keeps && !self.from_cache => {
                         let kept = found.clone();
                         locator.keep(lp, domain, kept, move |lp| done(lp, Ok(found)));
                     }
@@ -474,11 +550,13 @@ fn end(lp: &mut Loop, round: &Rc<RefCell<Round>>) {
     if let (Some(pings), Some(answer)) = (pings, answer) {
         let mut silent = pings.silent();
         silent.retain(|address| !unsent.contains(address));
+        let unknown = pings.answered_unknown();
         answer(
             lp,
             Ok(Outcome {
                 found: pings.finish(),
                 silent,
+                unknown,
             }),
         );
     }

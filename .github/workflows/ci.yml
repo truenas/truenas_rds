@@ -31,7 +31,7 @@ env:
     valgrind --error-exitcode=99 --leak-check=full
     --errors-for-leak-kinds=definite --quiet --fair-sched=yes
     --trace-children=yes
-    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit
+    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify
 
 # Every cargo step passes --locked: Cargo.lock is committed, so a lockfile that
 # has drifted from the manifests fails here rather than being rewritten in
@@ -84,7 +84,7 @@ jobs:
     # checked alone, since a build of several unifies the features that their dependencies ask for.
     - name: clippy without the drivers
       run: |
-        for crate in truenas_rds_common truenas_dns truenas_ldap truenas_ad truenas_ipa; do
+        for crate in truenas_rds_common truenas_dns truenas_ldap truenas_ad truenas_ipa truenas_netlogon; do
           cargo clippy -p "$crate" --no-default-features --lib --tests --locked -- -D warnings
         done
 
@@ -106,14 +106,16 @@ jobs:
     # the truenas_mdb that truenas_ds_cache keeps its cache in. The MIT KDC
     # tools (krb5-kdc, krb5-admin-server, krb5-user) back the KDC-backed suites
     # of truenas_krb5, truenas_gssapi and truenas_ldap, which stand a throwaway
-    # realm up in a tempdir. libssl-dev links the truenas_ktls that
-    # truenas_ldap's client runs TLS through.
+    # realm up in a tempdir. krb5-pkinit and krb5-k5tls are the library's
+    # PKINIT and KDC proxy plugins, which truenas_krb5's KDC suite drives.
+    # libssl-dev links the truenas_ktls that truenas_ldap's client runs TLS
+    # through.
     - name: Install system dependencies
       run: |
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-          libkrb5-dev krb5-kdc krb5-admin-server krb5-user liblmdb-dev \
-          libssl-dev pkg-config
+          libkrb5-dev krb5-kdc krb5-admin-server krb5-user krb5-pkinit krb5-k5tls \
+          liblmdb-dev libssl-dev pkg-config
         dpkg-query -W libkrb5-dev liblmdb-dev libssl-dev
         krb5-config --version
 
@@ -159,10 +161,16 @@ jobs:
       run: cargo test --workspace --locked
       env:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
+        TRUENAS_KRB5_REQUIRE_PLUGINS: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
+        TRUENAS_DS_REQUIRE_KDC: "1"
+        TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
+        TRUENAS_IPA_REQUIRE_HTTPS: "1"
+        TRUENAS_REQUIRE_NATIVE: "1"
 
   # Every suite runs again under memcheck. Valgrind runs one thread at a
   # time, so the crates are split between runners. The live suites skip here
@@ -179,13 +187,15 @@ jobs:
         include:
         - shard: kerberos
           packages: >-
-            libkrb5-dev krb5-kdc krb5-admin-server krb5-user liblmdb-dev
-            libssl-dev pkg-config
+            libkrb5-dev krb5-kdc krb5-admin-server krb5-user krb5-pkinit
+            krb5-k5tls liblmdb-dev libssl-dev pkg-config
           select: >-
             -p truenas_krb5 -p truenas_gssapi -p truenas_ipa -p truenas_ldap
         # A crate that no other shard names lands in this one.
         - shard: directory
-          packages: libkrb5-dev liblmdb-dev libssl-dev pkg-config
+          packages: >-
+            libkrb5-dev krb5-kdc krb5-admin-server liblmdb-dev libssl-dev
+            pkg-config
           select: >-
             --workspace --exclude truenas_krb5 --exclude truenas_gssapi
             --exclude truenas_ipa --exclude truenas_ldap
@@ -224,7 +234,9 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: cargo-${{ runner.os }}-memcheck-${{ matrix.shard }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+        key: >-
+          cargo-${{ runner.os }}-memcheck-${{ matrix.shard }}-${{
+          hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
 
     - name: valgrind
       run: |
@@ -233,10 +245,15 @@ jobs:
         cargo test ${{ matrix.select }} --locked
       env:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
+        TRUENAS_KRB5_REQUIRE_PLUGINS: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
+        TRUENAS_DS_REQUIRE_KDC: "1"
+        TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
+        TRUENAS_IPA_REQUIRE_HTTPS: "1"
 
   # `rust-version` in [workspace.package] is a promise to consumers. Build and
   # test on exactly that toolchain so raising the floor is a deliberate edit
@@ -252,8 +269,8 @@ jobs:
       run: |
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-          libkrb5-dev krb5-kdc krb5-admin-server krb5-user liblmdb-dev \
-          libssl-dev pkg-config
+          libkrb5-dev krb5-kdc krb5-admin-server krb5-user krb5-pkinit krb5-k5tls \
+          liblmdb-dev libssl-dev pkg-config
 
     # The kernel loads the tls module on demand only for a caller with
     # CAP_NET_ADMIN, which the tests lack.
@@ -291,10 +308,16 @@ jobs:
       run: cargo test --workspace --locked
       env:
         TRUENAS_KRB5_REQUIRE_KDC: "1"
+        TRUENAS_KRB5_REQUIRE_PLUGINS: "1"
         TRUENAS_GSSAPI_REQUIRE_KDC: "1"
         TRUENAS_LDAP_REQUIRE_KDC: "1"
+        TRUENAS_DS_REQUIRE_KDC: "1"
+        TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
+        TRUENAS_IPA_REQUIRE_HTTPS: "1"
+        TRUENAS_REQUIRE_NATIVE: "1"
 
   # The live suites of truenas_ds_client, truenas_ad and truenas_ldap,
   # against Debian trixie's winbindd, sssd, Samba AD DC and slapd, with every
@@ -323,7 +346,7 @@ jobs:
         include:
         - shard: samba
           packages: >-
-            samba samba-ad-dc samba-ad-provision winbind libnss-winbind samba-common-bin
+            samba samba-ad-dc samba-ad-provision winbind libnss-winbind samba-common-bin ldb-tools
             libkrb5-dev liblmdb-dev libssl-dev pkg-config iproute2 valgrind
           tests: >-
             -p truenas_ds_client -p truenas_ad
@@ -350,6 +373,8 @@ jobs:
       TRUENAS_DS_AD_PASSWORD: Ad-hoc-DC-0
       # The DCs are the job's nameserver, so its DNS serves both domains.
       TRUENAS_DS_AD_DNS: "1"
+      # The DC's own database, which takes what Samba refuses over LDAP.
+      TRUENAS_DS_AD_SAM_LDB: /var/tmp/addc/private/sam.ldb
     steps:
     - uses: actions/checkout@v4
 
@@ -451,6 +476,7 @@ jobs:
     - name: test
       run: cargo test ${{ matrix.tests }} --locked
       env:
+        TRUENAS_REQUIRE_NATIVE: "1"
         TRUENAS_DS_REQUIRE_WINBINDD: "1"
         TRUENAS_DS_REQUIRE_SSSD: "1"
         TRUENAS_DS_REQUIRE_SAMBA_AD: "1"
@@ -459,6 +485,14 @@ jobs:
         TRUENAS_AD_REQUIRE_SAMBA_AD: "1"
         TRUENAS_AD_REQUIRE_AD: "1"
         TRUENAS_LDAP_REQUIRE_SLAPD: "1"
+
+    # The cache folds Active Directory names as the installed Samba lowers them.
+    - name: fold
+      if: matrix.shard == 'samba'
+      run: cargo test -p truenas_ds_cache --lib --locked the_installed_samba_folds_alike
+      env:
+        TRUENAS_REQUIRE_NATIVE: "1"
+        TRUENAS_DS_REQUIRE_SAMBA_UTIL: "1"
 
     - name: valgrind
       run: |
@@ -489,6 +523,8 @@ jobs:
       IPA_IMAGE: quay.io/freeipa/freeipa-server:fedora-44-4.13.7
       TRUENAS_IPA_SERVER: ipa.ipa.test
       TRUENAS_IPA_PASSWORD: Ad-hoc-IPA-0
+      # The server installs its own DNS, which the suite updates as its joined host.
+      TRUENAS_IPA_DNS: "1"
     steps:
     - uses: actions/checkout@v4
 
@@ -496,7 +532,7 @@ jobs:
       run: |
         sudo podman run -d --name ipa -h "$TRUENAS_IPA_SERVER" \
           -e PASSWORD="$TRUENAS_IPA_PASSWORD" "$IPA_IMAGE" \
-          ipa-server-install -U -r IPA.TEST --no-ntp
+          ipa-server-install -U -r IPA.TEST --no-ntp --setup-dns --no-forwarders --no-reverse
         # The container's systemd is running once the installation has finished. It is degraded,
         # or the container has stopped, where the installation failed.
         state=starting
@@ -542,13 +578,16 @@ jobs:
       run: |
         sudo podman exec -e TRUENAS_IPA_SERVER="$TRUENAS_IPA_SERVER" \
           -e TRUENAS_IPA_PASSWORD="$TRUENAS_IPA_PASSWORD" -e TRUENAS_IPA_REQUIRE_SERVER=1 \
+          -e TRUENAS_IPA_DNS="$TRUENAS_IPA_DNS" \
           -e RUST_BACKTRACE="$RUST_BACKTRACE" -e CARGO_TERM_COLOR="$CARGO_TERM_COLOR" \
+          -e TRUENAS_REQUIRE_NATIVE=1 \
           suite cargo test -p truenas_ipa --test freeipa --locked
 
     - name: valgrind
       run: |
         sudo podman exec -e TRUENAS_IPA_SERVER="$TRUENAS_IPA_SERVER" \
           -e TRUENAS_IPA_PASSWORD="$TRUENAS_IPA_PASSWORD" -e TRUENAS_IPA_REQUIRE_SERVER=1 \
+          -e TRUENAS_IPA_DNS="$TRUENAS_IPA_DNS" \
           -e RUST_BACKTRACE="$RUST_BACKTRACE" -e CARGO_TERM_COLOR="$CARGO_TERM_COLOR" \
           -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK \
             --suppressions=$GITHUB_WORKSPACE/valgrind.supp" \

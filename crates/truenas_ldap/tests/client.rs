@@ -3,15 +3,9 @@
 //! RFC 4511.
 #![cfg(feature = "client")]
 
-use openssl::asn1::Asn1Time;
-use openssl::bn::{BigNum, MsbOption};
-use openssl::ec::{EcGroup, EcKey};
-use openssl::hash::MessageDigest;
-use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
-use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectAlternativeName};
-use openssl::x509::{X509, X509NameBuilder};
+use openssl::x509::X509;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -25,19 +19,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use truenas_ktls::Connector;
 use truenas_ldap::client::{
-    self, Attribute, Entry, Found, Ldap, Loop, Modification, Next, Query, Range, Resolver, Url,
+    self, Attribute, Entry, Found, Ldap, Loop, Modification, Next, Query, Range, Resolver, Streamed, Url,
 };
 use truenas_ldap::sasl::{ContextFlags, GssContext, GssInitiator, GssMechanism, Protection, Step, Unwrapped};
+use truenas_ldap::schema::{RootDse, Subschema};
 use truenas_ldap::{Control, Error, MESSAGE_MAX, ResultCode, Scope};
 use truenas_ros::net::CloseReason;
 use truenas_testkit::event_loop::{new_loop, turn_until, wait};
-use truenas_testkit::under_memcheck;
-
-fn hex(s: &str) -> Vec<u8> {
-    s.split_whitespace()
-        .map(|b| u8::from_str_radix(b, 16).unwrap())
-        .collect()
-}
+use truenas_testkit::{hex, tls, tlv, under_memcheck};
 
 fn expect(stream: &mut impl Read, expect: &str) {
     expect_bytes(stream, &hex(expect));
@@ -460,60 +449,13 @@ struct Pki {
     key: PKey<Private>,
 }
 
-fn ec_key() -> PKey<Private> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
-}
-
-fn name(cn: &str) -> openssl::x509::X509Name {
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
-    name.build()
-}
-
-fn certificate(cn: &str, key: &PKey<Private>) -> openssl::x509::X509Builder {
-    let name = name(cn);
-    let mut builder = X509::builder().unwrap();
-    builder.set_version(2).unwrap();
-    let mut serial = BigNum::new().unwrap();
-    serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
-    builder
-        .set_serial_number(&serial.to_asn1_integer().unwrap())
-        .unwrap();
-    builder.set_subject_name(&name).unwrap();
-    builder.set_pubkey(key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
-        .unwrap();
-    builder
-}
-
 fn pki() -> Pki {
-    let ca_key = ec_key();
-    let mut ca = certificate("authority", &ca_key);
-    ca.set_issuer_name(&name("authority")).unwrap();
-    ca.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
-        .unwrap();
-    ca.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
-        .unwrap();
-    ca.sign(&ca_key, MessageDigest::sha256()).unwrap();
-    let ca = ca.build();
-    let key = ec_key();
-    let mut cert = certificate("server.example", &key);
-    cert.set_issuer_name(ca.subject_name()).unwrap();
-    let san = SubjectAlternativeName::new()
-        .ip("127.0.0.1")
-        .build(&cert.x509v3_context(Some(&ca), None))
-        .unwrap();
-    cert.append_extension(san).unwrap();
-    cert.sign(&ca_key, MessageDigest::sha256()).unwrap();
+    let (ca, ca_key) = tls::authority("authority");
+    let (cert, key) = tls::issued(&ca, &ca_key, "server.example", &["127.0.0.1"], &[]);
     Pki {
         ca,
         ca_key,
-        cert: cert.build(),
+        cert,
         key,
     }
 }
@@ -536,11 +478,7 @@ impl Pki {
     }
 
     fn client(&self) -> (X509, PKey<Private>) {
-        let key = ec_key();
-        let mut cert = certificate("client.example", &key);
-        cert.set_issuer_name(self.ca.subject_name()).unwrap();
-        cert.sign(&self.ca_key, MessageDigest::sha256()).unwrap();
-        (cert.build(), key)
+        tls::issued(&self.ca, &self.ca_key, "client.example", &[], &[])
     }
 
     fn ca_file(&self, dir: &Path) -> PathBuf {
@@ -586,6 +524,7 @@ fn ktls() -> bool {
             !required("TRUENAS_LDAP_REQUIRE_KTLS"),
             "kernel TLS does not engage on this host"
         );
+        truenas_testkit::skipped("kernel TLS does not engage on this host");
     }
     engaged
 }
@@ -673,12 +612,6 @@ fn rfc4513_3_1_start_tls_moves_the_connection_under_kernel_tls() {
     finish(&mut lp, server);
 }
 
-/// X.690 §8.1.3.4.
-fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    assert!(value.len() < 0x80, "a value too long for the short form");
-    [&[tag, value.len() as u8][..], value].concat()
-}
-
 /// RFC 4511 §4.1.1.
 fn message(id: u8, op: &[u8], controls: &[Vec<u8>]) -> Vec<u8> {
     let mut body = [tlv(0x02, &[id]), op.to_vec()].concat();
@@ -696,8 +629,13 @@ fn ldap_result(tag: u8, code: u8) -> Vec<u8> {
     )
 }
 
-/// RFC 4511 §4.5.1.
+/// RFC 4511 §4.5.1, with the filter `(objectClass=*)`.
 fn search_of(base: &str, scope: u8, attributes: &[&str]) -> Vec<u8> {
+    search_filtered(base, scope, &tlv(0x87, b"objectClass"), attributes)
+}
+
+/// RFC 4511 §4.5.1.
+fn search_filtered(base: &str, scope: u8, filter: &[u8], attributes: &[&str]) -> Vec<u8> {
     let attributes: Vec<u8> = attributes
         .iter()
         .flat_map(|name| tlv(0x04, name.as_bytes()))
@@ -709,7 +647,7 @@ fn search_of(base: &str, scope: u8, attributes: &[&str]) -> Vec<u8> {
         tlv(0x02, &[0]),
         tlv(0x02, &[0]),
         tlv(0x01, &[0]),
-        tlv(0x87, b"objectClass"),
+        filter.to_vec(),
         tlv(0x30, &attributes),
     ];
     tlv(0x63, &request.concat())
@@ -929,11 +867,78 @@ fn rfc2696_pages_follow_the_cookie() {
     finish(&mut lp, server);
 }
 
+/// RFC 2696 §3, which has a server ignore the control of a search whose size limit is no more than a page,
+/// so that an answer without the control is the walk's one page. Without a size limit the control must come
+/// back.
+#[test]
+fn rfc2696_3_a_size_limit_within_a_page_may_be_answered_unpaged() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, |mut s| {
+        let request = [
+            tlv(0x04, b"dc=x"),
+            tlv(0x0a, &[2]),
+            tlv(0x0a, &[0]),
+            // sizeLimit
+            tlv(0x02, &[2]),
+            tlv(0x02, &[0]),
+            tlv(0x01, &[0]),
+            tlv(0x87, b"objectClass"),
+            tlv(0x30, b""),
+        ];
+        expect_bytes(
+            &mut s,
+            &message(1, &tlv(0x63, &request.concat()), &[paged(true, 2, b"")]),
+        );
+        let answer = [
+            message(1, &entry_of("cn=a", &[]), &[]),
+            message(1, &entry_of("cn=b", &[]), &[]),
+            message(1, &ldap_result(0x65, 0), &[]),
+        ];
+        s.write_all(&answer.concat()).unwrap();
+        expect_bytes(
+            &mut s,
+            &message(2, &search_of("dc=x", 2, &[]), &[paged(true, 2, b"")]),
+        );
+        s.write_all(&message(2, &ldap_result(0x65, 0), &[])).unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "asked after the one page: {rest:02x?}");
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let pages: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+    let walk = |lp: &mut Loop, size_limit: u32| -> truenas_ldap::Result<()> {
+        let query = Query {
+            size_limit,
+            ..Query::new("dc=x", Scope::Subtree, "(objectClass=*)")
+        };
+        let seen = Rc::clone(&pages);
+        wait(lp, |lp, done| {
+            ldap.pages(
+                lp,
+                &query,
+                2,
+                move |lp, page, next| {
+                    seen.borrow_mut().push(dns(page));
+                    next.more(lp);
+                },
+                done,
+            );
+        })
+    };
+    walk(&mut lp, 2).unwrap();
+    assert_eq!(*pages.borrow(), [vec!["cn=a", "cn=b"]]);
+    let err = walk(&mut lp, 0).unwrap_err();
+    assert!(matches!(err, Error::Malformed(_)), "{err}");
+    ldap.close(&mut lp);
+    finish(&mut lp, server);
+}
+
 /// The DNs of a page's entries and the URIs of its continuation references.
 type Page = (Vec<String>, Vec<Vec<String>>);
 
-/// RFC 4511 §4.5.3, a continuation reference reaches the caller with its URIs, so a read that meets one does not
-/// pass as whole, and a last page that holds a reference alone is still given to the walk.
+/// RFC 4511 §4.5.3, a continuation reference reaches the caller with its URIs, so a read that meets one does
+/// not pass as whole, and a last page that holds a reference alone is still given to the walk.
 #[test]
 fn rfc4511_4_5_3_continuation_references_reach_the_caller() {
     let Some(mut lp) = new_loop() else { return };
@@ -1059,9 +1064,60 @@ fn a_walk_waits_for_its_page_to_be_handed_back() {
         "the walk ended before its last page was handed back"
     );
     held.take().unwrap().more(&mut lp);
+    turn_until(&mut lp, SOON, || ended.borrow().is_some());
     ended.take().unwrap().unwrap();
     ldap.close(&mut lp);
     finish(&mut lp, server);
+}
+
+/// [`Ldap::pages`]: neither `page` nor `done` runs inside [`Next::more`] or [`Next::stop`], so a callback
+/// that holds a borrow across either call on the last page does not meet the borrow that `done` takes, and
+/// `done` runs once.
+#[test]
+fn a_walk_ends_after_the_call_that_ends_it_returns() {
+    #[derive(Default)]
+    struct Walked {
+        pages: Vec<Vec<String>>,
+        ended: Vec<truenas_ldap::Result<()>>,
+    }
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, |mut s| {
+        let page = |id| message(id, &search_of("dc=x", 2, &[]), &[paged(true, 2, b"")]);
+        let done = |id| message(id, &ldap_result(0x65, 0), &[paged(false, 0, b"")]);
+        for id in [1, 2] {
+            expect_bytes(&mut s, &page(id));
+            s.write_all(&[message(id, &entry_of("cn=a", &[]), &[]), done(id)].concat())
+                .unwrap();
+        }
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let query = Query::new("dc=x", Scope::Subtree, "(objectClass=*)");
+    let walks = [false, true].map(|stop| {
+        let walk: Rc<RefCell<Walked>> = Rc::default();
+        let (seen, ended) = (Rc::clone(&walk), Rc::clone(&walk));
+        ldap.pages(
+            &mut lp,
+            &query,
+            2,
+            move |lp, page, next| {
+                let mut walk = seen.borrow_mut();
+                walk.pages.push(dns(page));
+                if stop { next.stop(lp) } else { next.more(lp) }
+            },
+            move |_, walked| ended.borrow_mut().ended.push(walked),
+        );
+        turn_until(&mut lp, SOON, || !walk.borrow().ended.is_empty());
+        walk
+    });
+    ldap.close(&mut lp);
+    finish(&mut lp, server);
+    for walk in walks {
+        let walk = walk.borrow();
+        assert_eq!(walk.pages, [vec!["cn=a"]]);
+        assert!(matches!(walk.ended.as_slice(), [Ok(())]), "{:?}", walk.ended);
+    }
 }
 
 /// X.690 §8.1.3.5.
@@ -1070,10 +1126,105 @@ fn long(tag: u8, value: &[u8]) -> Vec<u8> {
     [&[tag, 0x84][..], &length, value].concat()
 }
 
+/// X.690 §8.1.3.4 and §8.1.3.5, a length in the short form or in the long form of as few bytes as it takes.
+fn element(tag: u8, value: &[u8]) -> Vec<u8> {
+    if value.len() < 0x80 {
+        return tlv(tag, value);
+    }
+    let length = value.len().to_be_bytes();
+    let skip = length.iter().take_while(|byte| **byte == 0).count();
+    let form = 0x80 | u8::try_from(length.len() - skip).unwrap();
+    [&[tag, form][..], &length[skip..], value].concat()
+}
+
+/// RFC 4511 §4.6, the ModifyRequest of message `id` that replaces `jpegPhoto` of `cn=x` with `value`.
+fn photo(id: u8, value: &[u8]) -> Vec<u8> {
+    let modification = element(
+        0x30,
+        &[tlv(0x04, b"jpegPhoto"), element(0x31, &element(0x04, value))].concat(),
+    );
+    let change = element(0x30, &[tlv(0x0a, &[2]), modification].concat());
+    let request = element(0x66, &[tlv(0x04, b"cn=x"), element(0x30, &change)].concat());
+    element(0x30, &[tlv(0x02, &[id]), request].concat())
+}
+
+fn small_backlog() -> Option<Loop> {
+    let mut config = client::config(&client::Options::default());
+    config.max_send_backlog = 64 << 10;
+    truenas_testkit::event_loop::new_loop_configured(config)
+}
+
+fn modify_photo(lp: &mut Loop, ldap: Ldap, value: Vec<u8>) -> Rc<RefCell<Option<truenas_ldap::Result<()>>>> {
+    let slot: Rc<RefCell<Option<truenas_ldap::Result<()>>>> = Rc::default();
+    let put = Rc::clone(&slot);
+    let photo = Modification::Replace(Attribute {
+        name: "jpegPhoto".into(),
+        values: vec![value],
+    });
+    ldap.modify(lp, "cn=x", &[photo], move |_, outcome| {
+        *put.borrow_mut() = Some(outcome);
+    });
+    slot
+}
+
+/// RFC 4511 §4.6: a request larger than the loop's send backlog goes out whole once the backlog has room, and
+/// an operation sent before it is answered as its response says.
+#[test]
+fn a_request_past_the_send_backlog_goes_out_whole() {
+    let Some(mut lp) = small_backlog() else { return };
+    let value = vec![b'v'; 4 * lp.config().max_send_backlog];
+    let (listener, addr) = listen();
+    let modify = photo(2, &value);
+    let server = serve(listener, move |mut s| {
+        expect(&mut s, &delete(1));
+        expect_bytes(&mut s, &modify);
+        send(&mut s, &delete_done(1));
+        s.write_all(&message(2, &ldap_result(0x67, 0), &[])).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let deleted: Rc<RefCell<Option<truenas_ldap::Result<()>>>> = Rc::default();
+    let put = Rc::clone(&deleted);
+    ldap.delete(&mut lp, "cn=x", move |_, outcome| {
+        *put.borrow_mut() = Some(outcome)
+    });
+    let modified = modify_photo(&mut lp, ldap, value);
+    turn_until(&mut lp, SOON, || {
+        deleted.borrow().is_some() && modified.borrow().is_some()
+    });
+    deleted.take().unwrap().unwrap();
+    modified.take().unwrap().unwrap();
+    assert!(ldap.is_open(&lp));
+    ldap.close(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// RFC 4511 §4.3: an unbind after a request larger than the loop's send backlog goes out after it, and the
+/// connection closes once both are out.
+#[test]
+fn an_unbind_waits_for_a_request_past_the_send_backlog() {
+    let Some(mut lp) = small_backlog() else { return };
+    let value = vec![b'v'; 4 * lp.config().max_send_backlog];
+    let (listener, addr) = listen();
+    let modify = photo(1, &value);
+    let server = serve(listener, move |mut s| {
+        expect_bytes(&mut s, &modify);
+        expect(&mut s, &unbind(2));
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let modified = modify_photo(&mut lp, ldap, value);
+    ldap.unbind(&mut lp);
+    turn_until(&mut lp, SOON, || modified.borrow().is_some());
+    let modified = modified.take().unwrap();
+    assert!(matches!(modified, Err(Error::Closed(_))), "{modified:?}");
+    finish(&mut lp, server);
+}
+
 #[test]
 fn a_message_past_16_mib_is_taken() {
     if under_memcheck() {
-        return;
+        return truenas_testkit::skipped("under memcheck");
     }
     let Some(mut lp) = new_loop() else { return };
     let (listener, addr) = listen();
@@ -1610,4 +1761,400 @@ fn a_connect_closed_before_it_ends_fails() {
         ldap.close(lp);
     });
     assert!(matches!(up, Err(Error::State(_))), "{up:?}");
+}
+
+/// RFC 4511 §4.2.1 and §4.14.1, which let no request go out during a bind or StartTLS, so an unbind then
+/// closes the connection without its request.
+#[test]
+fn rfc4511_4_2_1_an_unbind_during_a_bind_closes_the_connection() {
+    let Some(mut lp) = new_loop() else { return };
+    let connector = Connector::builder().unwrap().build();
+    for exclusive in [BIND_1, START_TLS_1] {
+        let (listener, addr) = listen();
+        let server = serve(listener, move |mut s| {
+            expect(&mut s, exclusive);
+            let mut rest = Vec::new();
+            s.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty(), "sent after the request: {rest:02x?}");
+        });
+        let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+        let ended: Rc<RefCell<Option<truenas_ldap::Result<()>>>> = Rc::default();
+        let put = Rc::clone(&ended);
+        let done = move |_: &mut Loop, outcome| *put.borrow_mut() = Some(outcome);
+        if exclusive == BIND_1 {
+            ldap.bind_simple(&mut lp, "cn=admin", b"secret", done);
+        } else {
+            ldap.start_tls(&mut lp, &connector, done);
+        }
+        ldap.unbind(&mut lp);
+        assert!(!ldap.is_open(&lp));
+        turn_until(&mut lp, SOON, || ended.borrow().is_some());
+        let ended = ended.take();
+        assert!(matches!(ended, Some(Err(Error::Closed(_)))), "{ended:?}");
+        finish(&mut lp, server);
+    }
+}
+
+/// [`Ldap::close`] and [`Ldap::unbind`]: a connect that has not ended fails at once, though its TLS handshake
+/// waits on a server that never answers and the loop sets no bound on it.
+#[test]
+fn a_connect_ended_before_it_is_up_fails_at_once() {
+    let mut options = client::Options::default();
+    options.connect_timeout = None;
+    let Some(mut lp) = truenas_testkit::event_loop::new_loop_with(&options) else {
+        return;
+    };
+    let (listener, addr) = listen();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let held: Vec<TcpStream> = (0..2).map(|_| listener.accept().unwrap().0).collect();
+        let _ = released.recv();
+        drop(held);
+    });
+    let connector = Connector::builder().unwrap().build();
+    for end in [Ldap::close as fn(Ldap, &mut Loop), Ldap::unbind] {
+        let up: Rc<RefCell<Option<truenas_ldap::Result<Ldap>>>> = Rc::default();
+        let put = Rc::clone(&up);
+        let ldap = Ldap::connect(
+            &mut lp,
+            &resolver(),
+            &url(addr, "ldaps"),
+            Some(&connector),
+            move |_, outcome| *put.borrow_mut() = Some(outcome),
+        );
+        let until = Instant::now() + Duration::from_millis(200);
+        turn_until(&mut lp, SOON, || Instant::now() >= until);
+        assert!(up.borrow().is_none());
+        end(ldap, &mut lp);
+        turn_until(&mut lp, SOON, || up.borrow().is_some());
+        let up = up.take();
+        assert!(matches!(up, Some(Err(Error::State(_)))), "{up:?}");
+    }
+    release.send(()).unwrap();
+    finish(&mut lp, server);
+}
+
+/// RFC 4511 §4.1.11.
+fn control_of(oid: &str, value: &[u8]) -> Vec<u8> {
+    tlv(0x30, &[tlv(0x04, oid.as_bytes()), tlv(0x04, value)].concat())
+}
+
+/// RFC 4511 §4.13.
+fn intermediate_of(name: &str, value: &[u8]) -> Vec<u8> {
+    tlv(0x79, &[tlv(0x80, name.as_bytes()), tlv(0x81, value)].concat())
+}
+
+fn described(streamed: Streamed) -> String {
+    let controls = |controls: &[Control<'_>]| {
+        controls
+            .iter()
+            .map(|control| control.oid.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match streamed {
+        Streamed::Entry { entry, controls: c } => format!("entry {} [{}]", entry.dn, controls(&c)),
+        Streamed::Reference { uris, controls: c } => {
+            format!("reference {} [{}]", uris.join(" "), controls(&c))
+        }
+        Streamed::Intermediate {
+            name,
+            value,
+            controls: c,
+        } => {
+            format!("intermediate {name:?} {value:?} [{}]", controls(&c))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// RFC 4511 §4.5.2, §4.5.3 and §4.13: a streamed search gives each entry, reference and intermediate response
+/// as it comes, with the controls that came with it, and then the controls of its done.
+#[test]
+fn rfc4511_4_13_a_stream_gives_each_response_as_it_comes() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, move |mut s| {
+        expect_bytes(&mut s, &message(1, &search_of("dc=x", 2, &[]), &[]));
+        let answer = [
+            message(1, &entry_of("cn=a,dc=x", &[]), &[control_of("1.2.3.1", b"")]),
+            message(1, &intermediate_of("1.3.6.1.4.1.4203.1.9.1.4", b"\x80\x01c"), &[]),
+            message(1, &reference_of(&["ldap://b.example.test/ou=b,dc=x"]), &[]),
+            message(1, &entry_of("cn=b,dc=x", &[]), &[]),
+            message(1, &ldap_result(0x65, 0), &[control_of("1.2.3.9", b"done")]),
+        ];
+        s.write_all(&answer.concat()).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let each = Rc::clone(&seen);
+    let query = Query::new("dc=x", Scope::Subtree, "(objectClass=*)");
+    let done: truenas_ldap::Result<Vec<Control<'static>>> = wait(&mut lp, |lp, done| {
+        ldap.search_each(
+            lp,
+            &query,
+            move |_, streamed| each.borrow_mut().push(described(streamed)),
+            done,
+        );
+    });
+    let controls = done.unwrap();
+    assert_eq!(
+        seen.borrow().as_slice(),
+        [
+            "entry cn=a,dc=x [1.2.3.1]",
+            "intermediate Some(\"1.3.6.1.4.1.4203.1.9.1.4\") Some([128, 1, 99]) []",
+            "reference ldap://b.example.test/ou=b,dc=x []",
+            "entry cn=b,dc=x []",
+        ]
+    );
+    assert_eq!(
+        controls
+            .iter()
+            .map(|control| control.oid.as_ref())
+            .collect::<Vec<_>>(),
+        ["1.2.3.9"]
+    );
+    ldap.unbind(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// RFC 4511 §4.11: an abandoned stream sends the AbandonRequest of its message ID, its done runs with the
+/// abandon, and what the server sends after it reaches no callback.
+#[test]
+fn rfc4511_4_11_an_abandoned_stream_runs_no_more() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, move |mut s| {
+        expect_bytes(&mut s, &message(1, &search_of("dc=x", 2, &[]), &[]));
+        s.write_all(&message(1, &entry_of("cn=a,dc=x", &[]), &[]))
+            .unwrap();
+        // An AbandonRequest of message 2 for message 1.
+        expect(&mut s, "30 06 02 01 02 50 01 01");
+        let late = [
+            message(1, &entry_of("cn=b,dc=x", &[]), &[]),
+            message(1, &ldap_result(0x65, 0), &[]),
+        ];
+        s.write_all(&late.concat()).unwrap();
+        expect(&mut s, &delete(3));
+        send(&mut s, &delete_done(3));
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let each = Rc::clone(&seen);
+    let ended: Rc<RefCell<Option<truenas_ldap::Result<Vec<Control<'static>>>>>> = Rc::default();
+    let end = Rc::clone(&ended);
+    let query = Query::new("dc=x", Scope::Subtree, "(objectClass=*)");
+    let stream = ldap
+        .search_each(
+            &mut lp,
+            &query,
+            move |_, streamed| each.borrow_mut().push(described(streamed)),
+            move |_, done| *end.borrow_mut() = Some(done),
+        )
+        .unwrap();
+    turn_until(&mut lp, SOON, || seen.borrow().len() == 1);
+    stream.abandon(&mut lp);
+    turn_until(&mut lp, SOON, || ended.borrow().is_some());
+    let deleted: truenas_ldap::Result<()> = wait(&mut lp, |lp, done| ldap.delete(lp, "cn=x", done));
+    deleted.unwrap();
+    assert_eq!(seen.borrow().as_slice(), ["entry cn=a,dc=x []"]);
+    assert!(
+        matches!(
+            ended.borrow_mut().take(),
+            Some(Err(Error::State("the search was abandoned")))
+        ),
+        "the stream's done"
+    );
+    ldap.unbind(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// [`Ldap::search_each`]: no time limit of the connection applies to a stream, so a persistent search
+/// outlives one.
+#[test]
+fn a_stream_outlives_the_connections_time_limit() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let server = serve(listener, move |mut s| {
+        expect_bytes(&mut s, &message(1, &search_of("dc=x", 2, &[]), &[]));
+        thread::sleep(Duration::from_millis(600));
+        s.write_all(&message(1, &ldap_result(0x65, 0), &[])).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    ldap.set_timeout(&mut lp, Some(Duration::from_millis(200)))
+        .unwrap();
+    let query = Query::new("dc=x", Scope::Subtree, "(objectClass=*)");
+    let done: truenas_ldap::Result<Vec<Control<'static>>> = wait(&mut lp, |lp, done| {
+        ldap.search_each(lp, &query, |_, _| {}, done);
+    });
+    assert_eq!(done.unwrap(), Vec::<Control<'static>>::new());
+    ldap.unbind(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// RFC 4512 §5.1 and §4.4: the root DSE is read by a base search of the empty DN for `(objectClass=*)`, and a
+/// subschema entry by a base search of its DN for `(objectClass=subschema)`, each naming its attributes since
+/// they are operational. A search that finds no entry gives what an empty entry holds.
+#[test]
+fn rfc4512_5_1_and_4_4_the_root_dse_and_a_subschema() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let root = [
+        "altServer",
+        "namingContexts",
+        "supportedControl",
+        "supportedExtension",
+        "supportedFeatures",
+        "supportedLDAPVersion",
+        "supportedSASLMechanisms",
+        "subschemaSubentry",
+    ];
+    let schema = ["attributeTypes", "objectClasses", "matchingRules", "ldapSyntaxes"];
+    let server = serve(listener, move |mut s| {
+        let done = |id| message(id, &ldap_result(0x65, 0), &[]);
+        expect_bytes(&mut s, &message(1, &search_of("", 0, &root), &[]));
+        let dse = [
+            ("supportedControl", vec!["1.2.840.113556.1.4.319"]),
+            ("supportedLDAPVersion", vec!["3"]),
+            ("subschemaSubentry", vec!["cn=Subschema"]),
+        ];
+        s.write_all(&[message(1, &entry_of("", &dse), &[]), done(1)].concat())
+            .unwrap();
+        // An equalityMatch of objectClass and `subschema`.
+        let subschema = tlv(
+            0xa3,
+            &[tlv(0x04, b"objectClass"), tlv(0x04, b"subschema")].concat(),
+        );
+        expect_bytes(
+            &mut s,
+            &message(2, &search_filtered("cn=Subschema", 0, &subschema, &schema), &[]),
+        );
+        let types = [(
+            "attributeTypes",
+            vec![
+                "( 2.5.4.41 NAME 'name' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
+                "( 2.5.4.3 NAME 'cn' SUP name )",
+            ],
+        )];
+        s.write_all(&[message(2, &entry_of("cn=Subschema", &types), &[]), done(2)].concat())
+            .unwrap();
+        expect_bytes(&mut s, &message(3, &search_of("", 0, &root), &[]));
+        s.write_all(&done(3)).unwrap();
+        expect_bytes(
+            &mut s,
+            &message(4, &search_filtered("cn=none", 0, &subschema, &schema), &[]),
+        );
+        s.write_all(&done(4)).unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let dse: truenas_ldap::Result<RootDse> = wait(&mut lp, |lp, done| ldap.root_dse(lp, done));
+    let dse = dse.unwrap();
+    assert_eq!(
+        (
+            dse.supported_controls,
+            dse.supported_versions,
+            dse.subschema_subentry.as_deref()
+        ),
+        (
+            vec!["1.2.840.113556.1.4.319".to_owned()],
+            vec![3],
+            Some("cn=Subschema")
+        )
+    );
+    let found: truenas_ldap::Result<Subschema> =
+        wait(&mut lp, |lp, done| ldap.subschema(lp, "cn=Subschema", done));
+    let found = found.unwrap();
+    assert_eq!(found.attribute_types.len(), 2);
+    let cn = found.inherited("cn").unwrap().unwrap();
+    assert_eq!(cn.syntax.as_deref(), Some("1.3.6.1.4.1.1466.115.121.1.15"));
+    let empty: truenas_ldap::Result<RootDse> = wait(&mut lp, |lp, done| ldap.root_dse(lp, done));
+    assert_eq!(empty.unwrap(), RootDse::default());
+    let none: truenas_ldap::Result<Subschema> = wait(&mut lp, |lp, done| ldap.subschema(lp, "cn=none", done));
+    assert_eq!(none.unwrap(), Subschema::default());
+    ldap.unbind(&mut lp);
+    finish(&mut lp, server);
+}
+
+/// [MS-ADTS] 3.1.1.3.1.3.3: an attribute of a subschema that the server gives with no values beside a part
+/// with a range is read whole, each such attribute in turn, and an attribute given whole is kept.
+#[test]
+fn ms_adts_a_subschema_given_in_parts_is_read_whole() {
+    let Some(mut lp) = new_loop() else { return };
+    let (listener, addr) = listen();
+    let schema = ["attributeTypes", "objectClasses", "matchingRules", "ldapSyntaxes"];
+    let server = serve(listener, move |mut s| {
+        let done = |id| message(id, &ldap_result(0x65, 0), &[]);
+        // An equalityMatch of objectClass and `subschema`.
+        let subschema = tlv(
+            0xa3,
+            &[tlv(0x04, b"objectClass"), tlv(0x04, b"subschema")].concat(),
+        );
+        expect_bytes(
+            &mut s,
+            &message(1, &search_filtered("cn=Aggregate", 0, &subschema, &schema), &[]),
+        );
+        let first = [
+            ("attributeTypes", vec![]),
+            (
+                "attributeTypes;range=0-1",
+                vec![
+                    "( 2.5.4.41 NAME 'name' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )",
+                    "( 2.5.4.3 NAME 'cn' SUP name )",
+                ],
+            ),
+            ("objectClasses", vec![]),
+            (
+                "objectClasses;range=0-0",
+                vec!["( 2.5.6.0 NAME 'top' ABSTRACT MUST objectClass )"],
+            ),
+            (
+                "matchingRules",
+                vec!["( 2.5.13.2 NAME 'caseIgnoreMatch' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )"],
+            ),
+        ];
+        s.write_all(&[message(1, &entry_of("cn=Aggregate", &first), &[]), done(1)].concat())
+            .unwrap();
+        let types = ["attributeTypes;range=2-*"];
+        expect_bytes(&mut s, &message(2, &search_of("cn=Aggregate", 0, &types), &[]));
+        let rest = [(types[0], vec!["( 2.5.4.4 NAME 'sn' SUP name )"])];
+        s.write_all(&[message(2, &entry_of("cn=Aggregate", &rest), &[]), done(2)].concat())
+            .unwrap();
+        let classes = ["objectClasses;range=1-*"];
+        expect_bytes(&mut s, &message(3, &search_of("cn=Aggregate", 0, &classes), &[]));
+        let rest = [(
+            classes[0],
+            vec!["( 2.5.6.6 NAME 'person' SUP top STRUCTURAL MUST ( sn $ cn ) )"],
+        )];
+        s.write_all(&[message(3, &entry_of("cn=Aggregate", &rest), &[]), done(3)].concat())
+            .unwrap();
+        until_closed(&mut s);
+    });
+    let ldap = connect(&mut lp, &url(addr, "ldap"), None);
+    let found: truenas_ldap::Result<Subschema> =
+        wait(&mut lp, |lp, done| ldap.subschema(lp, "cn=Aggregate", done));
+    let found = found.unwrap();
+    let types: Vec<&str> = found
+        .attribute_types
+        .iter()
+        .map(|found| found.oid.as_str())
+        .collect();
+    assert_eq!(types, ["2.5.4.41", "2.5.4.3", "2.5.4.4"]);
+    let classes: Vec<&str> = found
+        .object_classes
+        .iter()
+        .map(|found| found.oid.as_str())
+        .collect();
+    assert_eq!(classes, ["2.5.6.0", "2.5.6.6"]);
+    let rules: Vec<&str> = found
+        .matching_rules
+        .iter()
+        .map(|found| found.oid.as_str())
+        .collect();
+    assert_eq!(rules, ["2.5.13.2"]);
+    ldap.unbind(&mut lp);
+    finish(&mut lp, server);
 }

@@ -23,6 +23,30 @@ pub enum Error {
     /// The host is one of the domain's IPA servers, which IPA's commands do
     /// not let be disabled.
     IpaServer(String),
+    /// An HTTP request was refused before it was sent, or a response did not
+    /// parse.
+    Http(truenas_rds_common::http::Error),
+    /// The server answered a call to its API with a status other than
+    /// success.
+    Status {
+        /// The answer's status code, which is not of the Successful 2xx class (RFC 9110 §15.3).
+        status: u16,
+        /// The reason phrase, which may be empty and which RFC 9112 §4 has a client not rely on.
+        reason: String,
+    },
+    /// Reaching the server's API failed, in looking up its name, in the
+    /// connection, in TLS or in Negotiate's GSS-API context, each of which
+    /// the client stack of `truenas_ldap` reports.
+    Https(truenas_ldap::Error),
+    /// A command of the API failed, with the `error` that its answer held.
+    Api {
+        /// The `code` of the answer's `error`, or `None` where it is missing or not an integer.
+        code: Option<i64>,
+        /// The error's name, such as `NotFound`.
+        name: String,
+        /// The `message` of the answer's `error`, or empty where it is missing or not a string.
+        message: String,
+    },
 }
 
 impl Error {
@@ -47,6 +71,13 @@ impl fmt::Display for Error {
             Error::IpaServer(fqdn) => {
                 write!(f, "refused: {fqdn} is an IPA server")
             }
+            Error::Http(err) => write!(f, "{err}"),
+            Error::Https(err) => write!(f, "the API: {err}"),
+            Error::Status { status, reason } => write!(f, "the API answered {status} {reason}"),
+            Error::Api { code, name, message } => match code {
+                Some(code) => write!(f, "the API's {name} ({code}): {message}"),
+                None => write!(f, "the API's {name}: {message}"),
+            },
         }
     }
 }
@@ -56,6 +87,8 @@ impl std::error::Error for Error {
         match self {
             Error::Ldap(err) => Some(err),
             Error::Krb5(err) => Some(err),
+            Error::Http(err) => Some(err),
+            Error::Https(err) => Some(err),
             _ => None,
         }
     }

@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::io::Read;
-use std::os::unix::net::UnixStream;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::thread::JoinHandle;
 
 use truenas_ds_client::sss::{Client, Pam};
 
@@ -11,6 +12,22 @@ pub use super::Answer;
 use super::Stand;
 
 const GET_VERSION: u32 = 1;
+
+pub fn pam_once(listener: UnixListener) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        while let Some(request) = read_request(&mut stream) {
+            let body = match request.command {
+                GET_VERSION => 3u32.to_ne_bytes().to_vec(),
+                _ => words(&[0, 0]),
+            };
+            stream.write_all(&reply(request.command, &body)).unwrap();
+            if request.command != GET_VERSION {
+                return;
+            }
+        }
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct Received {

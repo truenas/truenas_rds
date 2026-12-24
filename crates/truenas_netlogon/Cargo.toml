@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_netlogon"
+version = "0.1.0"
+description = """\
+    The Netlogon Remote Protocol's secure channel to a domain controller, \
+    and the PAC check that runs over it"""
+categories = ["authentication", "network-programming"]
+keywords = ["netlogon", "schannel", "dcerpc", "active-directory", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["client"]
+# The channel on a loop of `truenas_rds_common`.
+client = [
+  "dep:truenas_ros",
+  "dep:truenas_dns",
+  "dep:truenas_pac",
+  "dep:truenas_rds_common",
+  "truenas_dns/client",
+  "truenas_rds_common/event_loop",
+]
+
+[dependencies]
+# AES-128-CFB8, HMAC-SHA256 and MD4.
+openssl = "0.10"
+truenas_dns = { path = "../truenas_dns", default-features = false, optional = true }
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false, optional = true }
+# The checked PAC whose KDC signature the DC checks.
+truenas_pac = { path = "../truenas_pac", optional = true }
+
+[dependencies.truenas_ros]
+workspace = true
+features = ["net-client-async"]
+optional = true
+
+[dev-dependencies]
+# The client suite turns a loop of its own.
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "schannel"
+path = "tests/schannel.rs"
+
+[[test]]
+name = "nrpc"
+path = "tests/nrpc.rs"
+
+[[test]]
+name = "pdu"
+path = "tests/pdu.rs"
+
+[[test]]
+name = "epm"
+path = "tests/epm.rs"
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client"]

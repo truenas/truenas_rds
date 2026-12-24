@@ -25,6 +25,12 @@
 //! key its services. A refusal therefore comes from the domain, often as
 //! `insufficientAccessRights`.
 //!
+//! [`api`] is FreeIPA's JSON API without I/O, which carries what LDAP does
+//! not, such as a host's certificate. With the `client` feature,
+//! [`client::Api`] calls it over HTTPS on the same loop, authenticated with
+//! Negotiate, to have the domain's CA issue a host's certificate and to
+//! revoke one.
+//!
 //! ```no_run
 //! # #[cfg(feature = "client")] {
 //! use truenas_ipa::client::Ipa;
@@ -67,7 +73,7 @@
 //! does not do that work. It does not check in DNS that a host name resolves,
 //! which `host_add` does unless forced. It does not revoke certificates
 //! through the CA, which `host_disable` and `service_del` do. A host that
-//! leaves keeps its entry, as it does with `ipa-join --unenroll`.
+//! leaves keeps its entry.
 //!
 //! # Requirements
 //!
@@ -77,6 +83,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api;
 #[cfg(feature = "client")]
 pub mod client;
 mod domain;

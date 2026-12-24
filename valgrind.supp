@@ -50,3 +50,29 @@
    ...
    fun:OPENSSL_init_crypto
 }
+#
+# MIT's PKINIT client plugin abandons the store context and the certificate
+# stack that it makes to verify a KDC's certificate when that certificate does
+# not chain to an anchor that the client trusts. Both are made and lost within
+# krb5_init_creds_step, and the caller receives only the error. A PKINIT
+# exchange whose KDC certificate verifies does not leak.
+{
+   mit-pkinit-abandons-the-store-context-of-a-kdc-it-does-not-trust
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   fun:CRYPTO_malloc
+   fun:CRYPTO_zalloc
+   fun:X509_STORE_CTX_new_ex
+   obj:*/krb5/plugins/preauth/pkinit.so
+}
+{
+   mit-pkinit-abandons-the-certificate-stack-of-a-kdc-it-does-not-trust
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   fun:CRYPTO_malloc
+   fun:CRYPTO_zalloc
+   fun:OPENSSL_sk_new_reserve
+   obj:*/krb5/plugins/preauth/pkinit.so
+}

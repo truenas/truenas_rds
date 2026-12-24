@@ -3,7 +3,6 @@
 
 //! Names, OIDs, and the acceptor against inputs no KDC is needed for.
 
-use std::io::Read;
 use std::process::Command;
 use truenas_gssapi::{
     Acceptor, AcceptorCred, Context, Initiator, InitiatorCred, Name, Oid, OwningAcceptor, RoutineError,
@@ -13,6 +12,10 @@ use truenas_krb5::{EncType, KeySpec, Keytab};
 const MARKER: &str = "TRUENAS_GSSAPI_HERMETIC";
 
 fn hermetic(test: &str, body: fn()) {
+    hermetic_with(test, "", &[], body);
+}
+
+fn hermetic_with(test: &str, libdefaults: &str, env: &[(&str, &str)], body: fn()) {
     if std::env::var_os(MARKER).is_some() {
         body();
         return;
@@ -21,16 +24,19 @@ fn hermetic(test: &str, body: fn()) {
     let conf = dir.path().join("krb5.conf");
     std::fs::write(
         &conf,
-        "[libdefaults]\n\
-         \x20   default_realm = EXAMPLE.TEST\n\
-         \x20   dns_lookup_realm = false\n\
-         \x20   dns_lookup_kdc = false\n\
-         [realms]\n\
-         \x20   EXAMPLE.TEST = {\n\
-         \x20       kdc = 127.0.0.1:88\n\
-         \x20   }\n\
-         [domain_realm]\n\
-         \x20   .example.test = EXAMPLE.TEST\n",
+        format!(
+            "[libdefaults]\n\
+             \x20   default_realm = EXAMPLE.TEST\n\
+             \x20   dns_lookup_realm = false\n\
+             \x20   dns_lookup_kdc = false\n\
+             {libdefaults}\
+             [realms]\n\
+             \x20   EXAMPLE.TEST = {{\n\
+             \x20       kdc = 127.0.0.1:88\n\
+             \x20   }}\n\
+             [domain_realm]\n\
+             \x20   .example.test = EXAMPLE.TEST\n"
+        ),
     )
     .unwrap();
     let empty_kt = dir.path().join("empty.keytab");
@@ -41,9 +47,67 @@ fn hermetic(test: &str, body: fn()) {
         .env("KRB5_CONFIG", &conf)
         .env("TRUENAS_GSSAPI_EMPTY_KT", &empty_kt)
         .env_remove("KRB5_KTNAME")
+        .envs(env.iter().copied())
         .status()
         .unwrap();
     assert!(status.success(), "hermetic child for `{test}` failed");
+}
+
+fn service(host: &str) -> String {
+    Name::service("HTTP", host).unwrap().display().unwrap()
+}
+
+/// `Name::service`, which qualifies a host of one label with `qualify_shortname` before the resolver's search
+/// domain, and qualifies no host that holds a `.` or a `:`.
+#[test]
+fn a_short_host_takes_qualify_shortname() {
+    hermetic_with(
+        "a_short_host_takes_qualify_shortname",
+        "    qualify_shortname = example.test\n",
+        &[("LOCALDOMAIN", "elsewhere.invalid")],
+        || {
+            assert_eq!(service("NAS"), "HTTP/nas.example.test@EXAMPLE.TEST");
+            assert_eq!(service("nas.elsewhere.invalid"), "HTTP/nas.elsewhere.invalid@");
+            assert_eq!(service("fd00::10"), "HTTP/fd00::10@");
+        },
+    );
+}
+
+/// `Name::service`, which qualifies a host of one label with the first search domain of the resolver, here
+/// from `LOCALDOMAIN`, where krb5.conf sets no `qualify_shortname`.
+#[test]
+fn a_short_host_takes_the_search_domain() {
+    hermetic_with(
+        "a_short_host_takes_the_search_domain",
+        "",
+        &[("LOCALDOMAIN", "example.test elsewhere.invalid")],
+        || assert_eq!(service("nas"), "HTTP/nas.example.test@EXAMPLE.TEST"),
+    );
+}
+
+/// `Name::service`, which leaves a host of one label as it is under an empty `qualify_shortname`.
+#[test]
+fn an_empty_qualify_shortname_qualifies_nothing() {
+    hermetic_with(
+        "an_empty_qualify_shortname_qualifies_nothing",
+        "    qualify_shortname = \"\"\n",
+        &[("LOCALDOMAIN", "example.test")],
+        || assert_eq!(service("nas"), "HTTP/nas@"),
+    );
+}
+
+/// `Name::service`, which refuses a host whose qualified form a principal cannot hold.
+#[test]
+fn a_qualified_host_that_a_principal_cannot_hold() {
+    hermetic_with(
+        "a_qualified_host_that_a_principal_cannot_hold",
+        "    qualify_shortname = example.test/other\n",
+        &[],
+        || {
+            let refused = Name::service("HTTP", "nas").unwrap_err();
+            assert_eq!(refused.routine(), Some(RoutineError::BAD_NAME), "{refused}");
+        },
+    );
 }
 
 #[test]
@@ -143,10 +207,7 @@ fn acquire_from_empty_keytab_has_no_key() {
 fn acceptor_rejects_a_garbage_token() {
     hermetic("acceptor_rejects_a_garbage_token", || {
         let mut key = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .unwrap()
-            .read_exact(&mut key)
-            .unwrap();
+        openssl::rand::rand_bytes(&mut key).unwrap();
         let table = Keytab::from_bytes(&[]).unwrap();
         table
             .add_entry(
@@ -169,6 +230,7 @@ fn acceptor_rejects_a_garbage_token() {
             "unexpected routine error: {:?} ({err})",
             err.routine()
         );
+        assert_eq!(err.token(), b"");
     });
 }
 

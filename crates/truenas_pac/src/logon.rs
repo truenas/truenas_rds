@@ -4,28 +4,33 @@
 use crate::Sid;
 use crate::error::Result;
 use crate::ndr::Reader;
-use crate::{GroupAttributes, Origin, TokenSid};
+use crate::{GroupAttributes, LogonTimes, Origin, TokenSid};
 
 const EXTRA_SIDS: u32 = 0x20;
 const RESOURCE_GROUPS: u32 = 0x200;
 
-struct StringHeader {
-    length: u16,
-    maximum: u16,
-    present: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Logon {
+    pub(crate) sids: Vec<TokenSid>,
+    pub(crate) times: LogonTimes,
 }
 
-pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
+pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Logon> {
     let mut r = Reader::serialized(bytes, base)?;
     if !r.pointer()? {
         return Err(r.error("a logon information whose pointer is null"));
     }
-    for _ in 0..12 {
+    r.skip(8)?;
+    let times = LogonTimes {
+        logoff: r.filetime()?,
+        kick_off: r.filetime()?,
+    };
+    for _ in 0..6 {
         r.u32()?;
     }
     let mut names = Vec::with_capacity(8);
     for _ in 0..6 {
-        names.push(string_header(&mut r)?);
+        names.push(r.string_header()?);
     }
     r.u16()?;
     r.u16()?;
@@ -35,7 +40,7 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
     let groups_set = r.pointer()?;
     let user_flags = r.u32()?;
     r.skip(16)?;
-    let late_names = [string_header(&mut r)?, string_header(&mut r)?];
+    let late_names = [r.string_header()?, r.string_header()?];
     let domain_set = r.pointer()?;
     for _ in 0..10 {
         r.u32()?;
@@ -53,11 +58,11 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
     }
 
     for name in &names {
-        string(&mut r, name)?;
+        r.skip_string(name)?;
     }
     let groups = memberships(&mut r, groups_set, group_count)?;
     for name in &late_names {
-        string(&mut r, name)?;
+        r.skip_string(name)?;
     }
     let domain = if domain_set { Some(rpc_sid(&mut r)?) } else { None };
     let extras = extra_sids(&mut r, extra_set, sid_count)?;
@@ -69,13 +74,25 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
     let resources = memberships(&mut r, resources_set, resource_count)?;
     r.finish()?;
 
-    let in_domain = |domain: &Option<Sid>, rid: u32| -> Result<Sid> {
-        domain
-            .as_ref()
-            .ok_or_else(|| r.error("a relative identifier without the SID of its domain"))?
-            .with_rid(rid)
-            .ok_or_else(|| r.error("a SID of more than 15 sub-authorities"))
-    };
+    let mut sids = token(&r, domain.as_ref(), user_id, primary_group_id, groups, extras)?;
+    for (rid, attributes) in resources {
+        sids.push(TokenSid {
+            sid: in_domain(&r, resource_domain.as_ref(), rid)?,
+            attributes,
+            origin: Origin::ResourceGroup,
+        });
+    }
+    Ok(Logon { sids, times })
+}
+
+pub(crate) fn token(
+    r: &Reader<'_>,
+    domain: Option<&Sid>,
+    user_id: u32,
+    primary_group_id: u32,
+    groups: Vec<(u32, GroupAttributes)>,
+    extras: Vec<(Sid, GroupAttributes)>,
+) -> Result<Vec<TokenSid>> {
     let mut extras = extras.into_iter();
     let user = if user_id == 0 {
         extras
@@ -83,7 +100,7 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
             .ok_or_else(|| r.error("a UserId of 0 without extra SIDs"))?
             .0
     } else {
-        in_domain(&domain, user_id)?
+        in_domain(r, domain, user_id)?
     };
     let mut sids = vec![
         TokenSid {
@@ -92,14 +109,14 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
             origin: Origin::User,
         },
         TokenSid {
-            sid: in_domain(&domain, primary_group_id)?,
+            sid: in_domain(r, domain, primary_group_id)?,
             attributes: GroupAttributes::empty(),
             origin: Origin::PrimaryGroup,
         },
     ];
     for (rid, attributes) in groups {
         sids.push(TokenSid {
-            sid: in_domain(&domain, rid)?,
+            sid: in_domain(r, domain, rid)?,
             attributes,
             origin: Origin::Group,
         });
@@ -111,55 +128,28 @@ pub(crate) fn decode(bytes: &[u8], base: usize) -> Result<Vec<TokenSid>> {
             origin: Origin::ExtraSid,
         });
     }
-    for (rid, attributes) in resources {
-        sids.push(TokenSid {
-            sid: in_domain(&resource_domain, rid)?,
-            attributes,
-            origin: Origin::ResourceGroup,
-        });
-    }
     Ok(sids)
 }
 
-fn string_header(r: &mut Reader<'_>) -> Result<StringHeader> {
-    Ok(StringHeader {
-        length: r.u16()?,
-        maximum: r.u16()?,
-        present: r.pointer()?,
-    })
+pub(crate) fn in_domain(r: &Reader<'_>, domain: Option<&Sid>, rid: u32) -> Result<Sid> {
+    domain
+        .ok_or_else(|| r.error("a relative identifier without the SID of its domain"))?
+        .with_rid(rid)
+        .ok_or_else(|| r.error("a SID of more than 15 sub-authorities"))
 }
 
-fn string(r: &mut Reader<'_>, header: &StringHeader) -> Result<()> {
-    if !header.present {
-        if header.length != 0 {
-            return Err(r.error("a string whose buffer is null and whose length is not 0"));
-        }
-        return Ok(());
-    }
-    let maximum = r.u32()?;
-    let offset = r.u32()?;
-    let actual = r.u32()?;
-    if offset != 0 || actual > maximum {
-        return Err(r.error("a varying array whose offset or count does not hold"));
-    }
-    if u64::from(header.length) != u64::from(actual) * 2
-        || u64::from(header.maximum) != u64::from(maximum) * 2
-    {
-        return Err(r.error("a string whose lengths are not those of its buffer"));
-    }
-    r.skip(actual as usize * 2)
-}
-
-fn memberships(r: &mut Reader<'_>, set: bool, count: usize) -> Result<Vec<(u32, GroupAttributes)>> {
+pub(crate) fn memberships(
+    r: &mut Reader<'_>,
+    set: bool,
+    count: usize,
+) -> Result<Vec<(u32, GroupAttributes)>> {
     if !set {
         if count != 0 {
             return Err(r.error("a count of groups whose pointer is null"));
         }
         return Ok(Vec::new());
     }
-    if r.u32()? as usize != count {
-        return Err(r.error("an array whose count is not the structure's"));
-    }
+    r.conformance(count)?;
     let mut groups = Vec::new();
     for _ in 0..count {
         let rid = r.u32()?;
@@ -168,16 +158,14 @@ fn memberships(r: &mut Reader<'_>, set: bool, count: usize) -> Result<Vec<(u32, 
     Ok(groups)
 }
 
-fn extra_sids(r: &mut Reader<'_>, set: bool, count: usize) -> Result<Vec<(Sid, GroupAttributes)>> {
+pub(crate) fn extra_sids(r: &mut Reader<'_>, set: bool, count: usize) -> Result<Vec<(Sid, GroupAttributes)>> {
     if !set {
         if count != 0 {
             return Err(r.error("a count of extra SIDs whose pointer is null"));
         }
         return Ok(Vec::new());
     }
-    if r.u32()? as usize != count {
-        return Err(r.error("an array whose count is not the structure's"));
-    }
+    r.conformance(count)?;
     let mut entries = Vec::new();
     for _ in 0..count {
         let present = r.pointer()?;
@@ -193,7 +181,7 @@ fn extra_sids(r: &mut Reader<'_>, set: bool, count: usize) -> Result<Vec<(Sid, G
     Ok(sids)
 }
 
-fn rpc_sid(r: &mut Reader<'_>) -> Result<Sid> {
+pub(crate) fn rpc_sid(r: &mut Reader<'_>) -> Result<Sid> {
     let conformance = r.u32()?;
     let revision = r.u8()?;
     let count = r.u8()?;

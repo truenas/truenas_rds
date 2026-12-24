@@ -3,7 +3,7 @@
 
 //! The helpers of the live suites.
 
-use truenas_testkit::live::{generalized_time, is_run};
+use truenas_testkit::live::{generalized_time, is_run, run_tag};
 
 /// RFC 4517 §3.3.13.
 #[test]
@@ -20,4 +20,15 @@ fn runs() {
     assert!(!is_run("tnrds-", "tnrds-"));
     assert!(!is_run("tnrds-42a", "tnrds-"));
     assert!(!is_run("other-42", "tnrds-"));
+}
+
+/// AGENTS.md, `truenas_testkit`: the run's tag is eight digits that the process makes once, and a sweep's
+/// check takes a name that the run gives with it as the run's.
+#[test]
+fn a_run_tag_is_eight_digits_made_once() {
+    let tag = run_tag();
+    assert_eq!(tag.len(), 8, "{tag}");
+    assert!(tag.bytes().all(|byte| byte.is_ascii_digit()), "{tag}");
+    assert_eq!(run_tag(), tag);
+    assert!(is_run(&format!("tnrds-{tag}"), "tnrds-"));
 }

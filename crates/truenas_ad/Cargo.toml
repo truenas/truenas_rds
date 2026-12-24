@@ -3,7 +3,9 @@
 [package]
 name = "truenas_ad"
 version = "0.1.0"
-description = "Active Directory's client side: the domain controller locator, and accounts, groups and trusts over LDAP"
+description = """\
+    Active Directory's client side: the domain controller locator, and accounts, groups and trusts \
+    over LDAP"""
 categories = ["authentication", "network-programming"]
 keywords = ["active-directory", "ldap", "dns", "domain-controller", "truenas"]
 edition.workspace = true
@@ -43,8 +45,12 @@ optional = true
 # The locator suite interrupts a wait with a signal, whose handler it installs through libc.
 libc = "0.2"
 tempfile = "3"
-# The live suites bind to the directory with a ticket.
+# The live suites bind to the directory with a ticket, and the join's binds as the machine get theirs from the
+# DC of the join.
 truenas_krb5 = { path = "../truenas_krb5" }
+# The live join gets a ticket for an alias of the computer and accepts it with the computer's keys, and the
+# machine suite's scripted DC accepts the machine's bind.
+truenas_gssapi = { path = "../truenas_gssapi" }
 # Names each step of the live suites in the log.
 truenas_testkit = { path = "../truenas_testkit", features = ["event_loop", "live"] }
 
@@ -87,6 +93,11 @@ path = "tests/directory_client.rs"
 required-features = ["client"]
 
 [[test]]
+name = "scrub"
+path = "tests/scrub.rs"
+required-features = ["client"]
+
+[[test]]
 name = "samba_ad"
 path = "tests/samba_ad.rs"
 required-features = ["client"]
@@ -94,4 +105,9 @@ required-features = ["client"]
 [[test]]
 name = "active_directory"
 path = "tests/active_directory.rs"
+required-features = ["client"]
+
+[[test]]
+name = "machine"
+path = "tests/machine.rs"
 required-features = ["client"]

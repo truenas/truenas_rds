@@ -10,8 +10,8 @@
 //! option that the cache does not know is an error, so a misspelt option cannot pass for its default. The
 //! file sets no defaults. A simple bind's password is kept in a separate file that [`Secrets`] reads.
 //!
-//! The options are the settings that TrueNAS gives winbindd and sssd, and no others. A setting TrueNAS
-//! leaves to the daemon has the daemon's default.
+//! The options are the settings that the host gives winbindd and sssd, and no others. A setting that no
+//! option gives has the daemon's default.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -35,7 +35,7 @@ const DEFAULT: &str = "DEFAULT";
 pub struct Config {
     /// The cache's own settings.
     pub cache: Cache,
-    /// The domains.
+    /// The domains of the `[domain NAME]` sections, in the order of the file.
     pub domains: Vec<Domain>,
     /// The domains that the joined Active Directory domain trusts, which the file names by their NetBIOS
     /// names. A build learns their DNS names from the joined domain's trusts.
@@ -87,9 +87,12 @@ pub struct Domain {
     /// Whether a build reads the users' certificates and the CAs that the directory trusts for logon, so that
     /// a client certificate maps to its user. Off unless set.
     pub certificates: bool,
-    /// The key table and principal to bind with. Without them a bind uses the credential cache the
-    /// process already has.
+    /// The key table and principal to bind with, which a generic LDAP domain takes only with `bind = gssapi`.
+    /// Without them a bind uses the credential cache the process already has.
     pub credentials: Credentials,
+    /// How many seconds an LDAP operation of the domain's reads may take before its connection is taken as
+    /// lost, 60 unless set and at least 1.
+    pub timeout: u32,
     /// What kind of directory the domain is, with the settings of that kind.
     pub kind: Kind,
 }
@@ -135,11 +138,17 @@ pub struct Ad {
     /// The idmap backend and its range, from `idmap` and `range`.
     pub idmap: Idmap,
     /// `template homedir`, from `homedir`. It is `/var/empty`, the default, or a share's path followed by
-    /// `/%D/%U`, which are the two that TrueNAS writes.
+    /// `/%D/%U`, and any other is refused.
     pub homedir: String,
     /// The SID that the domain's naming context must have, which a trusted domain takes from the joined
     /// domain's record of its trust. A domain that the file configures has none.
     pub sid: Option<Sid>,
+    /// The domains whose accounts the SIDs of an entry's `sIDHistory` may name, for a domain that the joined
+    /// domain reaches through a trust from outside its forest. They are the trusted domain, or the domains
+    /// whose SIDs a forest trust routes, since [MS-PAC] 4.1.2.2 lets no other SID cross the trust. A domain
+    /// that the file configures and a domain of the joined forest have none, and their entries' histories may
+    /// name an account of any domain.
+    pub history_from: Option<Vec<Sid>>,
 }
 
 /// An AD domain's idmap backend, as `idmap config DOMAIN : backend`, with its range.
@@ -147,12 +156,12 @@ pub struct Ad {
 pub enum Idmap {
     /// `idmap_rid`: the range's first id plus the RID.
     Rid {
-        /// The range.
+        /// The ids that the backend gives, from `range`. An entry whose id would fall outside it has none.
         range: IdRange,
     },
     /// `idmap_ad`: the ids that the directory holds.
     Ad {
-        /// The range.
+        /// The ids that the backend gives, from `range`. An entry whose id falls outside it has none.
         range: IdRange,
         /// The attributes the ids are read from, from `schema_mode`.
         schema: AdSchema,
@@ -163,12 +172,12 @@ pub enum Idmap {
     },
     /// `idmap_rfc2307`.
     Rfc2307 {
-        /// The range.
+        /// The ids that the backend gives, from `range`.
         range: IdRange,
     },
     /// `idmap_ldap`.
     Ldap {
-        /// The range.
+        /// The ids that the backend gives, from `range`.
         range: IdRange,
     },
 }
@@ -217,7 +226,8 @@ impl IdRange {
 pub struct Ipa {
     /// The Kerberos realm, from `realm`, the domain's name in upper case unless set.
     pub realm: String,
-    /// The servers to ask, from `servers`. Empty, servers are found through DNS.
+    /// The servers to ask, from `servers`. Empty, they are the targets that DNS gives `_ldap._tcp.<domain>`,
+    /// and the one that the domain's mark was taken from is tried first among the targets of its priority.
     pub servers: Vec<String>,
     /// The domain's base, from `base`, the domain's `dc=` components unless set.
     pub base: String,
@@ -226,7 +236,10 @@ pub struct Ipa {
 /// The settings of a generic LDAP domain, mirroring sssd's LDAP provider for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ldap {
-    /// The servers, as LDAP URIs, from `uris`.
+    /// The servers, as LDAP URIs, from `uris`. Empty, the servers are the hosts that DNS gives
+    /// `_ldap._tcp.<domain>` (RFC 2782) that are the domain or are in it, each at the port of its record over
+    /// `ldap://`, since an answer of DNS is not authenticated. The host that the domain's mark was taken from
+    /// is tried first among the hosts of its priority.
     pub uris: Vec<String>,
     /// The search base, from `base`, the domain's `dc=` components unless set.
     pub base: String,
@@ -397,6 +410,15 @@ fn parse_domain(section: &Section<'_>, name: String) -> Result<Domain> {
         "ldap" => Kind::Ldap(Box::new(parse_ldap(section, &name)?)),
         _ => return Err(section.error("kind", "the kind is ad, ipa or ldap")),
     };
+    if let Kind::Ldap(ldap) = &kind
+        && ldap.bind != Bind::Gssapi
+    {
+        for option in ["keytab", "principal"] {
+            if section.has(option) {
+                return Err(section.error(option, "the option belongs to bind = gssapi"));
+            }
+        }
+    }
     let credentials = Credentials {
         keytab: section.text("keytab")?.map(PathBuf::from),
         principal: section.text("principal")?,
@@ -404,11 +426,16 @@ fn parse_domain(section: &Section<'_>, name: String) -> Result<Domain> {
     if credentials.keytab.is_some() != credentials.principal.is_some() {
         return Err(section.error("keytab", "a key table and a principal go together"));
     }
+    let timeout = section.number("timeout", 60)?;
+    if timeout == 0 {
+        return Err(section.error("timeout", "a timeout is at least one second"));
+    }
     Ok(Domain {
         name,
         enumerate: section.flag("enumerate", true)?,
         certificates: section.flag("certificates", false)?,
         credentials,
+        timeout,
         kind,
     })
 }
@@ -454,6 +481,7 @@ fn parse_ad(section: &Section<'_>, name: &str) -> Result<Ad> {
         idmap,
         homedir,
         sid: None,
+        history_from: None,
     })
 }
 
@@ -500,9 +528,6 @@ fn parse_ipa(section: &Section<'_>, name: &str) -> Result<Ipa> {
 
 fn parse_ldap(section: &Section<'_>, name: &str) -> Result<Ldap> {
     let uris = section.list("uris")?;
-    if uris.is_empty() {
-        return Err(section.error("uris", "a generic LDAP domain names its servers"));
-    }
     for uri in &uris {
         if !(uri.starts_with("ldap://") || uri.starts_with("ldaps://")) {
             return Err(section.error("uris", "a server is an ldap:// or ldaps:// URI"));
@@ -538,7 +563,9 @@ fn parse_ldap(section: &Section<'_>, name: &str) -> Result<Ldap> {
     }
     let start_tls = section.flag("start_tls", false)?;
     let secured = |uri: &String| start_tls || uri.starts_with("ldaps://");
-    if matches!(bind, Bind::Certificate { .. }) && !uris.iter().all(secured) {
+    if matches!(bind, Bind::Certificate { .. })
+        && !((start_tls || !uris.is_empty()) && uris.iter().all(secured))
+    {
         return Err(section.error(
             "client_certificate",
             "a client certificate needs TLS to every server",

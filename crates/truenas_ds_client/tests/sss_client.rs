@@ -6,11 +6,13 @@
 mod common;
 
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use common::sss::{Answer, Fake, group_entry, passwd_entry, refusal, reply, results, words};
+use common::sss::{Answer, Fake, group_entry, pam_once, passwd_entry, refusal, reply, results, words};
 use truenas_ds_client::sss::{Account, Client, PamStatus};
 use truenas_ds_client::{Error, IdKind, Sid, Status, UnixId};
 
@@ -59,7 +61,7 @@ fn the_socket_is_the_nss_responders() {
     let err = Client::connect_as(fake.dir(), fake.uid() + 1).unwrap_err();
     assert!(matches!(err, Error::Untrusted("socket directory")), "{err:?}");
 
-    let other = tempfile::tempdir().unwrap();
+    let other = common::socket_dir();
     let _pam = UnixListener::bind(other.path().join("pam")).unwrap();
     let err = Client::connect_as(other.path(), fake.uid()).unwrap_err();
     assert!(
@@ -324,4 +326,48 @@ fn account_check_without_a_private_socket() {
     let seen = fake.seen();
     assert_eq!((seen[0].command, seen[0].number()), (1, 3));
     assert_eq!(seen[1].command, 0xf3);
+}
+
+/// `sss::Pam`: a private socket that refuses the connection, as one that an earlier sssd left behind does,
+/// gives way to the socket for every caller, when the connection that it served closes and at a new connect.
+#[test]
+fn a_private_socket_that_refuses_gives_way() {
+    let fake = Fake::shared_pam(|_| Answer::Bytes(reply(0xf3, &words(&[0, 0]))));
+    let private = fake.dir().join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let earlier = pam_once(UnixListener::bind(private.join("pam")).unwrap());
+    let mut pam = fake.connect_pam();
+    assert_eq!(pam.account("alice", "sshd").unwrap().status, PamStatus::Success);
+    assert_eq!(fake.connections(), 0);
+    earlier.join().unwrap();
+    assert_eq!(pam.account("alice", "sshd").unwrap().status, PamStatus::Success);
+    assert_eq!(fake.connections(), 1);
+    drop(pam);
+    let mut fresh = fake.connect_pam();
+    assert_eq!(fresh.account("bob", "sshd").unwrap().status, PamStatus::Success);
+    assert_eq!(fake.connections(), 2);
+}
+
+/// `sss::Client::set_timeout`: a wait of zero is refused whether or not a connection is open, and the client
+/// goes on under the wait that it had.
+#[test]
+fn a_wait_of_zero_is_refused() {
+    let fake = Fake::answering(|request| match request.command {
+        0x12 if request.number() == 7 => Answer::Bytes(reply(0x11, &results(0, b""))),
+        command => none(command),
+    });
+    let mut client = fake.connect();
+    let zero = |client: &mut Client| {
+        let err = client.set_timeout(Some(Duration::ZERO)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(io) if io.kind() == ErrorKind::InvalidInput),
+            "{err:?}"
+        );
+    };
+    zero(&mut client);
+    assert!(matches!(client.getpwuid(7), Err(Error::Malformed(_))));
+    zero(&mut client);
+    assert_eq!(client.getpwuid(1).unwrap(), None);
+    assert_eq!(fake.connections(), 2);
 }
