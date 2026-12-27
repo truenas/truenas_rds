@@ -44,7 +44,7 @@ pub const LOCATED_TABLE: &str = "ad.located";
 /// The table of the DCs that clients used and that joined this host to a domain.
 pub const AFFINITY_TABLE: &str = "ad.affinity";
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 1;
 
 const V4: u8 = 4;
 const V6: u8 = 6;

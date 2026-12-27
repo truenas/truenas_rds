@@ -107,6 +107,7 @@ fn read_all_sss(decoded: &mut Decoded, bytes: &[u8]) {
     check(decoded, "gids", reply.gids());
     check(decoded, "sid", reply.sid());
     check(decoded, "name", reply.name());
+    check(decoded, "names", reply.names());
     check(decoded, "id", reply.id());
     check(decoded, "attributes", reply.attributes());
     check(decoded, "account", reply.account());
@@ -154,6 +155,7 @@ fn every_sss_reader_survives_hostile_replies() {
             ("gids", none),
             ("sid", none),
             ("name", none),
+            ("names", none),
             ("id", none),
             ("attributes", none),
         ],

@@ -14,8 +14,8 @@ use truenas_ldap::{ResultCode, Scope};
 use truenas_xdr::{FixedOpaque, Strictness, VarOpaqueRef};
 
 use super::{
-    Callback, Fetched, Served, Slot, certificate_keys, each_batch, into_mirror, later, mappings, mirrored,
-    number, present, stream, text, texts,
+    Callback, Fetched, Served, Slot, alt_security_keys, certificate_keys, each_batch, into_mirror, later,
+    mappings, mirrored, number, present, stream, text, texts,
 };
 use crate::config::{Ad, AdSchema, Domain, Idmap, Kind};
 use crate::error::{Error, Result};
@@ -646,7 +646,7 @@ pub(super) fn derive(
             certificate_keys(
                 &entries,
                 "userCertificate",
-                Some("altSecurityIdentities"),
+                |entry| alt_security_keys(entry, schema::OBJECT_SID.first(entry).ok().flatten().as_ref()),
                 |entry| {
                     schema::OBJECT_GUID
                         .first(entry)
@@ -970,7 +970,7 @@ fn user(
         home: expand("home", &home)?,
         shell: expand("shell", &shell)?,
         display_name: text(&account.entry, "displayName"),
-        principal: None,
+        principal: Some(format!("{}@{}", account.account, ad.realm)),
         identity: Identity::Ad {
             sid: account.sid.clone(),
             guid: account.guid,
@@ -1501,6 +1501,21 @@ mod tests {
         assert!(reason.contains("home") && reason.contains("%N"), "{reason}");
         let (_, reason) = refused(read("/home/%U", "/bin/%h"));
         assert!(reason.contains("shell") && reason.contains("%h"), "{reason}");
+    }
+
+    /// The doc of `User::principal`: an Active Directory user's principal is its account name as the
+    /// directory writes it, at the realm of its domain, while its name is folded.
+    #[test]
+    fn a_users_principal_is_its_account_name() {
+        let (domain, ad) = domain("idmap = rid\nrange = 10000-19999\n");
+        let sid = DOMAIN.parse().unwrap();
+        let stefan = principal(1104, "Ștefan", &[]);
+        let found = entries(&domain, &ad, None, &sid, vec![stefan], Vec::new()).unwrap();
+        let user = &found.users[0];
+        assert_eq!(
+            (user.name.as_str(), user.principal.as_deref()),
+            ("AD\\ștefan", Some("Ștefan@AD.EXAMPLE"))
+        );
     }
 
     /// The store's layout in the crate doc.

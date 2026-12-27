@@ -30,7 +30,7 @@ pub struct User {
     pub display_name: Option<String>,
     /// The principal that the KDC issues the user's tickets in, where the directory names one. A FreeIPA
     /// user's is its `krbCanonicalName`, or else its `krbPrincipalName` where that has one value. An Active
-    /// Directory or generic LDAP user has none.
+    /// Directory user's is its `sAMAccountName` at the realm of its domain. A generic LDAP user has none.
     pub principal: Option<String>,
     /// The identifiers the directory gives the entry.
     pub identity: Identity,

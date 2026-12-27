@@ -486,14 +486,6 @@ jobs:
         TRUENAS_AD_REQUIRE_AD: "1"
         TRUENAS_LDAP_REQUIRE_SLAPD: "1"
 
-    # The cache folds Active Directory names as the installed Samba lowers them.
-    - name: fold
-      if: matrix.shard == 'samba'
-      run: cargo test -p truenas_ds_cache --lib --locked the_installed_samba_folds_alike
-      env:
-        TRUENAS_REQUIRE_NATIVE: "1"
-        TRUENAS_DS_REQUIRE_SAMBA_UTIL: "1"
-
     - name: valgrind
       run: |
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK \

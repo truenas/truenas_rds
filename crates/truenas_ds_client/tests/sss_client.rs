@@ -85,6 +85,12 @@ fn each_call_sends_its_command() {
         0x113 => object(0x113, 3, b"alice@example.test\0"),
         0x114 => object(0x114, 1, &words(&[70001])),
         0x11a | 0x11b => object(request.command, 1, b"originalDN\0uid=alice,dc=example\0"),
+        0x116 => object(0x116, 1, b"alice@ipa.test\0"),
+        0x117 => {
+            let mut body = words(&[1]);
+            body.extend_from_slice(b"alice@ipa.test\0");
+            Answer::Bytes(reply(0x117, &results(1, &body)))
+        }
         other => panic!("unexpected command {other:#x}"),
     });
     let mut client = fake.connect();
@@ -111,11 +117,20 @@ fn each_call_sends_its_command() {
     let attributes = client.user_attributes("alice").unwrap().unwrap();
     assert_eq!(attributes[0].0, "originalDN");
     assert_eq!(client.group_attributes("ops").unwrap().unwrap().len(), 1);
+    assert_eq!(
+        client.name_by_certificate(&[0x30, 0x00]).unwrap(),
+        Some(("alice@ipa.test".into(), IdKind::Uid))
+    );
+    assert_eq!(
+        client.names_by_certificate(&[0x30, 0x00]).unwrap(),
+        [("alice@ipa.test".to_owned(), IdKind::Uid)]
+    );
 
     assert_eq!(
         fake.commands(),
         [
-            0x11, 0x12, 0x21, 0x22, 0x26, 0x111, 0x11c, 0x118, 0x11d, 0x119, 0x113, 0x114, 0x11a, 0x11b
+            0x11, 0x12, 0x21, 0x22, 0x26, 0x111, 0x11c, 0x118, 0x11d, 0x119, 0x113, 0x114, 0x11a, 0x11b,
+            0x116, 0x117
         ]
     );
     let seen: Vec<_> = fake.seen().into_iter().filter(|r| r.command != 1).collect();
@@ -123,6 +138,7 @@ fn each_call_sends_its_command() {
     assert_eq!(seen[1].number(), 70001);
     assert_eq!(seen[3].number(), 70600);
     assert_eq!(seen[10].text(), "S-1-5-21-1-2-3-1104");
+    assert_eq!(seen[14].text(), "MAA=");
     assert_eq!(fake.connections(), 1);
 }
 

@@ -26,6 +26,64 @@ pub fn run_tag() -> &'static str {
     })
 }
 
+/// The variable that bounds how many seconds a live suite waits for a build or a refresh of the cache, 120
+/// unless set.
+pub const BUILD_LIMIT: &str = "TRUENAS_DS_BUILD_LIMIT";
+
+/// How long a live suite waits for a build or a refresh of the cache, from [`BUILD_LIMIT`].
+pub fn build_limit() -> std::time::Duration {
+    let secs = match std::env::var(BUILD_LIMIT) {
+        Ok(secs) => secs
+            .parse()
+            .unwrap_or_else(|_| panic!("{BUILD_LIMIT} is no number")),
+        Err(_) => 120,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// The variable that bounds how many entries of a domain a live suite holds to a daemon, 5000 unless set,
+/// with `0` for every entry.
+pub const COMPARE_LIMIT: &str = "TRUENAS_DS_COMPARE_LIMIT";
+
+/// The entries that a live suite holds to a daemon, as [`sample`] takes them under the limit of
+/// [`COMPARE_LIMIT`] and with every entry whose name holds this run's tag.
+pub fn compared<T>(entries: &[T], name: impl Fn(&T) -> &str) -> Vec<&T> {
+    sample(entries, compare_limit(), |entry| name(entry).contains(run_tag()))
+}
+
+/// The `verify` of `[cache]` that has a build check as many users of a domain against its daemon as
+/// [`compared`] takes entries, which is every user where [`COMPARE_LIMIT`] is 0.
+pub fn verify_count() -> u32 {
+    match compare_limit() {
+        0 => u32::MAX,
+        limit => u32::try_from(limit).unwrap_or(u32::MAX),
+    }
+}
+
+fn compare_limit() -> usize {
+    match std::env::var(COMPARE_LIMIT) {
+        Ok(limit) => limit
+            .parse()
+            .unwrap_or_else(|_| panic!("{COMPARE_LIMIT} is no number")),
+        Err(_) => 5000,
+    }
+}
+
+/// All of `entries` where they are at most `limit` or `limit` is 0, and otherwise those that `ours` picks and
+/// the rest at even steps, about `limit` of them.
+pub fn sample<T>(entries: &[T], limit: usize, ours: impl Fn(&T) -> bool) -> Vec<&T> {
+    if limit == 0 || entries.len() <= limit {
+        return entries.iter().collect();
+    }
+    let step = entries.len().div_ceil(limit);
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(at, entry)| at % step == 0 || ours(entry))
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
 /// Whether `name` is `prefix` and then digits alone, which is the form of the names that a run gives with its
 /// [`run_tag`] and that a sweep of an earlier run's leftovers may take.
 pub fn is_run(name: &str, prefix: &str) -> bool {
@@ -92,4 +150,17 @@ pub fn client_certificate(name: &str) -> Vec<u8> {
     builder.append_extension(extended).expect("an extended key usage");
     builder.sign(&key, MessageDigest::sha256()).expect("a signature");
     builder.build().to_der().expect("DER")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample;
+
+    #[test]
+    fn a_sample_keeps_the_runs_own_and_even_steps() {
+        let entries: Vec<u32> = (0..10).collect();
+        assert_eq!(sample(&entries, 0, |_| false).len(), 10);
+        assert_eq!(sample(&entries, 10, |_| false).len(), 10);
+        assert_eq!(sample(&entries, 4, |entry| *entry == 7), [&0, &3, &6, &7, &9]);
+    }
 }

@@ -55,7 +55,7 @@ fn open() -> (TempDir, Cache, DcCache) {
 fn the_layout_of_an_answer_of_the_locator() {
     let (_dir, cache, dcs) = open();
     assert!(dcs.store_located(DOMAIN, &dc(address(1)), at(T)).unwrap());
-    let mut expected = vec![2, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
+    let mut expected = vec![1, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
     expected.extend(reply());
     let table = cache.table(LOCATED_TABLE).unwrap();
     assert_eq!(table.get(b"dns:ad.test", at(T)).unwrap(), Some(expected));
@@ -73,7 +73,7 @@ fn the_layout_of_an_affinity() {
         2,
     ));
     dcs.set_affinity(DOMAIN, v6, at(T)).unwrap();
-    let mut expected = vec![2, 6, 0xfe, 0x80];
+    let mut expected = vec![1, 6, 0xfe, 0x80];
     expected.extend_from_slice(&[0; 13]);
     expected.extend_from_slice(&[1, 0x01, 0x85, 0, 0, 0, 2]);
     let table = cache.table(AFFINITY_TABLE).unwrap();
@@ -154,16 +154,16 @@ fn an_entry_of_another_layout_does_not_count() {
     let located = cache.table(LOCATED_TABLE).unwrap();
     let affinity = cache.table(AFFINITY_TABLE).unwrap();
     let lifetime = Duration::from_secs(60);
-    for version in [1, 3] {
+    for version in [0, 2] {
         let mut answer = vec![version, 4, 192, 0, 2, 1, 0x01, 0x85, 0, 0, 0, 4];
         answer.extend(reply());
         located.put(b"dns:ad.test", &answer, at(T), lifetime).unwrap();
         assert_eq!(dcs.located(DOMAIN, at(T)).unwrap(), None, "{version}");
     }
     for bytes in [
-        &[2, 4, 192, 0, 2, 2, 0x01, 0x85, 0][..],
-        &[2, 5, 192, 0, 2, 2, 0x01, 0x85],
-        &[1, 4, 192, 0, 2, 2, 0x01, 0x85],
+        &[1, 4, 192, 0, 2, 2, 0x01, 0x85, 0][..],
+        &[1, 5, 192, 0, 2, 2, 0x01, 0x85],
+        &[0, 4, 192, 0, 2, 2, 0x01, 0x85],
     ] {
         affinity.put(b"used:ad.test", bytes, at(T), lifetime).unwrap();
         assert_eq!(dcs.first(DOMAIN, at(T)).unwrap(), [], "{bytes:?}");
@@ -171,7 +171,7 @@ fn an_entry_of_another_layout_does_not_count() {
     affinity
         .put(
             b"used:ad.test",
-            &[2, 4, 192, 0, 2, 2, 0x01, 0x85],
+            &[1, 4, 192, 0, 2, 2, 0x01, 0x85],
             at(T),
             lifetime,
         )

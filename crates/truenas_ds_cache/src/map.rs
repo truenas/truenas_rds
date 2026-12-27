@@ -1,23 +1,29 @@
 // SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-mod pairs;
-
-use pairs::PAIRS;
-
 const SEPARATOR: char = '\\';
 
 pub(crate) fn fold(name: &str) -> String {
     name.chars().map(lower).collect()
 }
 
+pub(crate) fn lowered_from(ours: &str, theirs: &str) -> bool {
+    ours.chars().count() == theirs.chars().count()
+        && ours
+            .chars()
+            .zip(theirs.chars())
+            .all(|(our, their)| our == their || (!their.is_ascii() && our == lower(their)))
+}
+
 fn lower(c: char) -> char {
-    let Ok(code) = u16::try_from(u32::from(c)) else {
+    let mut small = c.to_lowercase();
+    let (Some(l), None) = (small.next(), small.next()) else {
         return c;
     };
-    match PAIRS.binary_search_by_key(&code, |&(capital, _)| capital) {
-        Ok(at) => char::from_u32(u32::from(PAIRS[at].1)).unwrap_or(c),
-        Err(_) => c,
+    let mut capital = l.to_uppercase();
+    match (capital.next(), capital.next()) {
+        (Some(u), None) if u == c => l,
+        _ => c,
     }
 }
 
@@ -66,12 +72,14 @@ fn inserted(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold, lower, winbind_name, winbind_template};
+    use super::{fold, winbind_name, winbind_template};
 
-    /// Unicode 2.1.5, `UnicodeData.txt`, whose fields 12 and 13 give a letter's uppercase and lowercase, and
-    /// `SpecialCasing.txt`, which uppercases a small letter with ypogegrammeni to two characters.
+    /// `UnicodeData.txt`, whose fields 12 and 13 give a letter's uppercase and lowercase, and
+    /// `SpecialCasing.txt`, which lowers İ and uppercases ß and a small letter with ypogegrammeni to more
+    /// than one character. Unicode's stability policy keeps two characters that form a case pair a pair and
+    /// never makes a pair of two that do not, so these hold in each version from Unicode 11, which added Ა.
     #[test]
-    fn folds_by_the_case_pairs_of_unicode_2_1_5() {
+    fn folds_by_the_case_pairs_of_unicode() {
         for (capital, small) in [
             ('A', 'a'),
             ('I', 'i'),
@@ -80,15 +88,24 @@ mod tests {
             ('Ÿ', 'ÿ'),
             ('Ǆ', 'ǆ'),
             ('Ɵ', 'ɵ'),
+            ('Ʀ', 'ʀ'),
+            ('Ș', 'ș'),
+            ('Ț', 'ț'),
             ('Σ', 'σ'),
             ('Ϊ', 'ϊ'),
             ('Ϣ', 'ϣ'),
             ('Ё', 'ё'),
+            ('Ѐ', 'ѐ'),
+            ('Ӏ', 'ӏ'),
             ('Ա', 'ա'),
+            ('Ⴀ', 'ⴀ'),
+            ('Ꭰ', 'ꭰ'),
+            ('Ა', 'ა'),
             ('Ἀ', 'ἀ'),
             ('Ⅰ', 'ⅰ'),
             ('Ⓐ', 'ⓐ'),
             ('Ａ', 'ａ'),
+            ('\u{10400}', '\u{10428}'),
         ] {
             assert_eq!(fold(&capital.to_string()), small.to_string(), "{capital}");
             assert_eq!(fold(&small.to_string()), small.to_string(), "{small}");
@@ -98,28 +115,24 @@ mod tests {
             'İ',
             'ı',
             'ǅ',
-            'Ʀ',
-            'Ș',
-            'Ț',
-            'Ѐ',
+            'ϴ',
             'ς',
             'ϒ',
             'ᾈ',
-            'Ⴀ',
+            'ß',
             'ẞ',
             '\u{212A}',
             '\u{2126}',
             '\u{212B}',
             '\u{10041}',
-            '\u{10400}',
         ] {
             assert_eq!(fold(&kept.to_string()), kept.to_string(), "{kept}");
         }
         assert_eq!(fold("ΟΔΥΣΣΕΑΣ"), "οδυσσεασ");
         assert_eq!(fold("İSTANBUL"), "İstanbul");
         assert_eq!(fold("DOM\\Alice"), "dom\\alice");
-        assert_eq!(winbind_name("AD", "Ștefan", false), "AD\\Ștefan");
-        assert_eq!(expand("/home/%D/%U", "AD", "Țurcanu"), "/home/AD/Țurcanu");
+        assert_eq!(winbind_name("AD", "Ștefan", false), "AD\\ștefan");
+        assert_eq!(expand("/home/%D/%U", "AD", "Țurcanu"), "/home/AD/țurcanu");
     }
 
     #[test]
@@ -155,58 +168,6 @@ mod tests {
         assert_eq!(
             expand("/home/%U", "AD", "O'Brien;$x`\"%\n"),
             "/home/o_brien__x____"
-        );
-    }
-
-    /// The fold of the crate doc, which is `tolower_m` of the installed `libsamba-util.so.0` at every code
-    /// point of the Basic Multilingual Plane, the lowering of names that winbindd and smbd share.
-    #[test]
-    fn the_installed_samba_folds_alike() {
-        const GATE: &str = "TRUENAS_DS_REQUIRE_SAMBA_UTIL";
-        const LOWERED: &str = "import ctypes, sys\n\
-            lower = ctypes.CDLL('libsamba-util.so.0').tolower_m\n\
-            lower.argtypes = [ctypes.c_uint32]\n\
-            lower.restype = ctypes.c_uint32\n\
-            sys.stdout.write(''.join('%04x' % lower(code) for code in range(0x10000)))\n";
-        if truenas_testkit::under_memcheck() {
-            return truenas_testkit::skipped("under memcheck");
-        }
-        let ran = std::process::Command::new("python3")
-            .args(["-I", "-c", LOWERED])
-            .output();
-        let lowered = match ran {
-            Ok(ran) if ran.status.success() => ran.stdout,
-            ran => {
-                let why = match &ran {
-                    Ok(ran) => String::from_utf8_lossy(&ran.stderr)
-                        .lines()
-                        .last()
-                        .unwrap_or("python3 lowered nothing")
-                        .to_owned(),
-                    Err(err) => format!("python3: {err}"),
-                };
-                assert!(
-                    std::env::var_os(GATE).is_none_or(|value| value != "1"),
-                    "{GATE} is set: {why}"
-                );
-                return truenas_testkit::skipped(&why);
-            }
-        };
-        assert_eq!(lowered.len(), 4 * 0x10000);
-        let differ: Vec<String> = lowered
-            .chunks(4)
-            .enumerate()
-            .filter_map(|(code, theirs)| {
-                let theirs = u32::from_str_radix(std::str::from_utf8(theirs).unwrap(), 16).unwrap();
-                let ours = u32::from(lower(char::from_u32(u32::try_from(code).unwrap())?));
-                (ours != theirs).then(|| format!("U+{code:04X} lowers to {ours:04X}, not {theirs:04X}"))
-            })
-            .collect();
-        assert!(
-            differ.is_empty(),
-            "{} differ: {:?}",
-            differ.len(),
-            &differ[..differ.len().min(8)]
         );
     }
 }

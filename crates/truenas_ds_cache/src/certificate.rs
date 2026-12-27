@@ -12,7 +12,7 @@ use crate::model::User;
 
 const SID_URI: &str = "tag:microsoft.com,2022-09-14:sid:";
 
-const SID_EXTENSION: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x19, 0x02];
+pub(crate) const SID_EXTENSION: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x19, 0x02];
 
 const SID_NAME: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x19, 0x02, 0x01];
 
@@ -34,14 +34,20 @@ pub enum Mapping {
     IssuerSerial,
     /// One of the user's `altSecurityIdentities` names the certificate's subject key identifier.
     SubjectKeyIdentifier,
+    /// One of the user's `altSecurityIdentities` names the certificate's issuer and the SID that the
+    /// certificate carries, which is the user's own.
+    IssuerSid,
     /// The certificate carries the user's SID.
     Sid,
+    /// A certificate mapping rule of the user's FreeIPA domain maps the certificate to the user.
+    Rule,
 }
 
 pub(crate) fn mapping_of(key: &[u8]) -> Mapping {
     match key.first() {
         Some(b'p') => Mapping::Published,
         Some(b'i') => Mapping::IssuerSerial,
+        Some(b's') => Mapping::IssuerSid,
         _ => Mapping::SubjectKeyIdentifier,
     }
 }
@@ -57,12 +63,19 @@ pub(crate) fn published(der: &[u8]) -> Vec<u8> {
     [b"p".as_slice(), &sha256(der)].concat()
 }
 
-pub(crate) fn alt_security(value: &str) -> Option<Vec<u8>> {
+pub(crate) fn alt_security(value: &str, holder: Option<&Sid>) -> Option<Vec<u8>> {
     let rest = value.strip_prefix("X509:")?;
     if let Some(ski) = rest.strip_prefix("<SKI>") {
         return hex_key(ski).map(|hex| [b"k".as_slice(), hex.as_bytes()].concat());
     }
     let issuer = rest.strip_prefix("<I>")?;
+    if let Some((issuer, sid)) = issuer.split_once("<SID>") {
+        let sid: Sid = sid.parse().ok()?;
+        if holder != Some(&sid) {
+            return None;
+        }
+        return Some(issuer_sid(&written_issuer(issuer)?, &sid));
+    }
     let (issuer, serial) = issuer.split_once("<SR>")?;
     if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_hexdigit()) || !serial.len().is_multiple_of(2)
     {
@@ -116,6 +129,9 @@ pub(crate) fn presented(der: &[u8]) -> Result<Presented> {
             sids.push(sid);
         }
     }
+    if let [sid] = sids.as_slice() {
+        keys.push(issuer_sid(&issuer, sid));
+    }
     Ok(Presented {
         certificate,
         keys,
@@ -140,6 +156,14 @@ fn issuer_serial(issuer: &str, serial: &str) -> Vec<u8> {
     key.extend_from_slice(issuer.as_bytes());
     key.push(0);
     key.extend_from_slice(serial.as_bytes());
+    key
+}
+
+fn issuer_sid(issuer: &str, sid: &Sid) -> Vec<u8> {
+    let mut key = vec![b's'];
+    key.extend_from_slice(issuer.as_bytes());
+    key.push(0);
+    key.extend_from_slice(sid.to_string().as_bytes());
     key
 }
 
@@ -281,7 +305,7 @@ fn sid_extension(der: &[u8]) -> Vec<Sid> {
     sids
 }
 
-fn extensions(der: &[u8]) -> Option<&[u8]> {
+pub(crate) fn extensions(der: &[u8]) -> Option<&[u8]> {
     let (0x30, certificate, _) = tlv(der)? else {
         return None;
     };
@@ -300,7 +324,7 @@ fn extensions(der: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&first, mut rest) = rest.split_first()?;
     let length = if first & 0x80 == 0 {
@@ -474,16 +498,19 @@ mod tests {
         let der = certificate(&serial, true, Vec::new());
         let presented = presented(&der).unwrap();
         let value = "X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>1200000000AC11000000002B";
-        let key = alt_security(value).unwrap();
+        let key = alt_security(value, None).unwrap();
         assert_eq!(
             key,
             b"idc=com,dc=contoso,cn=contoso-dc-ca\x001200000000AC11000000002B"
         );
         assert!(presented.keys.contains(&key), "{presented:?}");
-        let lower = alt_security("X509:<I>dc=COM, dc=contoso , cn=contoso-dc-ca<SR>1200000000ac11000000002b");
+        let lower = alt_security(
+            "X509:<I>dc=COM, dc=contoso , cn=contoso-dc-ca<SR>1200000000ac11000000002b",
+            None,
+        );
         assert_eq!(lower, Some(key));
         let display = "X509:<I>CN=CONTOSO-DC-CA,DC=contoso,DC=com<SR>1200000000AC11000000002B";
-        assert!(!presented.keys.contains(&alt_security(display).unwrap()));
+        assert!(!presented.keys.contains(&alt_security(display, None).unwrap()));
     }
 
     /// [MS-PKCA] 3.1.5.2.1.3, whose issuer is written as a name string: a value that holds a comma is quoted,
@@ -514,7 +541,7 @@ mod tests {
             r#"X509:<I>DC=com,DC=contoso,O=Contoso\, \"Inc\",CN=Caf\C3\A9 CA<SR>02"#,
             r#"X509:<I>DC=com, DC=contoso, O=Contoso\2C \22Inc\22, CN="Café CA"<SR>02"#,
         ] {
-            let key = alt_security(written).unwrap();
+            let key = alt_security(written, None).unwrap();
             assert!(presented.keys.contains(&key), "{written}");
         }
         for unread in [
@@ -522,7 +549,7 @@ mod tests {
             r#"X509:<I>DC=com,CN=Caf\C3 CA<SR>02"#,
             r#"X509:<I>DC=com,CN=CA\<SR>02"#,
         ] {
-            assert_eq!(alt_security(unread), None, "{unread}");
+            assert_eq!(alt_security(unread, None), None, "{unread}");
         }
     }
 
@@ -533,7 +560,7 @@ mod tests {
         for written in ["0281", "028100"] {
             let value = format!("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>{written}");
             assert!(
-                presented.keys.contains(&alt_security(&value).unwrap()),
+                presented.keys.contains(&alt_security(&value, None).unwrap()),
                 "{written}"
             );
         }
@@ -558,7 +585,7 @@ mod tests {
             "X509:<SKI>{}",
             String::from_utf8_lossy(&ski[1..]).to_ascii_uppercase()
         );
-        assert_eq!(alt_security(&written).as_ref(), Some(ski));
+        assert_eq!(alt_security(&written, None).as_ref(), Some(ski));
         let sids: Vec<String> = presented.sids.iter().map(ToString::to_string).collect();
         assert_eq!(sids, ["S-1-5-21-1-2-3-1105", sid]);
         for weak in [
@@ -570,7 +597,7 @@ mod tests {
             "X509:<I>DC=com,CN=CA<SR>123",
             "X509:<I><SR>12",
         ] {
-            assert_eq!(alt_security(weak), None, "{weak}");
+            assert_eq!(alt_security(weak, None), None, "{weak}");
         }
     }
 
@@ -657,11 +684,15 @@ mod tests {
                 bare: false,
             },
         };
-        let cas: Vec<(String, Vec<Vec<u8>>)> = cas
+        let trusted: Vec<crate::store::Trusted> = cas
             .into_iter()
-            .map(|cas| ("ad.example".to_owned(), cas))
+            .map(|cas| crate::store::Trusted {
+                domain: "ad.example".to_owned(),
+                cas,
+                rules: Vec::new(),
+            })
             .collect();
-        staging.commit(&[naming], &cas, &[]).unwrap();
+        staging.commit(&[naming], &trusted, &[]).unwrap();
         let cache = crate::Cache::open(dir.path()).unwrap();
         (dir, cache)
     }
@@ -676,7 +707,7 @@ mod tests {
         let shared_der = certificate(&[3], true, Vec::new());
         let claimed_der = certificate(&[4], true, vec![sid_extension_of(bob)]);
         let sid_der = certificate(&[5], true, vec![sid_extension_of(alice)]);
-        let serial = alt_security("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>02").unwrap();
+        let serial = alt_security("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>02", None).unwrap();
         let mapped = vec![
             (0, published(&published_der)),
             (1, serial),
@@ -742,9 +773,10 @@ mod tests {
         let split = certificate(&[0x24], true, Vec::new());
         let shared = certificate(&[0x25], true, Vec::new());
         let serial = |written: &str| {
-            alt_security(&format!(
-                "X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>{written}"
-            ))
+            alt_security(
+                &format!("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SR>{written}"),
+                None,
+            )
             .unwrap()
         };
         let ski = |der: &[u8]| {
@@ -826,11 +858,11 @@ mod tests {
         let mapped = vec![
             (
                 0,
-                alt_security("X509:<I>DC=com,DC=contoso,CN=Contoso Root CA<SR>32").unwrap(),
+                alt_security("X509:<I>DC=com,DC=contoso,CN=Contoso Root CA<SR>32", None).unwrap(),
             ),
             (
                 0,
-                alt_security("X509:<I>DC=com,DC=contoso,CN=VPN CA<SR>34").unwrap(),
+                alt_security("X509:<I>DC=com,DC=contoso,CN=VPN CA<SR>34", None).unwrap(),
             ),
         ];
         let cas = Some(vec![root.certificate.to_der().unwrap()]);
@@ -891,12 +923,16 @@ mod tests {
                 domain: "ipa.example".into(),
                 kind: NamingKind::Ipa,
             };
-            let cas = if reads {
-                vec![("ipa.example".to_owned(), vec![vec![0x30, 0x02]])]
+            let trusted = if reads {
+                vec![crate::store::Trusted {
+                    domain: "ipa.example".to_owned(),
+                    cas: vec![vec![0x30, 0x02]],
+                    rules: Vec::new(),
+                }]
             } else {
                 Vec::new()
             };
-            staging.commit(&[naming], &cas, &[]).unwrap();
+            staging.commit(&[naming], &trusted, &[]).unwrap();
         };
         commit(true);
         let cache = crate::Cache::open(dir.path()).unwrap();
@@ -909,5 +945,219 @@ mod tests {
         commit(false);
         let cache = crate::Cache::open(dir.path()).unwrap();
         assert_eq!(cache.trusted_cas("ipa.example").unwrap(), None);
+    }
+
+    /// [MS-PKCA] 3.1.5.2.1.3, the Issuer and SID fields, with the example that Microsoft announced them by.
+    #[test]
+    fn the_issuer_and_sid_of_an_explicit_mapping() {
+        let sid: Sid = "S-1-5-21-3115709231-3062884184-850958272-1104".parse().unwrap();
+        let other: Sid = "S-1-5-21-3115709231-3062884184-850958272-1105".parse().unwrap();
+        let value =
+            "X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SID>S-1-5-21-3115709231-3062884184-850958272-1104";
+        let key = alt_security(value, Some(&sid)).unwrap();
+        assert_eq!(
+            key,
+            [
+                b"sdc=com,dc=contoso,cn=contoso-dc-ca\0".as_slice(),
+                b"S-1-5-21-3115709231-3062884184-850958272-1104"
+            ]
+            .concat()
+        );
+        assert_eq!(alt_security(value, Some(&other)), None);
+        assert_eq!(alt_security(value, None), None);
+        assert_eq!(alt_security("X509:<I>DC=com,CN=CA<SID>S-1-x", Some(&sid)), None);
+        assert_eq!(mapping_of(&key), Mapping::IssuerSid);
+        let der = certificate(&[8], true, vec![sid_extension_of(&sid.to_string())]);
+        assert!(presented(&der).unwrap().keys.contains(&key));
+        let bare = certificate(&[9], true, Vec::new());
+        assert!(
+            !presented(&bare)
+                .unwrap()
+                .keys
+                .iter()
+                .any(|key| key.first() == Some(&b's'))
+        );
+    }
+
+    /// [MS-PKCA] 3.1.5.2.1.5, which counts the Issuer and SID mapping as strong.
+    #[test]
+    fn an_issuer_and_sid_mapping_maps_its_holder() {
+        use crate::Mapping;
+        let alice = "S-1-5-21-1-2-3-1104";
+        let der = certificate(&[10], true, vec![sid_extension_of(alice)]);
+        let value = format!("X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<SID>{alice}");
+        let key = alt_security(&value, Some(&alice.parse().unwrap())).unwrap();
+        let (_dir, cache) = store(&[("ad\\alice", alice)], &[(0, key)], trusted());
+        let mapped = cache.user_by_certificate(&der).unwrap().unwrap();
+        assert_eq!(
+            (mapped.user.name.as_str(), mapped.by),
+            ("ad\\alice", Mapping::IssuerSid)
+        );
+        let (_dir, cache) = store(&[("ad\\alice", alice)], &[], trusted());
+        assert_eq!(
+            cache.user_by_certificate(&der).unwrap().map(|mapped| mapped.by),
+            Some(Mapping::Sid)
+        );
+    }
+
+    fn ipa_user(domain: &str, name: &str, uid: u32) -> (String, crate::model::User) {
+        let user = crate::model::User {
+            domain: domain.into(),
+            name: name.into(),
+            uid,
+            gid: 1000,
+            gecos: String::new(),
+            home: format!("/home/{name}"),
+            shell: "/bin/sh".into(),
+            display_name: None,
+            principal: None,
+            identity: crate::model::Identity::Ipa {
+                unique_id: Some(format!("u{uid}")),
+                sid: None,
+            },
+        };
+        (format!("uid={name}"), user)
+    }
+
+    fn ipa_store(
+        users: &[&str],
+        mapped: &[(usize, Vec<u8>)],
+        rules: Option<crate::certmap::Rules>,
+    ) -> (tempfile::TempDir, crate::Cache) {
+        use crate::model::User;
+        use crate::store::{Naming, NamingKind, Staging, Trusted};
+        let dir = tempfile::tempdir().unwrap();
+        let mut staging = Staging::begin(dir.path()).unwrap();
+        let held: Vec<(String, User)> = users
+            .iter()
+            .enumerate()
+            .map(|(at, name)| {
+                let uid = if *name == "root" { 0 } else { 1000 + at as u32 };
+                ipa_user("ipa.example", name, uid)
+            })
+            .collect();
+        staging.add_users(&held, &[]).unwrap();
+        let keys: Vec<(Vec<u8>, String)> = mapped
+            .iter()
+            .map(|(at, key)| (key.clone(), held[*at].1.name.clone()))
+            .collect();
+        staging.add_certificates(&keys).unwrap();
+        staging.index_users().unwrap();
+        staging.end_domain().unwrap();
+        staging.finish().unwrap();
+        let naming = Naming {
+            domain: "ipa.example".into(),
+            kind: NamingKind::Ipa,
+        };
+        let trusted = Trusted {
+            domain: "ipa.example".to_owned(),
+            cas: Vec::new(),
+            rules: rules
+                .map(|rules| crate::certmap::encode(&rules).unwrap())
+                .unwrap_or_default(),
+        };
+        staging.commit(&[naming], &[trusted], &[]).unwrap();
+        let cache = crate::Cache::open(dir.path()).unwrap();
+        (dir, cache)
+    }
+
+    fn ruled(matching: &str, mapping: &str) -> crate::certmap::Rules {
+        crate::certmap::Rules::Read(vec![crate::certmap::Stored {
+            name: "r".into(),
+            priority: 1,
+            matching: Some(matching.into()),
+            mapping: Some(mapping.into()),
+            domains: Vec::new(),
+        }])
+    }
+
+    /// sss-certmap(5), MAPPING RULE, with the ipaCertMapData example of its {issuer_dn} template.
+    #[test]
+    fn a_rule_maps_a_certificate_of_a_freeipa_domain() {
+        use crate::Mapping;
+        use crate::certmap::{Attr, attribute_key};
+        let der = certificate(&[11], true, Vec::new());
+        let data = attribute_key(
+            Attr::CertMapData,
+            b"X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<S>CN=alice",
+        );
+        let rules = ruled(
+            "<ISSUER>CONTOSO",
+            "(ipacertmapdata=X509:<I>{issuer_dn!nss_x500}<S>{subject_dn!nss_x500})",
+        );
+        let (_dir, cache) = ipa_store(&["alice", "bob"], &[(0, data.clone())], Some(rules.clone()));
+        let mapped = cache.user_by_certificate(&der).unwrap().unwrap();
+        assert_eq!((mapped.user.name.as_str(), mapped.by), ("alice", Mapping::Rule));
+        let (_dir, cache) = ipa_store(
+            &["alice", "bob"],
+            &[(0, data.clone()), (1, data.clone())],
+            Some(rules.clone()),
+        );
+        assert_eq!(cache.user_by_certificate(&der).unwrap(), None);
+        let (_dir, cache) = ipa_store(&["root"], &[(0, data)], Some(rules));
+        assert_eq!(cache.user_by_certificate(&der).unwrap(), None);
+    }
+
+    /// sss-certmap(5), DOMAIN LIST: a rule searches the users of its own domain.
+    #[test]
+    fn a_rule_finds_the_users_of_its_own_domain() {
+        use crate::Mapping;
+        use crate::certmap::{Attr, attribute_key};
+        use crate::store::{Naming, NamingKind, Staging, Trusted};
+        let der = certificate(&[13], true, Vec::new());
+        let data = attribute_key(
+            Attr::CertMapData,
+            b"X509:<I>DC=com,DC=contoso,CN=CONTOSO-DC-CA<S>CN=alice",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut staging = Staging::begin(dir.path()).unwrap();
+        for (domain, name, uid) in [("ipa.example", "alice", 1000), ("other.example", "bob", 2000)] {
+            staging.add_users(&[ipa_user(domain, name, uid)], &[]).unwrap();
+            staging
+                .add_certificates(&[(data.clone(), name.to_owned())])
+                .unwrap();
+            staging.index_users().unwrap();
+            staging.end_domain().unwrap();
+        }
+        staging.finish().unwrap();
+        let namings = ["ipa.example", "other.example"].map(|domain| Naming {
+            domain: domain.into(),
+            kind: NamingKind::Ipa,
+        });
+        let rules = ruled(
+            "<ISSUER>CONTOSO",
+            "(ipacertmapdata=X509:<I>{issuer_dn!nss_x500}<S>{subject_dn!nss_x500})",
+        );
+        let trusted = Trusted {
+            domain: "ipa.example".to_owned(),
+            cas: Vec::new(),
+            rules: crate::certmap::encode(&rules).unwrap(),
+        };
+        staging.commit(&namings, &[trusted], &[]).unwrap();
+        let cache = crate::Cache::open(dir.path()).unwrap();
+        let mapped = cache.user_by_certificate(&der).unwrap().unwrap();
+        assert_eq!((mapped.user.name.as_str(), mapped.by), ("alice", Mapping::Rule));
+    }
+
+    /// sss-certmap(5), DESCRIPTION: an empty mapping rule searches userCertificate, and rules take its place.
+    #[test]
+    fn a_published_certificate_counts_in_a_ruled_domain_through_a_rule_alone() {
+        use crate::Mapping;
+        let der = certificate(&[12], true, Vec::new());
+        let by = |rules| {
+            let (_dir, cache) = ipa_store(&["bob"], &[(0, published(&der))], rules);
+            cache.user_by_certificate(&der).unwrap().map(|mapped| mapped.by)
+        };
+        assert_eq!(by(None), Some(Mapping::Published));
+        assert_eq!(by(Some(ruled("<ISSUER>CONTOSO", "(uid=nobody)"))), None);
+        assert_eq!(
+            by(Some(ruled(
+                "<ISSUER>CONTOSO",
+                "(userCertificate;binary={cert!bin})"
+            ))),
+            Some(Mapping::Rule)
+        );
+        assert_eq!(by(Some(ruled("<FOO>x", "(uid=bob)"))), Some(Mapping::Published));
+        assert_eq!(by(Some(crate::certmap::Rules::Unreadable)), None);
     }
 }

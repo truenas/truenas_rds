@@ -21,7 +21,8 @@
 //! A domain that reads certificates lets a TLS server find the user of a client certificate, by
 //! [`Cache::user_by_certificate`]. The server checks the certificate's chain against the [trusted
 //! CAs](Cache::trusted_cas) of the domain of the user that it maps to, and not against the CAs of every
-//! domain. [`Confirm`] then asks the KDC of an Active Directory or FreeIPA domain whether the user may still
+//! domain. A FreeIPA domain's certificate mapping rules map a certificate there as sss-certmap(5) defines
+//! them. [`Confirm`] then asks the KDC of an Active Directory or FreeIPA domain whether the user may still
 //! log on.
 //!
 //! # The store
@@ -56,10 +57,11 @@
 //! | `user_history` | a SID of the user's history | the name's key |
 //! | `group_history` | a SID of the group's history | the name's key |
 //! | `unserved_sids` | the SID of an object that the build read and does not serve | empty |
-//! | `meta` | `version` | the version, an `unsigned int` |
+//! | `meta` | `version` | the version of the layout and of the fold's Unicode, a `store_version` |
 //! | `meta` | `generation` | the generation that readers use, 0 or 1, an `unsigned int` |
 //! | `meta` | `domains` | how each domain read names its entries, a `domain_record domains<>` |
 //! | `meta` | `cas`, a NUL, and a domain's DNS name | the CAs of a domain that reads them, `opaque cas<>` |
+//! | `meta` | `certmap`, a NUL, and a domain's DNS name | a FreeIPA domain's rules, a `certmap_rules` |
 //!
 //! A build also keeps databases of its own under `stage.`, which no reader reads and which the next build
 //! clears. Each batch of records goes there as one run of each database that it fills, sorted by key. Once
@@ -75,21 +77,21 @@
 //! of a run within the 511 bytes that LMDB takes in a key. A longer name's key is its first 473 bytes, then
 //! the byte 0xFF, which UTF-8 never holds, then the SHA-256 of the name. Keys keep the order of the names as
 //! far as their first 473 bytes, and the record holds the whole name. A user's name staged under the RID of
-//! its primary group is cut in the same way at 502 bytes, which leaves room for the RID. A name is folded as
-//! winbindd lowers its names, a character at a time by the case pairs of Unicode 2.1.5. A capital of the
-//! Basic Multilingual Plane lowers to the small letter that `UnicodeData.txt` gives as its lowercase, where
-//! the small letter's uppercase is the capital again and `SpecialCasing.txt` does not uppercase it to more
-//! than one character. Every other character stays as it is. winbindd and smbd lower an account's name with a
-//! fixed table of case pairs. These pairs match that table at every code point of the plane. The standard
-//! library follows current Unicode, which lowers 549 of the plane's capitals differently, among them Ș and Ț.
-//! The cache folds as winbindd and smbd do, so that the three give an account one name and one home. A name's
-//! folded key is the SHA-256 of the name folded, then the SHA-256 of the name, so the names that differ in
-//! case alone share the start of their folded keys. The values of a FreeIPA or generic LDAP entry's name
-//! other than the one that names it are its aliases. Each is a folded key of its own that leads to the
-//! entry's name. An alias that is another entry's name, that two entries share or that holds a NUL is not
-//! kept, and the build says so in its [`Report`]. A lookup by name finds an entry of exactly that name or
-//! alias first. Then, where its [`Case`] allows, it finds the entries whose names or aliases fold to the same
-//! name. A listing gives each entry once, under its name.
+//! its primary group is cut in the same way at 502 bytes, which leaves room for the RID. A name is folded a
+//! character at a time by the case pairs of the Unicode version that the standard library follows. A capital
+//! lowers to the small letter that `UnicodeData.txt` gives as its lowercase, where the small letter's
+//! uppercase is the capital again and `SpecialCasing.txt` maps neither to more than one character. Every
+//! other character stays as it is, among them İ, ẞ and the Kelvin, Ohm and Angstrom signs. The fold lowers
+//! every capital that winbindd and smbd lower, and in the same way, so a name that smbd lowered finds its
+//! entry. Served names and homes are folded too. A name's folded key is the SHA-256 of the name folded, then
+//! the SHA-256 of the name, so the names that differ in case alone share the start of their folded keys. The
+//! values of a FreeIPA or generic LDAP entry's name other than the one that names it are its aliases. Each is
+//! a folded key of its own that leads to the entry's name. An alias that is another entry's name, that two
+//! entries share or that holds a NUL is not kept, and the build says so in its [`Report`]. A lookup by name
+//! finds an entry of exactly that name or alias first. Then, where its [`Case`] allows, it finds the entries
+//! whose names or aliases fold to the same name. [`Cache::user_by_name_matched`] and
+//! [`Cache::group_by_name_matched`] also say how the name matched, as a [`NameMatch`]. A listing gives each
+//! entry once, under its name.
 //!
 //! A lookup by name also takes the other forms of a name that the domain's daemon takes, which `meta`
 //! records for each domain read. winbindd takes `DOMAIN\name`, where `DOMAIN` is an Active Directory
@@ -145,7 +147,7 @@
 //!     text home;
 //!     text shell;
 //!     text *display_name;
-//!     text *principal;                /* krbCanonicalName or krbPrincipalName */
+//!     text *principal;                /* krbCanonicalName, krbPrincipalName or sAMAccountName@REALM */
 //!     identity id;
 //! };
 //!
@@ -175,14 +177,33 @@
 //!     text domain;                    /* the DNS name */
 //!     naming naming;
 //! };
+//!
+//! struct store_version {
+//!     unsigned int layout;
+//!     unsigned int unicode[3];        /* the standard library's major, minor and update */
+//! };
+//!
+//! struct certmap_rule {
+//!     text name;                      /* cn */
+//!     unsigned int priority;          /* ipaCertMapPriority, 4294967295 where it is absent */
+//!     text *matching;                 /* ipaCertMapMatchRule */
+//!     text *mapping;                  /* ipaCertMapMapRule */
+//!     text domains<>;                 /* associatedDomain */
+//! };
+//!
+//! struct certmap_rules {
+//!     bool unreadable;                /* a rule's name or priority did not read */
+//!     certmap_rule rules<>;
+//! };
 //! ```
 //!
 //! A record is read strictly, with zero padding and no NUL in a text. A build passes over an entry with a NUL
 //! in a text, in its DN or in an attribute's name and says so in its [`Report`], so every record written can
-//! be read. A cache holds the records of
-//! the one version that `meta` gives, and a cache of another version is not read. Each read checks the
-//! version in the snapshot that it reads, so a [`Cache`] that a build of another version rewrote after it was
-//! opened refuses the read as [`Error::Stale`] and must be opened again.
+//! be read. A cache holds the records of the one version that `meta` gives, and a cache of another version is
+//! not read, whether its layout or the Unicode that folded its names differs. A build over a store of another
+//! version begins from an empty store. Each read checks the version in the snapshot that it reads, so a
+//! [`Cache`] that a build of another version rewrote after it was opened refuses the read as
+//! [`Error::Stale`] and must be opened again.
 //!
 //! # The mirror
 //!
@@ -322,6 +343,7 @@
 
 mod build;
 mod certificate;
+mod certmap;
 pub mod config;
 mod confirm;
 mod error;
@@ -337,5 +359,5 @@ pub use confirm::{Confirm, Confirmed};
 pub use error::{Error, Result};
 pub use model::{Group, Identity, User, Uuid};
 pub use read::Pass;
-pub use store::{Cache, Case, Page};
+pub use store::{Cache, Case, NameMatch, Page};
 pub use truenas_rds_common::sid::Sid;

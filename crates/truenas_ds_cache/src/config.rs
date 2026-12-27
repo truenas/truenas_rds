@@ -85,7 +85,8 @@ pub struct Domain {
     /// `enumerate = no`.
     pub enumerate: bool,
     /// Whether a build reads the users' certificates and the CAs that the directory trusts for logon, so that
-    /// a client certificate maps to its user. Off unless set.
+    /// a client certificate maps to its user, and in FreeIPA the certificate mapping rules and what they
+    /// compare. Off unless set.
     pub certificates: bool,
     /// The key table and principal to bind with, which a generic LDAP domain takes only with `bind = gssapi`.
     /// Without them a bind uses the credential cache the process already has.

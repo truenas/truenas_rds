@@ -58,11 +58,20 @@ fn available(made: io::Result<Loop>) -> Option<Loop> {
 /// Start a call with `start`, which hands the call an [`Answer`], and turn `lp` until the answer comes. The
 /// answer must not come before the call returns, and it must come within two minutes.
 pub fn wait<T: 'static>(lp: &mut Loop, start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
+    wait_within(lp, LIMIT, start)
+}
+
+/// [`wait`] for an answer that must come within `limit`.
+pub fn wait_within<T: 'static>(
+    lp: &mut Loop,
+    limit: Duration,
+    start: impl FnOnce(&mut Loop, Answer<T>),
+) -> T {
     let slot: Rc<RefCell<Option<T>>> = Rc::default();
     let put = Rc::clone(&slot);
     start(lp, Box::new(move |_, value| *put.borrow_mut() = Some(value)));
     assert!(slot.borrow().is_none(), "a callback ran before its call returned");
-    turn_until(lp, LIMIT, || slot.borrow().is_some());
+    turn_until(lp, limit, || slot.borrow().is_some());
     slot.take().expect("the answer")
 }
 

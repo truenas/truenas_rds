@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use truenas_testkit::live::{client_certificate, is_run, random_hex, run_tag};
+use truenas_testkit::live::{client_certificate, is_run, random_hex, run_tag, verify_count};
 use truenas_testkit::under_memcheck;
 
 use std::cell::RefCell;
@@ -131,7 +131,7 @@ fn build_for_verify(path: &Path) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
     let settings = Settings::parse(&fs::read_to_string(path).unwrap()).unwrap();
     let secrets = Rc::new(Secrets::default());
-    let outcome = match sync(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)) {
+    let outcome = match built(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)) {
         Ok(_) => "ok".to_owned(),
         Err(err) => err.to_string(),
     };
@@ -247,6 +247,12 @@ fn sync<T: 'static>(start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
     let lp = LOOP.with(Rc::clone);
     let mut lp = lp.borrow_mut();
     truenas_testkit::event_loop::wait(&mut lp, start)
+}
+
+fn built<T: 'static>(start: impl FnOnce(&mut Loop, Answer<T>)) -> T {
+    let lp = LOOP.with(Rc::clone);
+    let mut lp = lp.borrow_mut();
+    truenas_testkit::event_loop::wait_within(&mut lp, truenas_testkit::live::build_limit(), start)
 }
 
 #[derive(Clone, Copy)]
@@ -382,6 +388,7 @@ fn child() {
         sweep(&admin, older);
         sweep_views(&admin, older);
         sweep_records(&admin, older);
+        sweep_rules(&admin, older);
     });
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         run(&config, &dir, &tag, &admin);
@@ -392,6 +399,7 @@ fn child() {
             sweep(&admin, |run, _| run == tag);
             sweep_views(&admin, |run, _| run == tag);
             sweep_records(&admin, |run, _| run == tag);
+            sweep_rules(&admin, |run, _| run == tag);
         });
     }));
     if let Err(panic) = outcome.and(swept) {
@@ -449,6 +457,7 @@ fn run(config: &Config, dir: &Path, tag: &str, admin: &IpaOn) {
     truenas_testkit::check!("services", || services(config, dir, &fqdn, tag, &host, admin));
     truenas_testkit::check!("tickets", || tickets(config, &users, &host_cc, admin));
     truenas_testkit::check!("id_view", || id_view(config, dir, tag, &fqdn, &users));
+    truenas_testkit::check!("certmap_rules", || certmap_rules(config, tag, admin));
     truenas_testkit::check!("sssd", || sssd(config, dir, &fqdn, &keytab, &users, &host, admin));
     truenas_testkit::check!("pac", || pac_names_the_user(
         config, &fqdn, &keytab, &users, admin
@@ -789,6 +798,158 @@ fn connect(config: &Config) -> Result<IpaOn, Error> {
     let ldap = Conn::open(&format!("ldap://{}", config.server), None)?;
     ldap.bind_gssapi()?;
     Ok(IpaOn(Ipa::new(ldap.0, &config.realm, &config.base)?))
+}
+
+fn sweep_rules(admin: &IpaOn, take: impl Fn(&str, Option<&str>) -> bool) {
+    let within = format!("cn=certmaprules,cn=certmap,{}", admin.base());
+    let filter = format!("(cn={PREFIX}*)");
+    let query = Query {
+        attributes: &["cn", "createTimestamp"],
+        ..Query::new(&within, Scope::OneLevel, &filter)
+    };
+    let found = admin.ldap().search(&query).unwrap();
+    for entry in found.entries {
+        let run = entry
+            .first("cn")
+            .and_then(|cn| cn.rsplit_once("-cm"))
+            .map(|(run, _)| run)
+            .filter(|run| is_run(run, PREFIX));
+        if let Some(run) = run
+            && take(run, entry.first("createTimestamp"))
+        {
+            admin.ldap().delete(&entry.dn).unwrap();
+        }
+    }
+}
+
+/// sss-certmap(5), RULE COMPONENTS: the rules of a run, each over certificates of an issuer of the run's own.
+fn certmap_rules(config: &Config, tag: &str, admin: &IpaOn) {
+    let rules = [
+        (
+            "cm1",
+            Some("10"),
+            format!("<ISSUER>^CN={tag} CA1$"),
+            Some("(ipacertmapdata=X509:<I>{issuer_dn!nss_x500}<S>{subject_dn!nss_x500})".to_owned()),
+            None,
+            true,
+        ),
+        (
+            "cm2",
+            Some("20"),
+            format!("<ISSUER>^CN={tag} CA2$"),
+            Some("(mail={subject_rfc822_name})".to_owned()),
+            None,
+            true,
+        ),
+        (
+            "cm3",
+            Some("5"),
+            format!("<ISSUER>^CN={tag} CA1$<SUBJECT>^CN={tag}-locked$"),
+            Some(format!("(uid={tag}-nobody)")),
+            None,
+            true,
+        ),
+        (
+            "cm4",
+            Some("1"),
+            format!("<ISSUER>^CN={tag} CA3$"),
+            Some(format!("(uid={tag}-alice)")),
+            Some("other.example"),
+            true,
+        ),
+        (
+            "cm5",
+            Some("30"),
+            format!("<ISSUER>^CN={tag} CA0$"),
+            None,
+            None,
+            true,
+        ),
+        (
+            "cm6",
+            None,
+            format!("<ISSUER>^CN={tag} CA4$"),
+            Some("LDAPU1:(uid={subject_dn_component.uid})".to_owned()),
+            None,
+            true,
+        ),
+        (
+            "cm7",
+            Some("0"),
+            format!("<ISSUER>^CN={tag} CA1$"),
+            Some(format!("(uid={tag}-expired)")),
+            None,
+            false,
+        ),
+    ];
+    for (name, priority, matching, mapping, domain, enabled) in rules {
+        let mut attributes = vec![
+            Attribute {
+                name: "objectClass".into(),
+                values: vec![b"top".to_vec(), b"ipaCertMapRule".to_vec()],
+            },
+            value("cn", &format!("{tag}-{name}")),
+            value("ipaCertMapMatchRule", &matching),
+            value("ipaEnabledFlag", if enabled { "TRUE" } else { "FALSE" }),
+        ];
+        attributes.extend(priority.map(|priority| value("ipaCertMapPriority", priority)));
+        attributes.extend(mapping.map(|mapping| value("ipaCertMapMapRule", &mapping)));
+        attributes.extend(domain.map(|domain| value("associatedDomain", domain)));
+        let dn = format!("cn={tag}-{name},cn=certmaprules,cn=certmap,{}", config.base);
+        admin.ldap().add(&dn, &attributes).unwrap();
+    }
+}
+
+fn mapped_certificate(issuer: &[(&str, &str)], subject: &[(&str, &str)], email: Option<&str>) -> Vec<u8> {
+    use openssl::asn1::{Asn1Integer, Asn1Time};
+    use openssl::bn::{BigNum, MsbOption};
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::PKey;
+    use openssl::x509::extension::{ExtendedKeyUsage, KeyUsage, SubjectAlternativeName};
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    let name = |entries: &[(&str, &str)]| {
+        let mut name = X509NameBuilder::new().unwrap();
+        for (field, text) in entries {
+            name.append_entry_by_text(field, text).unwrap();
+        }
+        name.build()
+    };
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    let mut serial = BigNum::new().unwrap();
+    serial.rand(64, MsbOption::ONE, false).unwrap();
+    builder
+        .set_serial_number(&Asn1Integer::from_bn(&serial).unwrap())
+        .unwrap();
+    builder.set_issuer_name(&name(issuer)).unwrap();
+    builder.set_subject_name(&name(subject)).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    builder
+        .append_extension(KeyUsage::new().digital_signature().build().unwrap())
+        .unwrap();
+    builder
+        .append_extension(ExtendedKeyUsage::new().client_auth().build().unwrap())
+        .unwrap();
+    if let Some(email) = email {
+        let names = SubjectAlternativeName::new()
+            .email(email)
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(names).unwrap();
+    }
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    builder.build().to_der().unwrap()
 }
 
 fn sweep(admin: &IpaOn, take: impl Fn(&str, Option<&str>) -> bool) {
@@ -1621,7 +1782,7 @@ fn cache_agrees(
     };
     let before = holder();
     let secrets = Rc::new(Secrets::default());
-    sync(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)).unwrap();
+    built(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)).unwrap();
     assert_eq!(holder(), before);
     let cache = Cache::open(&settings.cache.path).unwrap();
     let all = Page {
@@ -1630,6 +1791,8 @@ fn cache_agrees(
     };
     let cached_users = cache.users(&all).unwrap();
     let cached_groups = cache.groups(&all).unwrap();
+    let compared_users = truenas_testkit::live::compared(&cached_users, |user| user.name.as_str());
+    let compared_groups = truenas_testkit::live::compared(&cached_groups, |group| group.name.as_str());
     let viewed = cached_users
         .iter()
         .find(|user| user.name == users.stale)
@@ -1696,7 +1859,7 @@ fn cache_agrees(
     let alice = cache.user_by_name(&upper, Case::Insensitive).unwrap();
     assert_eq!(alice.map(|user| user.name), Some(users.alice.clone()));
 
-    for user in &cached_users {
+    for user in &compared_users {
         let entry = nss.getpwnam(&user.name).unwrap();
         let entry = entry.unwrap_or_else(|| panic!("sssd does not know {}", user.name));
         assert_eq!(
@@ -1719,7 +1882,7 @@ fn cache_agrees(
             "{user:?}"
         );
     }
-    for group in &cached_groups {
+    for group in &compared_groups {
         let entry = nss.getgrnam(&group.name).unwrap();
         let entry = entry.unwrap_or_else(|| panic!("sssd does not know {}", group.name));
         let mut members = entry.members.clone();
@@ -1738,11 +1901,11 @@ fn cache_agrees(
             Err(DsError::Status(Status::Errno(EINVAL))) => None,
             Err(err) => panic!("{err}"),
         };
-    for user in &cached_users {
+    for user in &compared_users {
         let ours = user.identity.sid().map(ToString::to_string);
         assert_eq!(ours, sssd_sid(nss.sid_by_user_name(&user.name)), "{}", user.name);
     }
-    for group in &cached_groups {
+    for group in &compared_groups {
         let ours = group.identity.sid().map(ToString::to_string);
         assert_eq!(
             ours,
@@ -1767,7 +1930,7 @@ fn cache_agrees(
         let tag = users.alice.trim_end_matches("-alice");
         let viewed_group = format!("cn={tag}-viewed,cn=groups,cn=accounts,{}", config.base);
         let viewed_gid = first(&viewed_group, "gidNumber");
-        for user in &cached_users {
+        for user in &compared_users {
             let name = Some(user.name.as_str());
             let by_uid = cache.user_by_uid(user.uid).unwrap();
             assert_eq!(
@@ -1801,7 +1964,7 @@ fn cache_agrees(
                 assert_eq!(mapped.map(|mapped| mapped.id), Some(held), "{}", user.name);
             }
         }
-        for group in &cached_groups {
+        for group in &compared_groups {
             let name = Some(group.name.as_str());
             let by_gid = cache.group_by_gid(group.gid).unwrap();
             assert_eq!(
@@ -1840,7 +2003,7 @@ fn cache_agrees(
         let other = tempfile::tempdir().unwrap();
         let checked = text
             .replace(&path, &other.path().join("cache").display().to_string())
-            .replace("verify = 0\n", "verify = 100000\n");
+            .replace("verify = 0\n", &format!("verify = {}\n", verify_count()));
         assert_eq!(verified(&checked, pipes), "ok");
     });
     truenas_testkit::check!("sssd::verify_needs_the_daemon", || {
@@ -1849,7 +2012,7 @@ fn cache_agrees(
         fs::create_dir(&empty).unwrap();
         let checked = text
             .replace(&path, &other.path().join("cache").display().to_string())
-            .replace("verify = 0\n", "verify = 100000\n");
+            .replace("verify = 0\n", &format!("verify = {}\n", verify_count()));
         let outcome = verified(&checked, &empty);
         assert!(
             outcome.contains("the cache and the daemon differ in"),
@@ -1858,24 +2021,69 @@ fn cache_agrees(
     });
 
     refresh_agrees(&text, users, admin, config);
-    certificate_maps(&text, users, admin, config);
+    certificate_maps(&text, users, admin, config, nss);
 }
 
-fn certificate_maps(text: &str, users: &Users, admin: &Conn, config: &Config) {
+/// sss-certmap(5): the run's rules map certificates as sssd maps them, by their priority and domains, and in
+/// place of the default rule.
+fn certificate_maps(
+    text: &str,
+    users: &Users,
+    admin: &Conn,
+    config: &Config,
+    nss: &mut truenas_ds_client::sss::Client,
+) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
-    use truenas_ds_cache::{Cache, Mapping};
+    use truenas_ds_cache::{Cache, Case, Confirm, Confirmed, Mapping};
+    use truenas_ds_client::{Error as DsError, Status};
 
-    let published = client_certificate(&users.alice);
+    const ENOENT: u32 = 2;
+
+    let tag = users.alice.trim_end_matches("-alice");
+    let issued = |ca: &str, subject: &[(&str, &str)], email: Option<&str>| {
+        mapped_certificate(&[("CN", &format!("{tag} {ca}"))], subject, email)
+    };
+    let alice_cn = [("CN", users.alice.as_str())];
+    let published = issued("CA0", &alice_cn, None);
+    let by_data = issued("CA1", &alice_cn, None);
+    let stale_mail = format!("{}@{}", users.stale, config.domain);
+    let by_mail = issued("CA2", &[("CN", "mail")], Some(&stale_mail));
+    let outranked = issued("CA1", &[("CN", users.locked.as_str())], None);
+    let elsewhere = issued("CA3", &alice_cn, None);
+    let twin = format!("{tag}-twin");
+    let shared = issued("CA1", &[("CN", twin.as_str())], None);
+    let by_uid = issued("CA4", &[("UID", users.stale.as_str()), ("CN", "uid")], None);
+    let unmatched = mapped_certificate(&[("CN", "unrelated")], &alice_cn, None);
     let other = client_certificate("nobody");
-    admin
-        .modify(
-            &user_dn(config, &users.alice),
-            &[Modification::Add(Attribute {
-                name: "userCertificate;binary".into(),
-                values: vec![published.clone()],
-            })],
-        )
-        .unwrap();
+    let data = |subject: &str| format!("X509:<I>CN={tag} CA1<S>CN={subject}");
+    let modify = |name: &str, changes: Vec<Modification>| {
+        admin.modify(&user_dn(config, name), &changes).unwrap();
+    };
+    let certmap_data = |name: &str, subject: &str| {
+        modify(
+            name,
+            vec![
+                Modification::Add(value("objectClass", "ipaCertMapObject")),
+                Modification::Add(value("ipaCertMapData", &data(subject))),
+            ],
+        );
+    };
+    certmap_data(&users.alice, &users.alice);
+    certmap_data(&users.locked, &users.locked);
+    certmap_data(&users.disabled, &twin);
+    certmap_data(&users.expired, &twin);
+    modify(
+        &users.stale,
+        vec![Modification::Replace(value("mail", &stale_mail))],
+    );
+    let certificate = |der: &[u8]| {
+        vec![Modification::Add(Attribute {
+            name: "userCertificate;binary".into(),
+            values: vec![der.to_vec()],
+        })]
+    };
+    modify(&users.alice, certificate(&published));
+    modify(&users.stale, certificate(&unmatched));
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings::parse(&format!(
         "{}certificates = yes\n",
@@ -1890,14 +2098,52 @@ fn certificate_maps(text: &str, users: &Users, admin: &Conn, config: &Config) {
     ))
     .unwrap();
     let secrets = Rc::new(Secrets::default());
-    sync(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)).unwrap();
+    built(|lp, done| truenas_ds_cache::build(lp, &settings, secrets, done)).unwrap();
     let cache = Cache::open(&settings.cache.path).unwrap();
-    let mapped = cache.user_by_certificate(&published).unwrap().unwrap();
-    assert_eq!(
-        (mapped.user.name.as_str(), mapped.by),
-        (users.alice.as_str(), Mapping::Published)
-    );
-    assert_eq!(cache.user_by_certificate(&other).unwrap(), None);
+    let suffix = format!("@{}", config.domain);
+    let mut sssd = |der: &[u8]| -> Vec<String> {
+        match nss.names_by_certificate(der) {
+            Ok(names) => names
+                .into_iter()
+                .map(|(name, _)| name.strip_suffix(&suffix).map_or(name.clone(), str::to_owned))
+                .collect(),
+            Err(DsError::Status(Status::Errno(ENOENT))) => Vec::new(),
+            Err(err) => panic!("{err}"),
+        }
+    };
+    for (what, der, expected) in [
+        ("published", &published, Some(&users.alice)),
+        ("ipaCertMapData", &by_data, Some(&users.alice)),
+        ("mail", &by_mail, Some(&users.stale)),
+        ("priority", &outranked, None),
+        ("domains", &elsewhere, None),
+        ("two users", &shared, None),
+        ("LDAPU1", &by_uid, Some(&users.stale)),
+        ("no rule", &unmatched, None),
+        ("no rule", &other, None),
+    ] {
+        let ours = cache.user_by_certificate(der).unwrap().map(|mapped| {
+            assert_eq!(mapped.by, Mapping::Rule, "{what}");
+            mapped.user.name
+        });
+        assert_eq!(ours.as_ref(), expected, "{what}: the cache");
+        let theirs = sssd(der);
+        match expected {
+            Some(name) => assert_eq!(theirs, std::slice::from_ref(name), "{what}: sssd"),
+            None if what == "two users" => assert_eq!(theirs.len(), 2, "{what}: sssd gives {theirs:?}"),
+            None => assert_eq!(theirs, Vec::<String>::new(), "{what}: sssd"),
+        }
+    }
+
+    let mut confirm = Confirm::new(&settings);
+    for (name, expected) in [
+        (&users.alice, Confirmed::Usable),
+        (&users.disabled, Confirmed::Refused),
+        (&users.expired, Confirmed::Refused),
+    ] {
+        let user = cache.user_by_name(name, Case::Sensitive).unwrap().unwrap();
+        assert_eq!(confirm.check(&user).unwrap(), expected, "{name}");
+    }
     let cas = cache.trusted_cas(&config.domain).unwrap().unwrap();
     assert!(!cas.is_empty(), "the host read no CA of the certificate store");
 }
@@ -1944,7 +2190,7 @@ fn refresh_agrees(text: &str, users: &Users, admin: &Conn, config: &Config) {
     let settings = Settings::parse(text).unwrap();
     let refresh = |settings: &Settings| {
         let secrets = Rc::new(Secrets::default());
-        sync(|lp, done| truenas_ds_cache::refresh(lp, settings, secrets, done)).unwrap()
+        built(|lp, done| truenas_ds_cache::refresh(lp, settings, secrets, done)).unwrap()
     };
     let again = refresh(&settings);
     let held = &again.domains[0];
@@ -1991,7 +2237,7 @@ fn refresh_agrees(text: &str, users: &Users, admin: &Conn, config: &Config) {
     ))
     .unwrap();
     let secrets = Rc::new(Secrets::default());
-    sync(|lp, done| truenas_ds_cache::build(lp, &fresh, secrets, done)).unwrap();
+    built(|lp, done| truenas_ds_cache::build(lp, &fresh, secrets, done)).unwrap();
     let rebuilt = Cache::open(&fresh.cache.path).unwrap();
     let all = Page {
         limit: usize::MAX,

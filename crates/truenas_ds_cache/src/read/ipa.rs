@@ -14,9 +14,11 @@ use truenas_rds_common::sid::Sid;
 use truenas_xdr::Strictness;
 
 use super::{
-    Callback, Fetched, PAGE, Served, Slot, Store, aliases, certificate_keys, dn_key, each_batch, entry_name,
-    follow_renames, into_mirror, later, mappings, mirrored, number, of, present, staged, stream, text, texts,
+    Callback, Fetched, PAGE, Served, Slot, Store, aliases, attribute_keys, certificate_keys, dn_key,
+    each_batch, entry_name, follow_renames, into_mirror, later, mappings, mirrored, number, of, present,
+    staged, stream, text, texts,
 };
+use crate::certmap::{self, Rules};
 use crate::config::{Domain, Kind};
 use crate::error::{Error, Result};
 use crate::mirror::{Class, Mirror, Mirrored, Override};
@@ -55,14 +57,37 @@ pub(super) fn read(
                 return done(lp, Err(error));
             }
             if !domain.certificates {
-                return read_users(lp, domain, ldap, slot, since, position, Vec::new(), done);
+                let read = Read {
+                    since,
+                    position,
+                    cas: Vec::new(),
+                    context: Vec::new(),
+                };
+                return read_users(lp, domain, ldap, slot, read, done);
             }
+            let rules_base = base.clone();
             trusted_cas(
                 lp,
                 ldap,
                 &base,
                 Box::new(move |lp, cas| match cas {
-                    Ok(cas) => read_users(lp, domain, ldap, slot, since, position, cas, done),
+                    Ok(cas) => certmap_rules(
+                        lp,
+                        ldap,
+                        &rules_base,
+                        Box::new(move |lp, context| match context {
+                            Ok(context) => {
+                                let read = Read {
+                                    since,
+                                    position,
+                                    cas,
+                                    context,
+                                };
+                                read_users(lp, domain, ldap, slot, read, done)
+                            }
+                            Err(error) => done(lp, Err(error)),
+                        }),
+                    ),
                     Err(error) => done(lp, Err(error)),
                 }),
             );
@@ -240,6 +265,50 @@ fn trusted_cas(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<Vec<u8>
     });
 }
 
+fn certmap_rules(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<u8>>) {
+    let within = format!("cn=certmap,{base}");
+    let query = Query {
+        attributes: &[
+            "cn",
+            "ipaCertMapMatchRule",
+            "ipaCertMapMapRule",
+            "ipaCertMapPriority",
+            "associatedDomain",
+        ],
+        ..Query::new(
+            &within,
+            Scope::Subtree,
+            "(&(objectClass=ipaCertMapRule)(ipaEnabledFlag=TRUE))",
+        )
+    };
+    ldap.search(lp, &query, move |lp, found| {
+        let rules = match found {
+            Ok(found) => {
+                let held: Option<Vec<_>> = found
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        certmap::stored(
+                            text(entry, "cn"),
+                            text(entry, "ipaCertMapPriority").as_deref(),
+                            text(entry, "ipaCertMapMatchRule"),
+                            text(entry, "ipaCertMapMapRule"),
+                            texts(entry, "associatedDomain"),
+                        )
+                    })
+                    .collect();
+                held.map_or(Rules::Unreadable, Rules::Read)
+            }
+            Err(error) if error.code() == Some(ResultCode::NO_SUCH_OBJECT) => Rules::Read(Vec::new()),
+            Err(error) => return done(lp, Err(Error::Ldap(error))),
+        };
+        match rules {
+            Rules::Read(held) if held.is_empty() => done(lp, Ok(Vec::new())),
+            rules => done(lp, certmap::encode(&rules)),
+        }
+    });
+}
+
 fn trusted_for_clients(entry: &Entry) -> bool {
     const USES: [&str; 2] = ["1.3.6.1.5.5.7.3.2", "2.5.29.37.0"];
     let trusted = text(entry, "ipaKeyTrust").is_some_and(|trust| trust.eq_ignore_ascii_case("trusted"));
@@ -256,17 +325,27 @@ fn ca_certificates(entry: &Entry) -> Vec<Vec<u8>> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Read {
+    since: Option<u64>,
+    position: Vec<u8>,
+    cas: Vec<Vec<u8>>,
+    context: Vec<u8>,
+}
+
 fn read_users(
     lp: &mut Loop,
     domain: Rc<Domain>,
     ldap: Ldap,
     slot: Slot,
-    since: Option<u64>,
-    position: Vec<u8>,
-    cas: Vec<Vec<u8>>,
+    read: Read,
     done: Callback<Fetched>,
 ) {
+    let Read {
+        since,
+        position,
+        cas,
+        context,
+    } = read;
     let Kind::Ipa(ipa) = &domain.kind else {
         unreachable!("the domain was IPA when its read began");
     };
@@ -288,7 +367,7 @@ fn read_users(
         "krbPrincipalName",
     ];
     if domain.certificates {
-        attributes.push("userCertificate;binary");
+        attributes.extend(["userCertificate;binary", "ipaCertMapData", "mail"]);
     }
     let accounts = Query {
         attributes: &attributes,
@@ -318,6 +397,7 @@ fn read_users(
                 since,
                 position,
                 cas,
+                context,
             };
             read_groups(lp, groups, ldap, &groups_slot, done);
         }),
@@ -331,6 +411,7 @@ struct Groups {
     since: Option<u64>,
     position: Vec<u8>,
     cas: Vec<Vec<u8>>,
+    context: Vec<u8>,
 }
 
 const GROUPS: &str = "(|(objectClass=ipaUserGroup)(objectClass=posixGroup))";
@@ -343,6 +424,7 @@ fn read_groups(lp: &mut Loop, groups: Groups, ldap: Ldap, groups_slot: &Slot, do
         since,
         position,
         cas,
+        context,
     } = groups;
     let filter = changed(GROUPS, since);
     let query = Query {
@@ -368,7 +450,7 @@ fn read_groups(lp: &mut Loop, groups: Groups, ldap: Ldap, groups_slot: &Slot, do
             done(
                 lp,
                 read.map(|()| Fetched {
-                    context: Vec::new(),
+                    context,
                     cas,
                     mark: position,
                 }),
@@ -501,12 +583,22 @@ fn unique_id(entry: &Entry) -> Option<Vec<u8>> {
     text(entry, "ipaUniqueID").map(String::into_bytes)
 }
 
-pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain) -> Result<()> {
+pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain, context: &[u8]) -> Result<()> {
+    let referenced = match context {
+        [] => Default::default(),
+        context => match certmap::decode(context)? {
+            Rules::Read(stored) => certmap::referenced(&certmap::parse(&stored)),
+            Rules::Unreadable => Default::default(),
+        },
+    };
     each_batch(mirror, &domain.name, Class::Account, |accounts| {
         let keys = if domain.certificates {
-            certificate_keys(&accounts, "userCertificate", None, |entry| {
-                Some(dn_key(&entry.dn))
-            })
+            certificate_keys(
+                &accounts,
+                "userCertificate",
+                |entry| attribute_keys(entry, &referenced),
+                |entry| Some(dn_key(&entry.dn)),
+            )
         } else {
             Default::default()
         };

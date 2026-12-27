@@ -11,9 +11,10 @@ use truenas_nss::Source;
 
 use crate::config::{Config, Domain, Kind, Secrets};
 use crate::error::{Error, Result};
+use crate::map::lowered_from;
 use crate::model::User;
 use crate::read::{self, Intervals, Lookups, Pass, Slot};
-use crate::store::{Naming, NamingKind, Staging};
+use crate::store::{Naming, NamingKind, Staging, Trusted};
 
 /// What a build or a refresh kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,7 +68,10 @@ pub struct PassedOver {
 /// until every domain has been read and checked.
 ///
 /// In an Active Directory domain the check compares a user's name, uid, home and shell, since winbindd
-/// answers the GECOS and the primary gid of a user who has logged on from the logon that it cached.
+/// answers the GECOS and the primary gid of a user who has logged on from the logon that it cached. winbindd
+/// keeps some capitals beyond ASCII that the cache lowers, so its name or home matches the cache's where the
+/// cache's holds the small letters of such capitals. The check asks winbindd about a user by the account name
+/// of its principal, since a DC may hold the folded name apart from the account's.
 ///
 /// The domains are read one after another. Once every domain is read, a domain that the mirror holds and that
 /// the build did not read is cleared from it, and each domain read is derived from the mirror, a batch at a
@@ -434,10 +438,10 @@ impl Building {
                 (built.domain.clone(), count(built.users), count(built.groups), of)
             })
             .collect();
-        let reading: Vec<String> = kept
+        let reading: Vec<(String, bool)> = kept
             .iter()
             .filter(|domain| domain.certificates)
-            .map(|domain| domain.name.clone())
+            .map(|domain| (domain.name.clone(), matches!(domain.kind, Kind::Ipa(_))))
             .collect();
         lp.offload(
             move || {
@@ -451,12 +455,18 @@ impl Building {
                     state.passed_over.extend(shared);
                     states.push((name, state));
                 }
-                let cas: Vec<(String, Vec<Vec<u8>>)> = states
+                let trusted: Vec<Trusted> = states
                     .iter()
-                    .filter(|(name, _)| reading.contains(name))
-                    .map(|(name, state)| (name.clone(), state.cas.clone()))
+                    .filter_map(|(name, state)| {
+                        let (_, ipa) = reading.iter().find(|(reading, _)| reading == name)?;
+                        Some(Trusted {
+                            domain: name.clone(),
+                            cas: state.cas.clone(),
+                            rules: if *ipa { state.context.clone() } else { Vec::new() },
+                        })
+                    })
                     .collect();
-                staging.commit(&domains, &cas, &states)?;
+                staging.commit(&domains, &trusted, &states)?;
                 Ok(states
                     .into_iter()
                     .map(|(_, state)| state.passed_over)
@@ -531,7 +541,7 @@ fn verify(domain: &Domain, sample: &[User]) -> Result<()> {
             difference,
         };
         let answer = source
-            .getpwnam(&user.name)
+            .getpwnam(&asked(domain, user))
             .map_err(|err| differ(format!("an answer: the daemon failed with {err}")))?
             .ok_or_else(|| differ("presence: known vs unknown".to_owned()))?;
         let theirs = Answer {
@@ -559,29 +569,44 @@ struct Answer {
     shell: String,
 }
 
+fn asked(domain: &Domain, user: &User) -> String {
+    let account = user
+        .principal
+        .as_deref()
+        .and_then(|principal| principal.rsplit_once('@'));
+    match (&domain.kind, account) {
+        (Kind::Ad(ad), Some((account, _))) => format!("{}\\{account}", ad.netbios_name),
+        _ => user.name.clone(),
+    }
+}
+
 fn difference(domain: &Domain, ours: &User, theirs: &Answer) -> Option<String> {
-    let from_logon = matches!(domain.kind, Kind::Ad(_));
+    let ad = matches!(domain.kind, Kind::Ad(_));
     [
-        ("name", ours.name.clone(), theirs.name.clone(), true),
-        ("uid", ours.uid.to_string(), theirs.uid.to_string(), true),
-        ("gid", ours.gid.to_string(), theirs.gid.to_string(), !from_logon),
-        ("gecos", ours.gecos.clone(), theirs.gecos.clone(), !from_logon),
-        ("home", ours.home.clone(), theirs.home.clone(), true),
-        ("shell", ours.shell.clone(), theirs.shell.clone(), true),
+        ("name", ours.name.clone(), theirs.name.clone(), true, ad),
+        ("uid", ours.uid.to_string(), theirs.uid.to_string(), true, false),
+        ("gid", ours.gid.to_string(), theirs.gid.to_string(), !ad, false),
+        ("gecos", ours.gecos.clone(), theirs.gecos.clone(), !ad, false),
+        ("home", ours.home.clone(), theirs.home.clone(), true, ad),
+        ("shell", ours.shell.clone(), theirs.shell.clone(), true, false),
     ]
     .into_iter()
-    .find(|(_, ours, theirs, compared)| *compared && ours != theirs)
-    .map(|(field, ours, theirs, _)| format!("{field}: {ours:?} vs {theirs:?}"))
+    .find(|(_, ours, theirs, compared, lowered)| {
+        *compared && ours != theirs && !(*lowered && lowered_from(ours, theirs))
+    })
+    .map(|(field, ours, theirs, _, _)| format!("{field}: {ours:?} vs {theirs:?}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, difference};
+    use super::{Answer, asked, difference};
     use crate::config::Config;
     use crate::model::{Identity, User};
 
     /// The doc of `build`: in an Active Directory domain the check compares a user's name, uid, home and
-    /// shell, and in a domain of another kind every field.
+    /// shell, and in a domain of another kind every field. An Active Directory name or home matches where the
+    /// cache's holds the small letter of a capital beyond ASCII that winbindd's keeps, and winbindd is asked
+    /// about an Active Directory user by the account name of its principal.
     #[test]
     fn what_the_check_compares() {
         let config = Config::parse(
@@ -631,6 +656,54 @@ mod tests {
         assert_eq!(
             difference(ad, &ours, &moved).as_deref(),
             Some("home: \"/var/empty\" vs \"/home/alice\"")
+        );
+
+        let stefan = User {
+            name: "AD\\ștefan".to_owned(),
+            home: "/home/AD/ștefan".to_owned(),
+            principal: Some("Ștefan@AD.EXAMPLE".to_owned()),
+            ..ours.clone()
+        };
+        assert_eq!(
+            (asked(ad, &stefan), asked(ldap, &stefan), asked(ad, &ours)),
+            (
+                "AD\\Ștefan".to_owned(),
+                "AD\\ștefan".to_owned(),
+                "AD\\alice".to_owned()
+            )
+        );
+        let capital = Answer {
+            name: "AD\\Ștefan".to_owned(),
+            home: "/home/AD/Ștefan".to_owned(),
+            ..moved.clone()
+        };
+        assert_eq!(difference(ad, &stefan, &capital), None);
+        assert_eq!(
+            difference(ldap, &stefan, &capital).as_deref(),
+            Some("name: \"AD\\\\ștefan\" vs \"AD\\\\Ștefan\"")
+        );
+        let shouted = |ours: &User, name: &str| {
+            let theirs = Answer {
+                name: name.to_owned(),
+                ..capital.clone()
+            };
+            difference(ad, ours, &theirs)
+        };
+        let unlowered = User {
+            name: "AD\\Ștefan".to_owned(),
+            ..stefan.clone()
+        };
+        assert_eq!(
+            shouted(&unlowered, "AD\\ștefan").as_deref(),
+            Some("name: \"AD\\\\Ștefan\" vs \"AD\\\\ștefan\"")
+        );
+        assert_eq!(
+            shouted(&stefan, "AD\\Stefan").as_deref(),
+            Some("name: \"AD\\\\ștefan\" vs \"AD\\\\Stefan\"")
+        );
+        assert_eq!(
+            shouted(&ours, "AD\\ALICE").as_deref(),
+            Some("name: \"AD\\\\alice\" vs \"AD\\\\ALICE\"")
         );
     }
 }

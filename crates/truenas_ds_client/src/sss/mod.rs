@@ -32,4 +32,4 @@ mod wire;
 pub use client::{Client, DEFAULT_DIR, Entries};
 pub use pam::Pam;
 pub use types::{Account, PamStatus};
-pub use wire::{HEADER_LEN, MAX_REQUEST, Reply, Request};
+pub use wire::{HEADER_LEN, MAX_CERTIFICATE_REQUEST, MAX_REQUEST, Reply, Request};

@@ -18,6 +18,9 @@ Cryptography comes from OpenSSL, libkrb5 or libgssapi, and nothing in the worksp
 its own. That covers hashes, MACs, ciphers, key derivation, signatures and the random bytes that a key or a
 password is made from.
 
+A format that the workspace defines for itself stays at version 1 until its first release. Changes to its
+layout before then do not change its version.
+
 Edition 2024 and `rust-version = "1.100.1"` are set once in
 `[workspace.package]`; members inherit both. Lints come from
 `[workspace.lints.rust]`, with `lints.workspace = true` in each member.
@@ -40,12 +43,6 @@ The other members are MIT and inherit `license.workspace = true`.
 [`LICENSE`](LICENSE) holds the text. An MIT crate does not depend on a GPL
 crate.
 
-The case pairs in `crates/truenas_ds_cache/src/map/pairs.rs` are data of the
-Unicode Character Database, version 2.1.5. That file carries Unicode's
-copyright line and `Unicode-3.0`, whose text is in
-[`LICENSE-UNICODE`](LICENSE-UNICODE). The crate's manifest names
-`GPL-3.0-or-later AND Unicode-3.0`.
-
 Each source file, manifest, and workflow opens with a two-line SPDX header, so
 the license and its holder travel with the file rather than only with the
 repository:
@@ -58,7 +55,7 @@ repository:
 A file of a GPL crate names `GPL-3.0-or-later` instead. `#` replaces `//` in
 TOML and YAML. The copyright line matches `LICENSE` verbatim; keep the two in
 step. A new file gets the header when it is created. Prose files
-(`README.md`, `AGENTS.md`, `CLAUDE.md`), `LICENSE`, `COPYING` and `LICENSE-UNICODE` do not carry
+(`README.md`, `AGENTS.md`, `CLAUDE.md`), `LICENSE` and `COPYING` do not carry
 one.
 
 ## Documentation and comments
@@ -828,68 +825,103 @@ certificates, `userCertificate` or `userCertificate;binary`, and in Active Direc
 certificate store trusts for client authentication, which a host may read, and the CA of `cn=CAcert` only
 where the server has no certificate store. The generation keys each mapping to its user: a published
 certificate, and in Active Directory the issuer and serial number and the subject key identifier of KB5014754,
-written with the serial's bytes reversed and the issuer's RDNs in the order of its DER. An issuer's value is
-read quoted, with a quotation mark in it doubled, or with the escapes of RFC 4514 §2.4.
+written with the serial's bytes reversed and the issuer's RDNs in the order of its DER. It also keys the
+issuer and SID of [MS-PKCA] 3.1.5.2.1.3, whose SID must be the holder's own `objectSid`, as Microsoft's update
+that added it requires, so a value that names another account's SID is passed over. An issuer's value is read
+quoted, with a quotation mark in it doubled, or with the escapes of RFC 4514 §2.4.
 `Cache::user_by_certificate` parses a certificate with OpenSSL, refuses one that does not allow digital
 signatures and client authentication as sssd's default rule does, under which a certificate without the key
 usage extension allows every use of its key (RFC 5280 §4.2.1.3), and also maps by the SID that Active
-Directory's CAs write into a certificate. The issuer and serial number, the subject key identifier and the SID
-decide, which [MS-PKCA] 3.1.5.2.1.5 counts as strong, and a published certificate maps only where none of them
-gives a user, since any user may publish a certificate on its own entry. A certificate that
-`altSecurityIdentities` gives to two users maps to no one, and so does one published on two users that nothing
-else maps, one that carries two SIDs, in its SAN URIs and the SID extension that its CA writes, and one whose
-SID is another user's. The weak forms and SHA-1 of the public key are not used. An Active Directory user is
-mapped only from a certificate that a CA of the forest's NTAuth store issued itself, as the CA's name and key
-identifier and the certificate's signature show, since a CA beneath one of them is not trusted for logon. It
-does not otherwise check the chain, which the server checks against the `Cache::trusted_cas` of the domain of
-the user that it maps to. A member cannot read Active Directory's account state, so `Confirm` asks the
-domain's KDC by S4U2Self, as Windows' own TLS server maps a certificate. A FreeIPA read takes neither
-`nsAccountLock` nor `krbPrincipalExpiration`, so `Confirm` asks a FreeIPA domain's KDC the same way, which
-refuses a disabled user with `KDC_ERR_CLIENT_REVOKED`. It asks about the principal that the cache keeps for a
-FreeIPA user, so a user whom the host's ID view renames is confirmed, and about the account name at the
-domain's realm where the cache keeps none. It counts `KDC_ERR_CLIENT_REVOKED`, `KDC_ERR_POLICY`,
-`KDC_ERR_NAME_EXP` and `KDC_ERR_C_PRINCIPAL_UNKNOWN` as refusals, keeps each answer for `refresh` seconds, and
-fails closed on any other error.
+Directory's CAs write into a certificate. The issuer and serial number, the subject key identifier, the issuer
+and SID, and the SID decide, which [MS-PKCA] 3.1.5.2.1.5 counts as strong, and a published certificate maps
+only where none of them gives a user, since any user may publish a certificate on its own entry. A certificate
+that `altSecurityIdentities` gives to two users maps to no one, and so does one published on two users that
+nothing else maps, one that carries two SIDs, in its SAN URIs and the SID extension that its CA writes, and
+one whose SID is another user's. The weak forms are not used. Nor is SHA-1 of the public key, whose input
+[MS-PKCA] leaves open and whose hash is weak. An Active Directory user is mapped only from a certificate that
+a CA of the forest's NTAuth store issued itself, as the CA's name and key identifier and the certificate's
+signature show, since a CA beneath one of them is not trusted for logon. It does not otherwise check the
+chain, which the server checks against the `Cache::trusted_cas` of the domain of the user that it maps to. A
+member cannot read Active Directory's account state, so `Confirm` asks the domain's KDC by S4U2Self, as
+Windows' own TLS server maps a certificate. A FreeIPA read takes neither `nsAccountLock` nor
+`krbPrincipalExpiration`, so `Confirm` asks a FreeIPA domain's KDC the same way, which refuses a disabled user
+with `KDC_ERR_CLIENT_REVOKED`. It asks about the principal that the cache keeps for a user. A FreeIPA user's
+is its own, so a user whom the host's ID view renames is confirmed. An Active Directory user's is its
+`sAMAccountName` as the directory writes it, at its domain's realm, so a KDC that holds apart two names that
+fold alike finds the account. Where the cache keeps none, it asks about the account name at the domain's
+realm. It counts `KDC_ERR_CLIENT_REVOKED`, `KDC_ERR_POLICY`, `KDC_ERR_NAME_EXP` and
+`KDC_ERR_C_PRINCIPAL_UNKNOWN` as refusals, keeps each answer for `refresh` seconds, and fails closed on any
+other error.
+
+A FreeIPA domain that reads certificates also reads the enabled rules under `cn=certmap`, which go into its
+context, and its users' `ipaCertMapData` and `mail`
+([`certmap`](crates/truenas_ds_cache/src/certmap.rs)). Where the domain holds rules, they map a certificate
+as sss-certmap(5) defines them and as sssd's IPA provider applies them, in place of the published certificate.
+The rules go by priority, and the first whose matching rule matches decides, even where its filter finds no
+one. A rule that names domains applies only where it names this one, and a rule that sssd refuses is passed
+over. Where every rule is refused, the published certificate maps again. A certificate reads as the rules see
+it. A name is the string that the manual page calls RFC 4514's, as OpenSSL's RFC 2253 printing writes it, with
+the attribute names of NSS, and a SAN template takes the last name of its kind. A mapping rule expands into an
+LDAP filter, whose values are escaped as sssd escapes them. The filter is evaluated against indexes of the
+attributes that the domain's rules compare: `ipaCertMapData`, `krbPrincipalName`, `krbCanonicalName`, `uid`
+and `mail`, and the published certificate. Each comparison follows the attribute's matching rule over ASCII
+values. A certificate maps to no one in the domain where the cache cannot decide as sssd would. That covers:
+
+- a regular expression outside the dialect that the `regex` crate and glibc's POSIX matcher read alike;
+- a pattern whose meaning depends on the locale, over text beyond ASCII;
+- the iPAddress SAN, which sssd reads as raw bytes;
+- a filter of another attribute, or of substrings, presence or negation;
+- two rules of one priority that both match, between which sssd's choice is undefined.
+
+A certificate that sssd cannot read maps to no one too, such as one with an x400Address or ediPartyName SAN,
+two SIDs in its SID extension, or a serial number that is not positive. The key usage and extended key usage
+that `Cache::user_by_certificate` requires still apply.
 
 [`Cache`](crates/truenas_ds_cache/src/store.rs) answers by name, id, SID and UUID, and lists users or groups a
 page at a time: those after the last name of the page before, within a prefix. A SID of an Active Directory
 entry's history is a key of an index of its own, which a lookup by SID asks once the entries' own SIDs give no
-entry, as a DC resolves a SID of an account's history to the account ([MS-LSAT] 3.1.1.1.7). It asks only for
-a SID that no object that the build read holds as its own, served or not and user or group, and a build keeps
+entry, as a DC resolves a SID of an account's history to the account ([MS-LSAT] 3.1.1.1.7). It asks only for a
+SID that no object that the build read holds as its own, served or not and user or group, and a build keeps
 the SIDs of the objects that it does not serve in an index of their own. The entry's own SID tells the caller
-which it matched. Two entries that hold one SID in their histories are passed over. Records
-are XDR, RFC 4506, whose definition is in the module's documentation. An entry's identifiers are a union on
-the kind of its directory, around the fields NSS gives, which every kind has. A SID is kept in the binary form
-of [MS-DTYP] 2.4.2.2, and is a key in that form. An entry's UUID, `Identity::uuid`, is its Active Directory
-`objectGUID`, its FreeIPA `ipaUniqueID` where that is the text of a UUID, or its `entryUUID`, and it is a key
-in the byte order of RFC 4122 §4.1.2. A DC gives a GUID with its first three fields little-endian, [MS-DTYP]
-2.3.4.2, so the key holds them reversed, which is the order of the GUID's string, 2.3.4.3. Records are read
-strictly, with zero padding and no NUL in a text, and a record is decoded where the read transaction maps it.
-The store holds the version of its layout, and another version is refused when the cache is opened and again
-by each read. A read of a cache that a build of another version rewrote after it was opened is `Error::Stale`,
-and the cache must be opened again. A path where no build was kept, missing or an empty directory, is refused
-and left as it was. A name longer than 506 bytes, which leaves room in the 511 bytes of an LMDB key for the
-five before it in a run, is keyed by its start and its SHA-256, and a lookup of an empty name finds no entry.
-A user's name that a build stages under the RID of its primary group is cut the same way at 502 bytes, which
-leaves room for the RID. Each read looks the version and the live generation up in its own snapshot.
+which it matched. Two entries that hold one SID in their histories are passed over. Records are XDR, RFC 4506,
+whose definition is in the module's documentation. An entry's identifiers are a union on the kind of its
+directory, around the fields NSS gives, which every kind has. A SID is kept in the binary form of [MS-DTYP]
+2.4.2.2, and is a key in that form. An entry's UUID, `Identity::uuid`, is its Active Directory `objectGUID`,
+its FreeIPA `ipaUniqueID` where that is the text of a UUID, or its `entryUUID`, and it is a key in the byte
+order of RFC 4122 §4.1.2. A DC gives a GUID with its first three fields little-endian, [MS-DTYP] 2.3.4.2, so
+the key holds them reversed, which is the order of the GUID's string, 2.3.4.3. Records are read strictly, with
+zero padding and no NUL in a text, and a record is decoded where the read transaction maps it. The store holds
+the version of its layout and the Unicode version of the standard library that folded its names, and another
+of either is refused when the cache is opened and again by each read. A build over a store of another version
+begins from an empty store, so a toolchain that moves Unicode reads every domain whole again. A read of a
+cache that a build of another version rewrote after it was opened is `Error::Stale`, and the cache must be
+opened again. A path where no build was kept, missing or an empty directory, is refused and left as it was. A
+name longer than 506 bytes, which leaves room in the 511 bytes of an LMDB key for the five before it in a run,
+is keyed by its start and its SHA-256, and a lookup of an empty name finds no entry. A user's name that a
+build stages under the RID of its primary group is cut the same way at 502 bytes, which leaves room for the
+RID. Each read looks the version and the live generation up in its own snapshot.
 
 A lookup by name takes a `Case`, and an entry of exactly the name asked for is the answer under each.
 `Case::Daemon` then matches as the daemon of the entry's domain does. winbindd finds an Active Directory name
 whatever its case. sssd matches a FreeIPA or LDAP name exactly under its default `case_sensitive`, which is
 off for its AD provider alone. FreeIPA lowers names as it writes them, but sssd still matches them exactly.
-`Case::Sensitive` matches exactly, and `Case::Insensitive` disregards case in every domain. A name is folded
-as winbindd lowers its names, a character at a time by the case pairs of Unicode 2.1.5, and two indexes keep
-each name behind the SHA-256 of its folded form. A capital of the Basic Multilingual Plane lowers to the small
-letter that that version's `UnicodeData.txt` gives as its lowercase, where the small letter's uppercase is the
-capital again and `SpecialCasing.txt` does not uppercase it to more than one character, and every other
-character stays as it is. Served names and homes are lowered the same way. The table stays at Unicode 2.1.5
-and is not replaced by the standard library's lowercasing. winbindd and smbd lower an account's name with a
-fixed table of case pairs. These pairs match that table at every code point of the plane. Current Unicode
-lowers 549 of the plane's capitals differently, among them Ș and Ț. The cache folds as winbindd and smbd do,
-so that the three give an account one name and one home. The unit test `the_installed_samba_folds_alike` holds
-the pairs to `tolower_m` of the installed `libsamba-util.so.0` at every code point of the plane. CI's Samba
-shard runs it with `TRUENAS_DS_REQUIRE_SAMBA_UTIL=1`, so a change to Samba's table fails CI. Several names
-that differ from the one asked for in case alone, where none is exact, are `Error::Ambiguous`.
+`Case::Sensitive` matches exactly, and `Case::Insensitive` disregards case in every domain. A name is folded a
+character at a time by the case pairs of the Unicode version that the standard library follows, and two
+indexes keep each name behind the SHA-256 of its folded form. A capital lowers to the small letter that
+`UnicodeData.txt` gives as its lowercase, where the small letter's uppercase is the capital again and
+`SpecialCasing.txt` maps neither to more than one character, and every other character stays as it is. So İ, ẞ
+and the Kelvin, Ohm and Angstrom signs stay as they are. Served names and homes are lowered the same way.
+winbindd and smbd lower a name by the case pairs of Unicode 2.1.5, each of which the fold holds, so a name
+that smbd lowered finds its entry. winbindd keeps the capitals that Unicode cased later, such as Ș and Ț, so
+the cache serves `DOM\ștefan` where winbindd serves `DOM\Ștefan`. Several names that differ from the one asked
+for in case alone, where none is exact, are `Error::Ambiguous`.
+
+`Cache::user_by_name_matched` and `Cache::group_by_name_matched` also give a `NameMatch`, which says whether
+the entry's name or an alias is the name asked for, differs from it in ASCII case alone, or was found through
+the fold. A DC may hold two names that fold alike as two accounts, as a Samba DC holds "Ștefan" and "ștefan".
+So a server that answers by name answers a `NameMatch::Folded` match of an Active Directory entry only once a
+DC of the entry's domain resolves the name asked for to the entry's SID. Every DC matches ASCII case alike, so
+a `NameMatch::AsciiCase` match needs no DC.
 
 A lookup by name finds a FreeIPA or generic LDAP entry by an alias as it finds it by its name, under each
 `Case` and in each form of the name, and gives the entry under its name. A listing gives each entry once,
@@ -913,29 +945,30 @@ principal name and FreeIPA's flat name are not held, so they find nothing.
 and the refusals. Unit tests hold records to bytes written out by hand from RFC 4506 and [MS-DTYP] 2.4.2.2, a
 UUID's bytes to the example of RFC 4122 §3, a GUID that a packet carries to the UUID of its string, [MS-DTYP]
 2.3.4.2 and 2.3.4.3, the store's lookups and pages over a temporary environment, names longer than an LMDB
-key, the matching of case and the folded keys, a name's fold to the case pairs of Unicode 2.1.5, the forms of
-a name that the daemons take, and the naming and nesting rules. They hold the Active Directory mapping of
-groups, members, homes and shells, the search for the primary groups by SID, `min_id`, FreeIPA's entries with
-an id of 0, a FreeIPA user's principal, the aliases that the readers give, an ID view written to the mirror a
-page at a time, an override found by its key, a view that changed told by its SHA-256 and a view that its read
-did not keep whole refused, an empty member value, which names no member, a certificate that names two users,
-and the servers whose names go into a URI. They hold an Active Directory member to the entry of its GUID
-whatever DN its value gives, a member without its GUID refused, a domain's SID held to its trust's and to one
-domain, and an extended DN read as its DN with the rest of a value asked for with the search's controls,
-against a scripted directory. They hold the staging to members found by DN through nesting and a loop, runs
-merged in order a record at a time, an id that two entries share passed over in a batch and across batches,
-and so is a UUID, an alias found under each `Case` and listed once, a name that beats an alias, an alias that
-two entries share, aliases that are not served, a reader that sees the last build while one is under way, a
-second build refused, a change that the next build makes still marked after the last build's commit, a reader
-refused once the store's version changes under it, domains staged apart, an entry with a NUL in a text, in its
-DN or in an attribute's name passed over, an entry that comes back with a NUL in its DN taken out of the
-mirror, and what a read passed over reported by its own domain's derivation. One holds a walk to batches that
-wait for the one being put, against a scripted directory whose pages come faster than a batch is put.
-[`tests/build.rs`](crates/truenas_ds_cache/tests/build.rs) builds on a loop of its own a generic LDAP domain
-from a scripted directory, which takes a simple bind with the password of a
-secrets file and gives users a page at a time and a group's members in parts. A second domain that is not read
-whole names a server that is not there. Another holds a read whose directory leaves a search unanswered to an
-end at the domain's timeout, and another the trusted domains of a joined domain that is not read passed over.
+key, the matching of case and the folded keys, how a lookup's name matched, a name's fold to the case pairs of
+Unicode, the forms of a name that the daemons take, and the naming and nesting rules. They hold the Active
+Directory mapping of groups, members, homes and shells, the search for the primary groups by SID, `min_id`,
+FreeIPA's entries with an id of 0, a FreeIPA and an Active Directory user's principal, the aliases that the
+readers give, an ID view written to the mirror a page at a time, an override found by its key, a view that
+changed told by its SHA-256 and a view that its read did not keep whole refused, an empty member value, which
+names no member, a certificate that names two users, and the servers whose names go into a URI. They hold an
+Active Directory member to the entry of its GUID whatever DN its value gives, a member without its GUID
+refused, a domain's SID held to its trust's and to one domain, and an extended DN read as its DN with the rest
+of a value asked for with the search's controls, against a scripted directory. They hold the staging to
+members found by DN through nesting and a loop, runs merged in order a record at a time, an id that two
+entries share passed over in a batch and across batches, and so is a UUID, an alias found under each `Case`
+and listed once, a name that beats an alias, an alias that two entries share, aliases that are not served, a
+reader that sees the last build while one is under way, a second build refused, a change that the next build
+makes still marked after the last build's commit, a reader refused once the store's version or the Unicode of
+its fold changes under it, a build over another version begun from an empty store, domains staged apart, an
+entry with a NUL in a text, in its DN or in an attribute's name passed over, an entry that comes back with a
+NUL in its DN taken out of the mirror, and what a read passed over reported by its own domain's derivation.
+One holds a walk to batches that wait for the one being put, against a scripted directory whose pages come
+faster than a batch is put. [`tests/build.rs`](crates/truenas_ds_cache/tests/build.rs) builds on a loop of its
+own a generic LDAP domain from a scripted directory, which takes a simple bind with the password of a secrets
+file and gives users a page at a time and a group's members in parts. A second domain that is not read whole
+names a server that is not there. Another holds a read whose directory leaves a search unanswered to an end at
+the domain's timeout, and another the trusted domains of a joined domain that is not read passed over.
 [`tests/refresh.rs`](crates/truenas_ds_cache/tests/refresh.rs) builds and refreshes a generic LDAP domain
 against a scripted directory that changes between runs and answers a read of changes by `entryCSN`. It holds a
 change read from a server whose clock is years behind the cache's, a domain read whole under new settings, a
@@ -945,48 +978,55 @@ reports what its first run passed over, a second `uid` and `cn` found as aliases
 gone, an account made again under its name taken out by one more run with the check, and entries that go on
 sharing a key passed over and checked once. Another starts a build on another thread from the callback of a
 build that stopped at a read or at the check, and the second build is not refused.
-[`tests/memory.rs`](crates/truenas_ds_cache/tests/memory.rs) builds
-120,000 users and their groups from a scripted directory that makes each page as it is asked for, and holds
-what the build adds to the process's anonymous memory to 120 MiB, which the users alone would pass. It is a
-binary of its own, so that no other test shares the memory it measures, and it skips under memcheck, which
-keeps its own. Both need io_uring, and `TRUENAS_REQUIRE_IO_URING=1` turns their skip into a failure.
+[`tests/memory.rs`](crates/truenas_ds_cache/tests/memory.rs) builds 120,000 users and their groups from a
+scripted directory that makes each page as it is asked for, and holds what the build adds to the process's
+anonymous memory to 120 MiB, which the users alone would pass. It is a binary of its own, so that no other
+test shares the memory it measures, and it skips under memcheck, which keeps its own. Both need io_uring, and
+`TRUENAS_REQUIRE_IO_URING=1` turns their skip into a failure.
 [`tests/scrub.rs`](crates/truenas_ds_cache/tests/scrub.rs) watches the allocator for a copy of a password
 freed with its bytes. [`tests/confirm.rs`](crates/truenas_ds_cache/tests/confirm.rs) has `Confirm` ask a KDC
 of MIT Kerberos of its own about a FreeIPA domain's users, and holds a principal that may have no tickets, one
 that has expired and one that the KDC does not hold to refusals, and a user whom an ID view renames to a
 confirmation by the principal that the cache keeps for it. It needs the MIT KDC tools, and
-`TRUENAS_DS_REQUIRE_KDC=1` turns their absence into a failure.
-The live suites of `truenas_ds_client` and `truenas_ipa` build the cache from their
-directories, with the settings their daemons run under, and compare every user and group with the daemon's
-answer. These are winbindd as an Active Directory member under `idmap_rid` and then under `idmap_ad`, for
-which the suite gives its own entries RFC 2307 attributes, sssd over the sssd suite's `slapd` under RFC 2307,
-and sssd with IPA's provider. The member runs with `winbind expand groups` deep enough to expand every nesting
-of its domain, so an Active Directory group's members are held to winbindd's, apart from computers, which the
-cache does not hold as users. sssd can give one member twice, so members are compared as sets. Each cached SID
-is held to winbindd's mapping or sssd's SID. The Active Directory suite holds its own entries' SIDs and GUIDs
-to the directory's, the FreeIPA suite its users' `ipaUniqueID` and SID, and the sssd suite the `entryUUID`
-that its LDIF gives each entry. Each suite finds those entries by their UUID, and the Active Directory suite
-has the DC find each by its UUID's text as the string of a GUID, [MS-ADTS] 3.1.1.3.1.2.4. The FreeIPA suite
-builds from the joined host's key table, and holds the process's default credential cache to the ticket it
-held before the build. The sssd suite builds again over TLS with a client certificate, whose subject alone may
-read the directory there. Each suite asks its daemon and the cache for a name in another case: winbindd and
-`Case::Daemon` find it, and sssd and `Case::Daemon` do not. The builds there set `verify = 0`, since those
-daemons answer at sockets of their own and NSS asks the system's. The Active Directory and FreeIPA suites then
-run one build with `verify` in a child that enters a mount namespace with the daemon's sockets at the system's
-path. That child runs outside memcheck, which does not follow `unshare`. The build passes, and it fails where
-the homes differ from winbindd's or where no sssd answers. Each of those suites also finds every cached user
-and group again by its id and its SID, and the daemon gives the same name for each id. The sssd suite and the
-Active Directory suite then change their directories and refresh. A refresh after no change keeps the last
-cache, a refresh holds a removed entry until it checks for removals, and the refreshed cache equals a new
-build entry for entry. The Active Directory suite also renames the RDN of a member of its group, which Samba
-records on the member alone, and changes an account's name. It then makes new accounts at the renamed member's
-old DN and at a deleted member's DN, which the group still does not take in. Each suite then publishes a
-certificate it makes on a user and maps it. The Active Directory suite puts the CA that makes its
-certificates in the forest's NTAuth store while it maps them, and takes it out again. It also maps by issuer
-and serial a certificate that another user publishes too, by subject key identifier and by SID, refuses a weak
-mapping, holds the CAs to NTAuth's, and has `Confirm` refuse a disabled and an expired user, against Samba and
-Windows.
-The FreeIPA suite holds that the host reads the CAs of the certificate store.
+`TRUENAS_DS_REQUIRE_KDC=1` turns their absence into a failure. The live suites of `truenas_ds_client` and
+`truenas_ipa` build the cache from their directories, with the settings their daemons run under, and compare
+every user and group with the daemon's answer. These are winbindd as an Active Directory member under
+`idmap_rid` and then under `idmap_ad`, for which the suite gives its own entries RFC 2307 attributes, sssd
+over the sssd suite's `slapd` under RFC 2307, and sssd with IPA's provider. The member runs with `winbind
+expand groups` deep enough to expand every nesting of its domain, so an Active Directory group's members are
+held to winbindd's, apart from computers, which the cache does not hold as users. sssd can give one member
+twice, so members are compared as sets. Each cached SID is held to winbindd's mapping or sssd's SID. The
+Active Directory suite holds its own entries' SIDs and GUIDs to the directory's, the FreeIPA suite its users'
+`ipaUniqueID` and SID, and the sssd suite the `entryUUID` that its LDIF gives each entry. Each suite finds
+those entries by their UUID, and the Active Directory suite has the DC find each by its UUID's text as the
+string of a GUID, [MS-ADTS] 3.1.1.3.1.2.4. The FreeIPA suite builds from the joined host's key table, and
+holds the process's default credential cache to the ticket it held before the build. The sssd suite builds
+again over TLS with a client certificate, whose subject alone may read the directory there. Each suite asks
+its daemon and the cache for a name in another case: winbindd and `Case::Daemon` find it, and sssd and
+`Case::Daemon` do not. The builds there set `verify = 0`, since those daemons answer at sockets of their own
+and NSS asks the system's. The Active Directory and FreeIPA suites then run one build with `verify` in a child
+that enters a mount namespace with the daemon's sockets at the system's path. That child runs outside
+memcheck, which does not follow `unshare`. The build passes, and it fails where the homes differ from
+winbindd's or where no sssd answers. Each of those suites also finds every cached user and group again by its
+id and its SID, and the daemon gives the same name for each id. The Active Directory suite serves a user and a
+group whose names hold Ș under the small letter, finds each through the fold by the name that winbindd gives
+it, and gives it winbindd's id. The sssd suite and the Active Directory suite then change their directories
+and refresh. A refresh after no change keeps the last cache, a refresh holds a removed entry until it checks
+for removals, and the refreshed cache equals a new build entry for entry. The Active Directory suite also
+renames the RDN of a member of its group, which Samba records on the member alone, and changes an account's
+name. It then makes new accounts at the renamed member's old DN and at a deleted member's DN, which the group
+still does not take in. Each suite then publishes a certificate it makes on a user and maps it. The Active
+Directory suite puts the CA that makes its certificates in the forest's NTAuth store while it maps them, and
+takes it out again. It also maps by issuer and serial a certificate that another user publishes too, by
+subject key identifier, by issuer and SID and by SID, passes over an issuer and SID that names another user's
+SID, refuses a weak mapping, holds the CAs to NTAuth's, and has `Confirm` refuse a disabled and an expired
+user and find the user whose name holds Ș by its own account name, against Samba and Windows. The FreeIPA
+suite holds that the host reads the CAs of the certificate store. Before sssd starts it adds rules of its run,
+each over an issuer of the run's own, and its mapping step holds the cache to sssd's lookup of the users of a
+certificate. That covers `ipaCertMapData`, `mail`, an LDAPU1 template, a rule outranked by priority, a rule of
+another domain, a disabled rule, two users that one rule finds, a published certificate through the default
+mapping, and a certificate that no rule matches. `Confirm` refuses the disabled and expired users there. The
+sweeps take the rules of earlier runs.
 
 The crate knows how winbindd and sssd present a directory and nothing above that. Which domains, when to
 build and refresh, and who may read the store are the consumer's.
@@ -1013,7 +1053,8 @@ alone: the client asks the version first and another one is
 sssd's is a header of four words — length, command, an errno, one reserved
 — then a body per command, in the host's byte order. `sss::Client` speaks
 to the NSS responder, protocol version 1, which it offers first. A
-responder reads no more than 1024 bytes of request. No result is
+responder reads no more than 1024 bytes of request, and 10 times that for the users of a certificate, which
+`name_by_certificate` and `names_by_certificate` send in base64. No result is
 `Ok(None)`, an errno in the header is `Error::Status`, and a reply to
 another command drops the connection. A group list is as many ids as the
 responder counts, not as many as the body holds: it sizes the body for more
@@ -1177,7 +1218,10 @@ LDAP bound with Kerberos, it adds an organizational unit with a user in
 each state an account can be in, a service with a principal name, a group,
 and a fine-grained password policy that locks one user out at its first
 wrong password; passwords are set through `unicodePwd`, which the
-directory takes over the sealed connection. It reads each state back, asks
+directory takes over the sealed connection. A domain controller closes a connection that has been idle for
+`MaxConnIdleTime`, 900 seconds unless set. The administrator's connection opens and binds again where the
+controller has closed it, because a run that compares every entry of a large domain leaves it idle for longer.
+It reads each state back, asks
 the KDC for each user's own ticket and, as the service, for one in each
 user's name. It gives alice a user principal name under another suffix, gets
 her a ticket by it as an enterprise name and asks S4U2self for it. It gets a
@@ -2290,11 +2334,12 @@ The crate also holds what more than one suite needs, so that no suite keeps a co
 - `skip!` skips a suite that cannot run, and fails it instead where its gate is `1`.
 - Under the `event_loop` feature, `event_loop` makes the loops of `truenas_rds_common` for the tests of the
   clients and turns them until an answer comes. Where io_uring is unavailable it prints the test as skipped,
-  and `TRUENAS_REQUIRE_IO_URING=1` turns the skip into a failure. `turn_until` turns a loop until a test's
-  condition holds, and `turn_until_with` until a condition on the loop does. `turn_for` turns a loop for a
-  time. `held_loop` makes a loop of one place that a connection holds, for the tests of a client's wait for a
-  place. `free_on_second_ask` sets an evictor on a loop that frees a place only when it is asked again, so a
-  client's test shows that it asks at each wait.
+  and `TRUENAS_REQUIRE_IO_URING=1` turns the skip into a failure. `wait` waits two minutes for an answer, and
+  `wait_within` as long as it is given. `turn_until` turns a loop until a test's condition holds, and
+  `turn_until_with` until a condition on the loop does. `turn_for` turns a loop for a time. `held_loop` makes
+  a loop of one place that a connection holds, for the tests of a client's wait for a place.
+  `free_on_second_ask` sets an evictor on a loop that frees a place only when it is asked again, so a client's
+  test shows that it asks at each wait.
 - `kdc` runs a realm of MIT Kerberos of a test's own. Its KDC and kadmind listen on free ports of 127.0.0.1
   alone, each on its own port, and each start checks that a daemon refuses 127.0.0.2 over TCP and UDP. Each
   suite adds the principals that it needs. `Realm::run_child` runs the calling test again in a child under
@@ -2303,10 +2348,16 @@ The crate also holds what more than one suite needs, so that no suite keeps a co
 - `samba` provisions and runs a Samba AD DC in network, mount and PID namespaces of its own, and runs the
   suite's child inside them. Each suite fills the domain with the accounts that it needs.
 - Under the `live` feature, `live` holds the run's tag, the test of a run's name, GeneralizedTime, random
-  passwords from OpenSSL and the client certificates of the live suites. The tag is eight random digits from
-  OpenSSL that the process makes once, so that runs at once against one server name nothing alike, even where
-  their processes have the same id in pid namespaces of their own. It is short enough that every computer's
-  name that a suite builds from it stays within the 15 characters of a NetBIOS name.
+  passwords from OpenSSL and the client certificates of the live suites. `compared` takes the entries that a
+  suite holds to winbindd or sssd. Up to `TRUENAS_DS_COMPARE_LIMIT` entries, 5000 unless set, it takes all of
+  them. Past it, it takes the run's own and an even sample of the rest, so a lab domain of many accounts stays
+  quick, and `0` takes every entry for a run at scale. `verify_count` is the `verify` that has a build check
+  as many users against the domain's daemon. A build or a refresh of the cache takes longer the larger the
+  domain, so a suite waits `TRUENAS_DS_BUILD_LIMIT` seconds for one, 120 unless set, which the lab runs raise.
+  The tag is eight random digits from OpenSSL that the process makes once, so that runs at once against one
+  server name nothing alike, even where their processes have the same id in pid namespaces of their own. It is
+  short enough that every computer's name that a suite builds from it stays within the 15 characters of a
+  NetBIOS name.
 - Under the `tls` feature, `tls` makes the P-256 keys, the certificate builder, the CA and the certificates
   that it issues for the suites' TLS servers. The acceptors and the probes of kernel TLS stay in their suites,
   so the crate takes no `truenas_ktls`.
@@ -2334,7 +2385,7 @@ TRUENAS_KRB5_REQUIRE_KDC=1 TRUENAS_KRB5_REQUIRE_PLUGINS=1 TRUENAS_GSSAPI_REQUIRE
     TRUENAS_LDAP_REQUIRE_KDC=1 TRUENAS_REQUIRE_IO_URING=1 TRUENAS_REQUIRE_KTLS=1 TRUENAS_LDAP_REQUIRE_KTLS=1 \
     TRUENAS_DS_REQUIRE_KDC=1 TRUENAS_DS_REQUIRE_WINBINDD=1 TRUENAS_DS_REQUIRE_SSSD=1 \
     TRUENAS_DS_REQUIRE_SAMBA_AD=1 TRUENAS_DS_REQUIRE_AD=1 TRUENAS_DS_REQUIRE_AD_TRUST=1 \
-    TRUENAS_DS_REQUIRE_SAMBA_UTIL=1 TRUENAS_REQUIRE_NATIVE=1 \
+    TRUENAS_REQUIRE_NATIVE=1 \
     TRUENAS_AD_REQUIRE_SAMBA_AD=1 TRUENAS_AD_REQUIRE_AD=1 TRUENAS_AD_REQUIRE_KDC=1 \
     TRUENAS_LDAP_REQUIRE_SLAPD=1 TRUENAS_IPA_REQUIRE_SERVER=1 TRUENAS_IPA_REQUIRE_HTTPS=1 \
     cargo test --workspace

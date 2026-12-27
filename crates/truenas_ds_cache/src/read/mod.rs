@@ -748,7 +748,7 @@ fn derive_domain(staging: &mut Staging, domain: &Domain) -> Result<(usize, usize
     passed_over.extend(refused);
     match &domain.kind {
         Kind::Ad(ad) => ad::derive(staging, &mirror, domain, ad, &state.context)?,
-        Kind::Ipa(_) => ipa::derive(staging, &mirror, domain)?,
+        Kind::Ipa(_) => ipa::derive(staging, &mirror, domain, &state.context)?,
         Kind::Ldap(_) => openldap::derive(staging, &mirror, domain)?,
     }
     let (users, groups) = staging.end_domain()?;
@@ -780,7 +780,7 @@ pub(crate) fn each_batch(
 pub(crate) fn certificate_keys(
     entries: &[Entry],
     certificate: &str,
-    alt_security: Option<&str>,
+    more: impl Fn(&Entry) -> Vec<Vec<u8>>,
     key: impl Fn(&Entry) -> Option<String>,
 ) -> std::collections::HashMap<String, Vec<Vec<u8>>> {
     let mut keys = std::collections::HashMap::new();
@@ -798,17 +798,43 @@ pub(crate) fn certificate_keys(
                     .map(|der| crate::certificate::published(der)),
             );
         }
-        if let Some(alt_security) = alt_security {
-            held.extend(
-                texts(entry, alt_security)
-                    .iter()
-                    .filter_map(|value| crate::certificate::alt_security(value)),
-            );
-        }
+        held.extend(more(entry));
         if !held.is_empty()
             && let Some(key) = key(entry)
         {
             keys.insert(key, held);
+        }
+    }
+    keys
+}
+
+pub(crate) fn alt_security_keys(
+    entry: &Entry,
+    holder: Option<&truenas_rds_common::sid::Sid>,
+) -> Vec<Vec<u8>> {
+    texts(entry, "altSecurityIdentities")
+        .iter()
+        .filter_map(|value| crate::certificate::alt_security(value, holder))
+        .collect()
+}
+
+pub(crate) fn attribute_keys(
+    entry: &Entry,
+    attributes: &std::collections::BTreeSet<crate::certmap::Attr>,
+) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    for attr in attributes {
+        for given in entry
+            .attributes
+            .iter()
+            .filter(|given| of(&given.name, attr.name()))
+        {
+            keys.extend(
+                given
+                    .values
+                    .iter()
+                    .map(|value| crate::certmap::attribute_key(*attr, value)),
+            );
         }
     }
     keys

@@ -9,7 +9,7 @@ description = """\
 categories = ["authentication", "database"]
 keywords = ["ldap", "active-directory", "freeipa", "lmdb", "truenas"]
 edition.workspace = true
-license = "GPL-3.0-or-later AND Unicode-3.0"
+license = "GPL-3.0-or-later"
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,8 @@ rust-version.workspace = true
 # SHA-256, which keys a long name and the folded indexes, and the reading of the certificates that map
 # to users.
 openssl = "0.10"
+# The regular expressions of FreeIPA's certificate matching rules.
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 truenas_ad = { path = "../truenas_ad" }
 truenas_dns = { path = "../truenas_dns", features = ["cache"] }

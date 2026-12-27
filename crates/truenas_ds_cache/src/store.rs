@@ -16,12 +16,23 @@ use truenas_xdr::{Bounded, FixedOpaque, Strictness, VarOpaqueCow, VarOpaqueRef, 
 
 use crate::build::PassedOver;
 use crate::certificate::{self, Mapped, Mapping};
+use crate::certmap::{self, Chosen, Found, Rules};
 use crate::error::{Error, Result};
 use crate::map::fold;
 use crate::mirror::{Mirror, State, resume};
 use crate::model::{Group, Identity, User, Uuid};
 
-const VERSION: u32 = 18;
+const VERSION: u32 = 1;
+
+fn version_record() -> [u8; 16] {
+    let (major, minor, update) = char::UNICODE_VERSION;
+    let parts = [VERSION, u32::from(major), u32::from(minor), u32::from(update)];
+    let mut record = [0; 16];
+    for (bytes, part) in record.as_chunks_mut::<4>().0.iter_mut().zip(parts) {
+        *bytes = part.to_be_bytes();
+    }
+    record
+}
 
 const LMDB_KEY_MAX: usize = 511;
 
@@ -60,6 +71,7 @@ const META_VERSION: &[u8] = b"version";
 const META_GENERATION: &[u8] = b"generation";
 const META_DOMAINS: &[u8] = b"domains";
 const META_CAS: &[u8] = b"cas\0";
+const META_CERTMAP: &[u8] = b"certmap\0";
 const STAGE_USERS: &str = "stage.users";
 const STAGE_GROUPS: &str = "stage.groups";
 const STAGE_NODES: &str = "stage.nodes";
@@ -94,6 +106,20 @@ pub enum Case {
     Sensitive,
     /// Whatever its case, in every domain.
     Insensitive,
+}
+
+/// How a lookup by name found its entry, in the form of the name that found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameMatch {
+    /// The entry's name or one of its aliases is the name asked for.
+    Exact,
+    /// The entry's name differs from the name asked for in ASCII case alone.
+    AsciiCase,
+    /// The entry was found through the fold, by a name that differs from its own beyond ASCII case or by an
+    /// alias. A DC may hold two names that fold alike as two accounts, so such a match of an Active
+    /// Directory entry is answered only once a DC of its domain resolves the name asked for to the entry's
+    /// SID.
+    Folded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +447,13 @@ pub(crate) struct Staged {
     pub aliases: Vec<String>,
 }
 
+/// The CAs that a domain trusts for logon and its certificate mapping rules, as its read kept them.
+pub(crate) struct Trusted {
+    pub(crate) domain: String,
+    pub(crate) cas: Vec<Vec<u8>>,
+    pub(crate) rules: Vec<u8>,
+}
+
 pub(crate) struct Staging {
     env: Env,
     meta: Db,
@@ -506,7 +539,7 @@ impl Staging {
             let live = txn.get(&meta, META_GENERATION)?.map(<[u8]>::to_vec);
             Ok((version, live))
         })?;
-        let current = version.as_deref() == Some(&VERSION.to_be_bytes()[..]);
+        let current = version.as_deref() == Some(&version_record()[..]);
         if version.is_some() && !current {
             clear_all(&env)?;
         }
@@ -1212,41 +1245,46 @@ impl Staging {
     pub(crate) fn commit(
         self,
         domains: &[Naming],
-        cas: &[(String, Vec<Vec<u8>>)],
+        trusted: &[Trusted],
         states: &[(String, State)],
     ) -> Result<()> {
         let domains = encode_domains(domains)?;
         let generation = truenas_xdr::to_bytes(&self.building)?;
         let other = Generation::open(&self.env, 1 - self.building, true)?;
-        let mut records = Vec::with_capacity(cas.len());
-        for (domain, held) in cas {
-            let held: Vec<VarOpaqueRef<'_>> = held.iter().map(|ca| VarOpaqueRef(ca)).collect();
+        let mut records = Vec::with_capacity(trusted.len());
+        for read in trusted {
+            let held: Vec<VarOpaqueRef<'_>> = read.cas.iter().map(|ca| VarOpaqueRef(ca)).collect();
             records.push((
-                [META_CAS, domain.as_bytes()].concat(),
+                [META_CAS, read.domain.as_bytes()].concat(),
                 truenas_xdr::to_bytes(&held)?,
             ));
+            if !read.rules.is_empty() {
+                records.push((
+                    [META_CERTMAP, read.domain.as_bytes()].concat(),
+                    read.rules.clone(),
+                ));
+            }
         }
         let states = states
             .iter()
             .map(|(domain, state)| crate::mirror::state_record(domain, state))
             .collect::<Result<Vec<_>>>()?;
         self.env.write(|txn| {
-            txn.put(&self.meta, META_VERSION, VERSION.to_be_bytes())?;
+            txn.put(&self.meta, META_VERSION, version_record())?;
             txn.put(&self.meta, META_GENERATION, &generation)?;
             txn.put(&self.meta, META_DOMAINS, &domains)?;
-            let stale = {
+            let mut stale = Vec::new();
+            for prefix in [META_CAS, META_CERTMAP] {
                 let mut cursor = txn.cursor(&self.meta)?;
-                let mut at = cursor.seek(META_CAS)?;
-                let mut stale = Vec::new();
+                let mut at = cursor.seek(prefix)?;
                 while let Some((key, _)) = at {
-                    if !key.starts_with(META_CAS) {
+                    if !key.starts_with(prefix) {
                         break;
                     }
                     stale.push(key.to_vec());
                     at = cursor.next()?;
                 }
-                stale
-            };
+            }
             for key in stale {
                 txn.del(&self.meta, key)?;
             }
@@ -1701,7 +1739,7 @@ impl Cache {
             let version = txn.get(&meta, META_VERSION)?.map(<[u8]>::to_vec);
             Ok((version, txn.get(&meta, META_GENERATION)?.is_some()))
         })?;
-        if version.is_some() && version.as_deref() != Some(&VERSION.to_be_bytes()[..]) {
+        if version.is_some() && version.as_deref() != Some(&version_record()[..]) {
             return Err(Error::Record("the cache was written by another version"));
         }
         if !live {
@@ -1720,9 +1758,7 @@ impl Cache {
 
     fn current(&self, txn: &ReadTxn<'_>) -> Result<()> {
         match txn.get(&self.meta, META_VERSION)? {
-            Some(version) if version != VERSION.to_be_bytes() => {
-                Err(Error::Stale(self.env.path().to_owned()))
-            }
+            Some(version) if version != version_record() => Err(Error::Stale(self.env.path().to_owned())),
             _ => Ok(()),
         }
     }
@@ -1758,6 +1794,11 @@ impl Cache {
     /// stands for, as the module's documentation says. Several users whose names differ from it in case
     /// alone, where none has the name exactly, are [`Error::Ambiguous`].
     pub fn user_by_name(&self, name: &str, case: Case) -> Result<Option<User>> {
+        Ok(self.user_by_name_matched(name, case)?.map(|(user, _)| user))
+    }
+
+    /// The user that [`user_by_name`](Cache::user_by_name) finds, and how its name matched.
+    pub fn user_by_name_matched(&self, name: &str, case: Case) -> Result<Option<(User, NameMatch)>> {
         self.by_any_name(|g| (&g.users, &g.users_folded), name, case, decode_user, true)
     }
 
@@ -1785,8 +1826,11 @@ impl Cache {
 
     /// The user that the client certificate `der` maps to, and by which [`Mapping`], among the domains that
     /// read certificates. A certificate maps where an Active Directory user's `altSecurityIdentities` names
-    /// its issuer and serial number or its subject key identifier, or else where it carries the SID of an
-    /// Active Directory user. Where neither gives a user, it maps to the user that it is published on. A
+    /// its issuer and serial number, its subject key identifier, or its issuer and the SID that it carries,
+    /// which is the user's own, or else where it carries the SID of an Active Directory user. Where neither
+    /// gives a user, it maps to the user that it is published on. In a FreeIPA domain that holds certificate
+    /// mapping rules, those rules map it as sss-certmap(5) defines them, in place of a published certificate,
+    /// and a rule that the cache cannot evaluate as sssd does, where it might decide, maps it to no one. A
     /// certificate without the key usage extension allows digital signatures, and one without the extended
     /// key usage extension does not allow client authentication. A certificate that does not allow both is
     /// [`Error::Certificate`]. A certificate that `altSecurityIdentities` gives to two users maps to no one,
@@ -1829,12 +1873,29 @@ impl Cache {
                     }
                     Ok(held)
                 };
+                let mut ruled = Vec::new();
+                for (domain, rules) in self.certmaps(txn)? {
+                    match rules {
+                        Rules::Unreadable => return Ok(None),
+                        Rules::Read(stored) => {
+                            let rules = certmap::parse(&stored);
+                            if !rules.is_empty() {
+                                ruled.push((domain, rules));
+                            }
+                        }
+                    }
+                }
+                let in_ruled = |user: &User| ruled.iter().any(|(domain, _)| *domain == user.domain);
                 let mut strong: Option<(Vec<u8>, Mapping)> = None;
                 let mut published = Vec::new();
                 for key in &presented.keys {
                     let by = certificate::mapping_of(key);
                     if by == Mapping::Published {
-                        published = holders(key)?;
+                        for held in holders(key)? {
+                            if user(&held)?.is_some_and(|user| !in_ruled(&user)) {
+                                published.push(held);
+                            }
+                        }
                         continue;
                     }
                     for held in holders(key)? {
@@ -1869,6 +1930,50 @@ impl Cache {
                         by: Mapping::Published,
                     });
                 }
+                if !ruled.is_empty() {
+                    let content = certmap::content(der);
+                    let mut chosen_users = std::collections::BTreeSet::new();
+                    for (domain, rules) in &ruled {
+                        let text = match certmap::chosen(rules, &content, domain) {
+                            Chosen::Nobody => continue,
+                            Chosen::Unknown => return Ok(None),
+                            Chosen::Filter(text) => text,
+                        };
+                        let Ok(filter) = truenas_ldap::Filter::parse(&text) else {
+                            continue;
+                        };
+                        let mut within = |key: &[u8]| -> Result<std::collections::BTreeSet<Vec<u8>>> {
+                            let mut found = std::collections::BTreeSet::new();
+                            for held in holders(key)? {
+                                if user(&held)?.is_some_and(|user| user.domain == *domain && user.uid != 0) {
+                                    found.insert(held);
+                                }
+                            }
+                            Ok(found)
+                        };
+                        match certmap::evaluate(&filter, &mut within)? {
+                            Found::Unknown => return Ok(None),
+                            Found::Users(found) => chosen_users.extend(found),
+                        }
+                    }
+                    if chosen_users.len() > 1 {
+                        return Ok(None);
+                    }
+                    if let Some(held) = chosen_users.first()
+                        && let Some(found) = user(held)?
+                    {
+                        match &mapped {
+                            Some(mapped) if mapped.user != found => return Ok(None),
+                            Some(_) => {}
+                            None => {
+                                mapped = Some(Mapped {
+                                    user: found,
+                                    by: Mapping::Rule,
+                                })
+                            }
+                        }
+                    }
+                }
                 let Some(mapped) = mapped else {
                     return Ok(None);
                 };
@@ -1887,6 +1992,24 @@ impl Cache {
             };
             Ok(find())
         })?
+    }
+
+    fn certmaps(&self, txn: &ReadTxn<'_>) -> Result<Vec<(String, Rules)>> {
+        self.current(txn)?;
+        let mut held = Vec::new();
+        let mut cursor = txn.cursor(&self.meta)?;
+        let mut at = cursor.seek(META_CERTMAP)?;
+        while let Some((key, value)) = at {
+            let Some(domain) = key.strip_prefix(META_CERTMAP) else {
+                break;
+            };
+            let domain = String::from_utf8(domain.to_vec()).map_err(|_| {
+                Error::Record("a certificate mapping record of a domain whose name is no text")
+            })?;
+            held.push((domain, certmap::decode(value)?));
+            at = cursor.next()?;
+        }
+        Ok(held)
     }
 
     /// The CAs, each its DER, that the directory of `domain` trusts for logon, as the last build read them,
@@ -1915,6 +2038,11 @@ impl Cache {
     /// stands for, as the module's documentation says. Several groups whose names differ from it in case
     /// alone, where none has the name exactly, are [`Error::Ambiguous`].
     pub fn group_by_name(&self, name: &str, case: Case) -> Result<Option<Group>> {
+        Ok(self.group_by_name_matched(name, case)?.map(|(group, _)| group))
+    }
+
+    /// The group that [`group_by_name`](Cache::group_by_name) finds, and how its name matched.
+    pub fn group_by_name_matched(&self, name: &str, case: Case) -> Result<Option<(Group, NameMatch)>> {
         self.by_any_name(|g| (&g.groups, &g.groups_folded), name, case, decode_group, false)
     }
 
@@ -1957,9 +2085,9 @@ impl Cache {
         case: Case,
         decode: fn(&[u8]) -> Result<T>,
         users: bool,
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<(T, NameMatch)>> {
         self.env.read(|txn| {
-            let find = || -> Result<Option<T>> {
+            let find = || -> Result<Option<(T, NameMatch)>> {
                 let generation = self.live(txn)?;
                 if let Some(found) = by_name(txn, dbs(generation), name, case, decode)? {
                     return Ok(Some(found));
@@ -1969,7 +2097,7 @@ impl Cache {
                 }
                 for (domain, kept) in forms(&self.namings(txn)?, name, users) {
                     if let Some(found) = by_name(txn, dbs(generation), &kept, case, decode)?
-                        && found.domain() == domain
+                        && found.0.domain() == domain
                     {
                         return Ok(Some(found));
                     }
@@ -2192,19 +2320,19 @@ fn by_name<T: Named>(
     name: &str,
     case: Case,
     decode: fn(&[u8]) -> Result<T>,
-) -> Result<Option<T>> {
+) -> Result<Option<(T, NameMatch)>> {
     if name.is_empty() {
         return Ok(None);
     }
     if let Some(bytes) = txn.get(db, name_key(name))? {
-        return decode(bytes).map(Some);
+        return decode(bytes).map(|found| Some((found, NameMatch::Exact)));
     }
     if let Some(value) = txn.get(folded, folded_key(name))? {
         let key = value.get(size_of::<u32>()..).unwrap_or_default();
         let bytes = txn
             .get(db, key)?
             .ok_or(Error::Record("an alias whose entry is missing"))?;
-        return decode(bytes).map(Some);
+        return decode(bytes).map(|found| Some((found, NameMatch::Exact)));
     }
     if case == Case::Sensitive {
         return Ok(None);
@@ -2231,7 +2359,14 @@ fn by_name<T: Named>(
         found.push(decode(bytes)?);
     }
     match found.len() {
-        0 | 1 => Ok(found.pop()),
+        0 | 1 => Ok(found.pop().map(|found| {
+            let matched = if found.name().eq_ignore_ascii_case(name) {
+                NameMatch::AsciiCase
+            } else {
+                NameMatch::Folded
+            };
+            (found, matched)
+        })),
         _ => {
             let mut matches: Vec<String> = found.iter().map(|entry| entry.name().to_owned()).collect();
             matches.sort_unstable();
@@ -2366,9 +2501,9 @@ mod tests {
     use truenas_rds_common::sid::Sid;
 
     use super::{
-        Account, Cache, Case, GROUPS_FOLDED, META, META_GENERATION, META_VERSION, Member, Naming, NamingKind,
-        Page, Staged, Staging, USERS_FOLDED, VERSION, decode_group, decode_user, encode_group, encode_user,
-        options, write,
+        Account, Cache, Case, GROUPS_FOLDED, META, META_GENERATION, META_VERSION, Member, NameMatch, Naming,
+        NamingKind, Page, Staged, Staging, USERS_FOLDED, VERSION, decode_group, decode_user, encode_group,
+        encode_user, options, write,
     };
     use crate::error::Error;
     use crate::mirror::State;
@@ -3430,11 +3565,27 @@ mod tests {
         env.write(|txn| txn.put(&meta, META_VERSION, 2_u32.to_be_bytes()))
             .unwrap();
         assert_eq!(refusal(&old), another);
+
+        let unicode = dir.path().join("unicode");
+        write(&unicode, &[], &[], &[]).unwrap();
+        let env = Env::open_with(&unicode, &options()).unwrap();
+        let meta = Db::open(&env, META).unwrap();
+        let (major, minor, update) = char::UNICODE_VERSION;
+        let folded = version_of(VERSION, (major + 1, minor, update));
+        env.write(|txn| txn.put(&meta, META_VERSION, &folded)).unwrap();
+        assert_eq!(refusal(&unicode), another);
+    }
+
+    fn version_of(layout: u32, (major, minor, update): (u8, u8, u8)) -> Vec<u8> {
+        [layout, major.into(), minor.into(), update.into()]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect()
     }
 
     /// The store in the crate doc: each read checks the version in the snapshot that it reads, so a cache
-    /// opened before a build of another version was kept refuses every read until the version is this
-    /// crate's again.
+    /// opened before a build of another version, of the layout or of the Unicode that folded its names, was
+    /// kept refuses every read until the version is this crate's again.
     #[test]
     fn a_reader_open_across_a_change_of_version() {
         fn stale<T: std::fmt::Debug>(read: crate::error::Result<T>) -> std::path::PathBuf {
@@ -3453,11 +3604,11 @@ mod tests {
         assert_eq!(cache.domains().unwrap(), ["d"]);
         let env = Env::open_with(&path, &options()).unwrap();
         let meta = Db::open(&env, META).unwrap();
-        let version = |version: u32| {
-            env.write(|txn| txn.put(&meta, META_VERSION, version.to_be_bytes()))
-                .unwrap();
+        let version = |record: &[u8]| {
+            env.write(|txn| txn.put(&meta, META_VERSION, record)).unwrap();
         };
-        version(VERSION + 1);
+        let (major, minor, update) = char::UNICODE_VERSION;
+        version(&version_of(VERSION + 1, (major, minor, update)));
         let held = path.canonicalize().unwrap();
         assert_eq!(stale(cache.user_by_uid(2)), held);
         assert_eq!(stale(cache.user_by_sid(&sid(sid_text))), held);
@@ -3465,8 +3616,94 @@ mod tests {
         assert_eq!(stale(cache.users(&all())), held);
         assert_eq!(stale(cache.domains()), held);
         assert_eq!(stale(cache.trusted_cas("d")), held);
-        version(VERSION);
+        version(&version_of(VERSION, (major, minor, update + 1)));
+        assert_eq!(stale(cache.user_by_uid(2)), held);
+        version(&version_of(VERSION, (major, minor, update)));
         assert_eq!(alice().as_deref(), Some("alice"));
+    }
+
+    /// The store in the crate doc: a build over a store of another version, of the layout or of the Unicode
+    /// that folded its names, begins from an empty store, mirror and all.
+    #[test]
+    fn a_build_over_another_version_begins_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let first = Staging::begin(&path).unwrap();
+        first.mirror().set_state("d", &State::default()).unwrap();
+        first
+            .commit(&[], &[], &[("d".to_owned(), State::default())])
+            .unwrap();
+        let env = Env::open_with(&path, &options()).unwrap();
+        let meta = Db::open(&env, META).unwrap();
+        let kept = |record: &[u8]| {
+            env.write(|txn| txn.put(&meta, META_VERSION, record)).unwrap();
+            Staging::begin(&path).unwrap().mirror().state("d").unwrap()
+        };
+        let (major, minor, update) = char::UNICODE_VERSION;
+        assert_eq!(
+            kept(&version_of(VERSION, (major, minor, update))),
+            Some(State::default())
+        );
+        assert_eq!(kept(&version_of(VERSION, (major, minor + 1, update))), None);
+    }
+
+    /// The doc of `NameMatch`: a lookup says whether the name asked for is the entry's name or alias, differs
+    /// from its name in ASCII case alone, or found it through the fold.
+    #[test]
+    fn how_a_name_matched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let mut staging = finest(&path);
+        let accounts = [
+            aliased("cn=stefan", ad("AD\\ștefan", 1), &[]),
+            aliased("uid=jsmith", ldap("jsmith", 2), &["jdoe"]),
+        ];
+        staging.add_accounts(&accounts, &[]).unwrap();
+        staging.index_users().unwrap();
+        let chiefs = Group {
+            identity: ad("", 600).identity,
+            ..group("AD\\șefi", 600)
+        };
+        staging
+            .add_groups(&[staged("cn=chiefs", Some(chiefs), &[])], &[])
+            .unwrap();
+        staging.end_domain().unwrap();
+        staging.finish().unwrap();
+        staging.commit(&[naming("d")], &[], &[]).unwrap();
+        let cache = Cache::open(&path).unwrap();
+        let matched = |name: &str, case| {
+            cache
+                .user_by_name_matched(name, case)
+                .unwrap()
+                .map(|(user, by)| (user.name, by))
+        };
+        let stefan = |by| Some(("AD\\ștefan".to_owned(), by));
+        assert_eq!(matched("AD\\ștefan", Case::Daemon), stefan(NameMatch::Exact));
+        assert_eq!(matched("ad\\ștefan", Case::Daemon), stefan(NameMatch::AsciiCase));
+        assert_eq!(matched("AD\\Ștefan", Case::Daemon), stefan(NameMatch::Folded));
+        assert_eq!(
+            matched("ad\\ȘTEFAN", Case::Insensitive),
+            stefan(NameMatch::Folded)
+        );
+        assert_eq!(matched("AD\\Ștefan", Case::Sensitive), None);
+        let jsmith = |by| Some(("jsmith".to_owned(), by));
+        assert_eq!(matched("jdoe", Case::Sensitive), jsmith(NameMatch::Exact));
+        assert_eq!(matched("JSMITH", Case::Insensitive), jsmith(NameMatch::AsciiCase));
+        assert_eq!(matched("JDOE", Case::Insensitive), jsmith(NameMatch::Folded));
+        let group = |name: &str| {
+            cache
+                .group_by_name_matched(name, Case::Daemon)
+                .unwrap()
+                .map(|(group, by)| (group.name, by))
+        };
+        assert_eq!(
+            group("AD\\ȘEFI"),
+            Some(("AD\\șefi".to_owned(), NameMatch::Folded))
+        );
+        assert_eq!(
+            group("ad\\șefi"),
+            Some(("AD\\șefi".to_owned(), NameMatch::AsciiCase))
+        );
     }
 
     #[test]

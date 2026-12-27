@@ -124,6 +124,17 @@ impl Client {
         self.call(Request::name_by_sid(sid)?, |reply| reply.name())
     }
 
+    /// The name of the user that the DER certificate `der` maps to, and whether it is a user's, a group's,
+    /// or both.
+    pub fn name_by_certificate(&mut self, der: &[u8]) -> Result<Option<(String, IdKind)>> {
+        self.call(Request::name_by_certificate(der)?, |reply| reply.name())
+    }
+
+    /// The names of the users that the DER certificate `der` maps to.
+    pub fn names_by_certificate(&mut self, der: &[u8]) -> Result<Vec<(String, IdKind)>> {
+        self.call(Request::names_by_certificate(der)?, |reply| reply.names())
+    }
+
     /// The id of `sid`.
     pub fn id_by_sid(&mut self, sid: &Sid) -> Result<Option<UnixId>> {
         self.call(Request::id_by_sid(sid)?, |reply| reply.id())

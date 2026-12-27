@@ -13,6 +13,9 @@ pub const HEADER_LEN: usize = 16;
 /// The longest request a responder reads, its header included.
 pub const MAX_REQUEST: usize = 1024;
 
+/// The longest request for the users of a certificate that the responder takes, its header included.
+pub const MAX_CERTIFICATE_REQUEST: usize = 10 * MAX_REQUEST;
+
 pub(crate) const MAX_REPLY_BODY: usize = 256 * 1024 * 1024;
 
 pub(crate) const NSS_VERSION: u32 = 1;
@@ -55,6 +58,8 @@ enum Command {
     SidByName = 0x0111,
     NameBySid = 0x0113,
     IdBySid = 0x0114,
+    NameByCertificate = 0x0116,
+    NamesByCertificate = 0x0117,
     SidByUid = 0x0118,
     SidByGid = 0x0119,
     UserAttributes = 0x011A,
@@ -81,9 +86,13 @@ impl Request {
     }
 
     fn with_text(command: Command, text: &str) -> Result<Request> {
+        Request::with_text_within(command, text, MAX_REQUEST, "longer than 1007 bytes")
+    }
+
+    fn with_text_within(command: Command, text: &str, most: usize, longer: &'static str) -> Result<Request> {
         let text = text.as_bytes();
-        if HEADER_LEN + text.len() + 1 > MAX_REQUEST {
-            return Err(Error::Argument("longer than 1007 bytes"));
+        if HEADER_LEN + text.len() + 1 > most {
+            return Err(Error::Argument(longer));
         }
         if text.contains(&0) {
             return Err(Error::Argument("holds a NUL"));
@@ -167,6 +176,26 @@ impl Request {
     /// The name of `sid`.
     pub fn name_by_sid(sid: &Sid) -> Result<Request> {
         Request::with_text(Command::NameBySid, &sid.to_string())
+    }
+
+    /// The name of the user that the DER certificate `der` maps to.
+    pub fn name_by_certificate(der: &[u8]) -> Result<Request> {
+        Request::with_text_within(
+            Command::NameByCertificate,
+            &truenas_rds_common::base64::encode(der),
+            MAX_CERTIFICATE_REQUEST,
+            "longer than 10223 bytes in base64",
+        )
+    }
+
+    /// The names of the users that the DER certificate `der` maps to.
+    pub fn names_by_certificate(der: &[u8]) -> Result<Request> {
+        Request::with_text_within(
+            Command::NamesByCertificate,
+            &truenas_rds_common::base64::encode(der),
+            MAX_CERTIFICATE_REQUEST,
+            "longer than 10223 bytes in base64",
+        )
     }
 
     /// The id of `sid`.
@@ -354,13 +383,27 @@ impl<'a> Reply<'a> {
             1 => {}
             _ => return Err(Error::Malformed("more than one object")),
         }
-        let kind = match take_u32(&mut rest, "id type")? {
-            1 => IdKind::Uid,
-            2 => IdKind::Gid,
-            3 => IdKind::Both,
-            _ => return Err(Error::Malformed("id type")),
-        };
+        let kind = id_kind(take_u32(&mut rest, "id type")?)?;
         Ok(Some((kind, rest)))
+    }
+
+    /// The names of a list, each with whether it is a user's, a group's, or both.
+    pub fn names(&self) -> Result<Vec<(String, IdKind)>> {
+        let (count, mut rest) = self.results()?;
+        if count > rest.len() / 5 {
+            return Err(Error::Malformed("name count"));
+        }
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = id_kind(take_u32(&mut rest, "id type")?)?;
+            let end = rest
+                .iter()
+                .position(|&byte| byte == 0)
+                .ok_or(Error::Malformed("name"))?;
+            names.push((identity(&rest[..end], "name")?, kind));
+            rest = &rest[end + 1..];
+        }
+        Ok(names)
     }
 
     /// A SID, and whether it is a user's, a group's, or both.
@@ -495,6 +538,15 @@ fn take_string<'a>(data: &mut &'a [u8], what: &'static str) -> Result<&'a [u8]> 
     let text = &data[..end];
     *data = &data[end + 1..];
     Ok(text)
+}
+
+fn id_kind(word: u32) -> Result<IdKind> {
+    match word {
+        1 => Ok(IdKind::Uid),
+        2 => Ok(IdKind::Gid),
+        3 => Ok(IdKind::Both),
+        _ => Err(Error::Malformed("id type")),
+    }
 }
 
 fn sole_string<'a>(data: &'a [u8], what: &'static str) -> Result<&'a [u8]> {

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use truenas_testkit::live::{generalized_time, is_run, random_hex, run_tag};
+use truenas_testkit::live::{generalized_time, is_run, random_hex, run_tag, verify_count};
 
 use on_loop::Conn;
 use truenas_ds_client::winbind::{self, SidType, TrustKind};
@@ -311,10 +311,13 @@ fn child() {
 }
 
 fn administrator(config: &Config) -> Result<Conn, truenas_ldap::Error> {
-    kinit_password(&config.admin, &config.password, None).expect("a ticket as the administrator");
-    let admin = Conn::open(&format!("ldap://{}", config.server))?;
-    admin.bind_gssapi()?;
-    Ok(admin)
+    let config = config.clone();
+    Conn::lasting(move || {
+        kinit_password(&config.admin, &config.password, None).expect("a ticket as the administrator");
+        let admin = Conn::open(&format!("ldap://{}", config.server))?;
+        admin.bind_gssapi()?;
+        Ok(admin)
+    })
 }
 
 fn run(config: &Config, dir: &Path, tag: &str, domain: &Domain, admin: &Conn) {
@@ -1111,7 +1114,7 @@ fn map_certificates(
     store: &str,
 ) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
-    use truenas_ds_cache::{Cache, Confirm, Confirmed, Mapping};
+    use truenas_ds_cache::{Cache, Case, Confirm, Confirmed, Mapping};
 
     let issuer = format!("DC=test,DC=ci,CN={tag}-ca");
     let sid_of = |name: &str| -> String {
@@ -1128,6 +1131,8 @@ fn map_certificates(
     let ski = client_certificate(ca, &[0x13], &users.stale, None);
     let by_sid = client_certificate(ca, &[0x14], &users.expired, Some(&sid_of(&users.expired)));
     let weak = client_certificate(ca, &[0x15], &users.locked, None);
+    let service_sid = sid_of(&users.service);
+    let by_issuer_sid = client_certificate(ca, &[0x16], &users.service, Some(&service_sid));
     let ski_hex = {
         let parsed = openssl::x509::X509::from_der(&ski).unwrap();
         let id = parsed.subject_key_id().unwrap().as_slice().to_vec();
@@ -1156,6 +1161,20 @@ fn map_certificates(
     add(
         &users.locked,
         value("altSecurityIdentities", &format!("X509:<S>CN={}", users.locked)),
+    );
+    add(
+        &users.service,
+        value(
+            "altSecurityIdentities",
+            &format!("X509:<I>{issuer}<SID>{service_sid}"),
+        ),
+    );
+    add(
+        &users.locked,
+        value(
+            "altSecurityIdentities",
+            &format!("X509:<I>{issuer}<SID>{}", sid_of(&users.expired)),
+        ),
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -1194,6 +1213,10 @@ fn map_certificates(
     );
     assert_eq!(mapped(&by_sid), Some((named(&users.expired), Mapping::Sid)));
     assert_eq!(mapped(&weak), None);
+    assert_eq!(
+        mapped(&by_issuer_sid),
+        Some((named(&users.service), Mapping::IssuerSid))
+    );
 
     let held = admin
         .search(&Query {
@@ -1217,6 +1240,15 @@ fn map_certificates(
     assert_eq!(confirm.check(&user(&published)).unwrap(), Confirmed::Usable);
     assert_eq!(confirm.check(&user(&serial)).unwrap(), Confirmed::Refused);
     assert_eq!(confirm.check(&user(&by_sid)).unwrap(), Confirmed::Refused);
+    let stefan = cache
+        .user_by_name(&named(&users.stefan_small), Case::Sensitive)
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirm.check(&stefan).unwrap(), Confirmed::Usable);
+    assert_eq!(
+        stefan.principal,
+        Some(format!("{}@{}", users.stefan, config.realm))
+    );
     administrator(config).expect("the administrator's ticket again");
 }
 
@@ -1533,6 +1565,10 @@ struct Users {
     stale: String,
     service: String,
     group: String,
+    stefan: String,
+    stefan_small: String,
+    chiefs: String,
+    chiefs_small: String,
 }
 
 impl Users {
@@ -1550,6 +1586,10 @@ impl Users {
             stale: format!("{tag}-stale"),
             service: format!("{tag}-svc"),
             group: format!("{tag}-ops"),
+            stefan: format!("{tag}-Ștefan"),
+            stefan_small: format!("{tag}-ștefan"),
+            chiefs: format!("{tag}-Șefi"),
+            chiefs_small: format!("{tag}-șefi"),
         };
         admin
             .add(
@@ -1578,6 +1618,7 @@ impl Users {
             &users.locked,
             &users.stale,
             &users.service,
+            &users.stefan,
         ] {
             let mut attributes = vec![
                 value("objectClass", "user"),
@@ -1606,6 +1647,17 @@ impl Users {
                     value("sAMAccountName", &users.group),
                     value("groupType", "-2147483646"),
                     value("member", &users.dn(&users.alice)),
+                ],
+            )
+            .unwrap();
+        admin
+            .add(
+                &users.dn(&users.chiefs),
+                &[
+                    value("objectClass", "group"),
+                    value("cn", &users.chiefs),
+                    value("sAMAccountName", &users.chiefs),
+                    value("groupType", "-2147483646"),
                 ],
             )
             .unwrap();
@@ -1666,7 +1718,7 @@ fn directory(config: &Config, domain: &Domain, users: &Users, admin: &Conn) {
         )
     };
     let found = admin.search(&query).unwrap();
-    assert_eq!(found.entries.len(), 6);
+    assert_eq!(found.entries.len(), 7);
     let accounts: BTreeMap<String, &Entry> = found
         .entries
         .iter()
@@ -1689,9 +1741,9 @@ fn directory(config: &Config, domain: &Domain, users: &Users, admin: &Conn) {
         assert!(entry.get("unicodePwd").is_none(), "{}", entry.dn);
     }
 
-    let pages: Vec<Vec<Entry>> = admin.pages(&query, 2, 4).unwrap();
+    let pages: Vec<Vec<Entry>> = admin.pages(&query, 2, 5).unwrap();
     let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [2, 2, 2]);
+    assert_eq!(sizes, [2, 2, 2, 1]);
     let mut paged: Vec<&str> = pages
         .iter()
         .flatten()
@@ -2421,6 +2473,14 @@ fn idmap_ad(
         set(name, &[("uidNumber", (base + at).to_string())]);
     }
     set(&users.group, &[("gidNumber", (base + 10).to_string())]);
+    set(
+        &users.stefan,
+        &[
+            ("uidNumber", (base + 6).to_string()),
+            ("gidNumber", (base + 10).to_string()),
+        ],
+    );
+    set(&users.chiefs, &[("gidNumber", (base + 11).to_string())]);
     let service = [Modification::Add(value("member", &users.dn(&users.service)))];
     admin.modify(&users.dn(&users.group), &service).unwrap();
 
@@ -2505,7 +2565,7 @@ fn cache_agrees(
     joined: Option<(&Member, &str)>,
 ) {
     use truenas_ds_cache::config::{Config as Settings, Secrets};
-    use truenas_ds_cache::{Cache, Case, Identity, Page};
+    use truenas_ds_cache::{Cache, Case, Identity, NameMatch, Page};
 
     let label = match mapping {
         Mapping::Rid => "rid",
@@ -2586,8 +2646,32 @@ fn cache_agrees(
     assert_eq!(held, cached_users.len());
     let held: usize = report.domains.iter().map(|built| built.groups).sum();
     assert_eq!(held, cached_groups.len());
+    let compared_users = truenas_testkit::live::compared(&cached_users, |user| user.name.as_str());
+    let compared_groups = truenas_testkit::live::compared(&cached_groups, |group| group.name.as_str());
 
     let netbios = &domain.netbios;
+    let respelled = [
+        (
+            format!("{netbios}\\{}", users.stefan_small),
+            format!("{netbios}\\{}", users.stefan),
+        ),
+        (
+            format!("{netbios}\\{}", users.chiefs_small),
+            format!("{netbios}\\{}", users.chiefs),
+        ),
+    ];
+    let asked = |ours: &str| -> String {
+        respelled
+            .iter()
+            .find(|(small, _)| small == ours)
+            .map_or_else(|| ours.to_owned(), |(_, capital)| capital.clone())
+    };
+    let spelled = |theirs: &str| -> String {
+        respelled
+            .iter()
+            .find(|(_, capital)| capital == theirs)
+            .map_or_else(|| theirs.to_owned(), |(small, _)| small.clone())
+    };
     for (name, is_group) in [
         (&users.alice, false),
         (&users.disabled, false),
@@ -2661,16 +2745,17 @@ fn cache_agrees(
         );
     }
 
-    for user in &cached_users {
-        let entry = client.getpwnam(&user.name).unwrap();
+    for user in &compared_users {
+        let entry = client.getpwnam(&asked(&user.name)).unwrap();
         let entry = entry.unwrap_or_else(|| panic!("winbindd does not know {}", user.name));
+        let dir = entry.dir.replace(&users.stefan, &users.stefan_small);
         assert_eq!(
             (
-                &*entry.name,
+                &*spelled(&entry.name),
                 entry.uid,
                 entry.gid,
                 &*entry.gecos,
-                &*entry.dir,
+                &*dir,
                 &*entry.shell
             ),
             (
@@ -2684,12 +2769,16 @@ fn cache_agrees(
             "{user:?}"
         );
     }
-    for group in &cached_groups {
-        let entry = client.getgrnam(&group.name).unwrap();
+    for group in &compared_groups {
+        let entry = client.getgrnam(&asked(&group.name)).unwrap();
         let entry = entry.unwrap_or_else(|| panic!("winbindd does not know {}", group.name));
-        assert_eq!((&*entry.name, entry.gid), (&*group.name, group.gid), "{group:?}");
-        let mut expected: Vec<&str> = entry
-            .members
+        assert_eq!(
+            (&*spelled(&entry.name), entry.gid),
+            (&*group.name, group.gid),
+            "{group:?}"
+        );
+        let members: Vec<String> = entry.members.iter().map(|member| spelled(member)).collect();
+        let mut expected: Vec<&str> = members
             .iter()
             .map(String::as_str)
             .filter(|member| !member.ends_with('$'))
@@ -2841,15 +2930,44 @@ fn cache_agrees(
     let cached = cached.unwrap_or_else(|| panic!("the cache does not know {ops}"));
     assert_eq!((&*cached.name, cached.gid), (&*entry.name, entry.gid), "{ops}");
 
+    for (capital, small, is_group) in [
+        (&users.stefan, &users.stefan_small, false),
+        (&users.chiefs, &users.chiefs_small, true),
+    ] {
+        let theirs = format!("{netbios}\\{capital}");
+        let ours = format!("{netbios}\\{small}");
+        let (known, found, exact) = if is_group {
+            let entry = client.getgrnam(&theirs).unwrap().map(|entry| entry.gid);
+            let matched = |name: &str| {
+                let found = cache.group_by_name_matched(name, Case::Daemon).unwrap();
+                found.map(|(group, by)| (group.name, group.gid, by))
+            };
+            (entry, matched(&theirs), matched(&ours))
+        } else {
+            let entry = client.getpwnam(&theirs).unwrap().map(|entry| entry.uid);
+            let matched = |name: &str| {
+                let found = cache.user_by_name_matched(name, Case::Daemon).unwrap();
+                found.map(|(user, by)| (user.name, user.uid, by))
+            };
+            (entry, matched(&theirs), matched(&ours))
+        };
+        let id = known.unwrap_or_else(|| panic!("winbindd does not know {theirs}"));
+        assert_eq!(found, Some((ours.clone(), id, NameMatch::Folded)), "{theirs}");
+        assert_eq!(exact, Some((ours.clone(), id, NameMatch::Exact)), "{ours}");
+    }
+    let stefan = format!("{netbios}\\{}", users.stefan_small);
+    let held = cached_users.iter().find(|user| user.name == stefan).unwrap();
+    assert_eq!(held.home, format!("/home/{netbios}/{}", users.stefan_small));
+
     let (user_kind, group_kind) = match mapping {
         Mapping::Rid => (IdKind::Both, IdKind::Both),
         Mapping::Ad { .. } => (IdKind::Uid, IdKind::Gid),
     };
-    let entries: Vec<(&str, &Identity, u32, IdKind)> = cached_users
+    let entries: Vec<(&str, &Identity, u32, IdKind)> = compared_users
         .iter()
         .map(|user| (user.name.as_str(), &user.identity, user.uid, user_kind))
         .chain(
-            cached_groups
+            compared_groups
                 .iter()
                 .map(|group| (group.name.as_str(), &group.identity, group.gid, group_kind)),
         )
@@ -2863,14 +2981,18 @@ fn cache_agrees(
                 .clone()
         })
         .collect();
-    let ids = client.sids_to_ids(&sids).unwrap();
+    let ids: Vec<_> = sids
+        .chunks(1000)
+        .flat_map(|sids| client.sids_to_ids(sids).unwrap())
+        .collect();
+    assert_eq!(ids.len(), entries.len());
     for ((name, _, id, kind), mapped) in entries.iter().zip(ids) {
         let expected = UnixId { kind: *kind, id: *id };
         assert_eq!(mapped, Some(expected), "{name}");
     }
 
     truenas_testkit::check!(format!("member::{label}::lookups_by_id_and_sid"), || {
-        for user in &cached_users {
+        for user in &compared_users {
             let name = Some(user.name.as_str());
             let sid = user
                 .identity
@@ -2893,20 +3015,20 @@ fn cache_agrees(
             );
             let entry = client.getpwuid(user.uid).unwrap();
             assert_eq!(
-                entry.as_ref().map(|entry| entry.name.as_str()),
+                entry.map(|entry| spelled(&entry.name)).as_deref(),
                 name,
                 "{}",
                 user.name
             );
             let entry = client.getpwsid(&theirs).unwrap();
             assert_eq!(
-                entry.as_ref().map(|entry| entry.name.as_str()),
+                entry.map(|entry| spelled(&entry.name)).as_deref(),
                 name,
                 "{}",
                 user.name
             );
         }
-        for group in &cached_groups {
+        for group in &compared_groups {
             let name = Some(group.name.as_str());
             let sid = group
                 .identity
@@ -2928,7 +3050,7 @@ fn cache_agrees(
             );
             let entry = client.getgrgid(group.gid).unwrap();
             assert_eq!(
-                entry.as_ref().map(|entry| entry.name.as_str()),
+                entry.map(|entry| spelled(&entry.name)).as_deref(),
                 name,
                 "{}",
                 group.name
@@ -2975,13 +3097,13 @@ fn cache_agrees(
     if let Some((member, _)) = joined {
         truenas_testkit::check!(format!("member::{label}::verify"), || {
             let (_other, moved) = elsewhere(&text);
-            let checked = moved.replace("verify = 0\n", "verify = 100000\n");
+            let checked = moved.replace("verify = 0\n", &format!("verify = {}\n", verify_count()));
             assert_eq!(verified(&checked, &member.sockets()), "ok");
         });
         truenas_testkit::check!(format!("member::{label}::verify_compares"), || {
             let (_other, moved) = elsewhere(&text);
             let differs = moved
-                .replace("verify = 0\n", "verify = 100000\n")
+                .replace("verify = 0\n", &format!("verify = {}\n", verify_count()))
                 .replace("homedir = /home/%D/%U\n", "homedir = /elsewhere/%D/%U\n");
             let outcome = verified(&differs, &member.sockets());
             assert!(

@@ -3,7 +3,9 @@
 
 //! sssd's request and reply layouts against bytes placed by hand.
 
-use truenas_ds_client::sss::{Account, HEADER_LEN, MAX_REQUEST, PamStatus, Reply, Request};
+use truenas_ds_client::sss::{
+    Account, HEADER_LEN, MAX_CERTIFICATE_REQUEST, MAX_REQUEST, PamStatus, Reply, Request,
+};
 use truenas_ds_client::{Error, Group, IdKind, Passwd, Sid, UnixId};
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -86,6 +88,16 @@ fn command_codes() {
         b"S-1-5-21-1-2-3-1104\0",
     );
     text(Request::id_by_sid(&sid).unwrap(), 0x114, b"S-1-5-21-1-2-3-1104\0");
+    text(
+        Request::name_by_certificate(&[1, 2, 3]).unwrap(),
+        0x116,
+        b"AQID\0",
+    );
+    text(
+        Request::names_by_certificate(&[1, 2, 3]).unwrap(),
+        0x117,
+        b"AQID\0",
+    );
     text(Request::getgrgid(70600), 0x22, &70600u32.to_ne_bytes());
     text(Request::sid_by_uid(70001), 0x118, &70001u32.to_ne_bytes());
     text(Request::sid_by_gid(70600), 0x119, &70600u32.to_ne_bytes());
@@ -106,6 +118,17 @@ fn arguments_that_cannot_be_sent() {
     let longer = "a".repeat(1008);
     assert!(matches!(Request::getpwnam(&longer), Err(Error::Argument(_))));
     assert!(matches!(Request::getgrnam("al\0ice"), Err(Error::Argument(_))));
+}
+
+#[test]
+fn a_certificate_request_may_be_ten_times_longer() {
+    assert_eq!(MAX_CERTIFICATE_REQUEST, 10 * 1024);
+    let longest = Request::name_by_certificate(&[0; 7665]).unwrap();
+    assert_eq!(longest.as_bytes().len(), 16 + 10220 + 1);
+    assert!(matches!(
+        Request::names_by_certificate(&[0; 7668]),
+        Err(Error::Argument(_))
+    ));
 }
 
 #[test]
@@ -298,6 +321,27 @@ fn name_and_id_replies() {
     assert_eq!(read(&results(0, b""), |r| r.id()).unwrap(), None);
     malformed(read(&results(1, &words(&[2])), |r| r.id()));
     malformed(read(&results(1, &words(&[2, 70600, 0])), |r| r.id()));
+}
+
+#[test]
+fn name_list_reply() {
+    let mut data = words(&[1]);
+    data.extend_from_slice(b"alice@ipa.test\0");
+    data.extend_from_slice(&words(&[1]));
+    data.extend_from_slice(b"bob@ipa.test\0");
+    assert_eq!(
+        read(&results(2, &data), |r| r.names()).unwrap(),
+        [
+            ("alice@ipa.test".to_owned(), IdKind::Uid),
+            ("bob@ipa.test".to_owned(), IdKind::Uid)
+        ]
+    );
+    assert_eq!(read(&results(0, b""), |r| r.names()).unwrap(), []);
+    malformed(read(&results(2, &data[..data.len() - 1]), |r| r.names()));
+    malformed(read(&results(3, &data), |r| r.names()));
+    let mut kind = words(&[9]);
+    kind.extend_from_slice(b"x\0");
+    malformed(read(&results(1, &kind), |r| r.names()));
 }
 
 #[test]
