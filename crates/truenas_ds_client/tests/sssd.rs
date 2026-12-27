@@ -97,8 +97,39 @@ cn: ldops
 gidNumber: 2980600
 memberUid: ldalice
 memberUid: ldexpired
+memberUid: root
 dsSid: S-1-5-21-11-22-33-1200
 entryUUID: 30112233-4455-4677-8899-aabbccddeeff
+
+dn: uid=lddave,dc=ds,dc=test
+objectClass: account
+objectClass: posixAccount
+uid: lddave
+uid: root
+cn: Dave D.
+gecos: Dave D.
+uidNumber: 2980005
+gidNumber: 2980513
+homeDirectory: /home/lddave
+loginShell: /bin/sh
+entryUUID: 40112233-4455-4677-8899-aabbccddeeff
+
+dn: uid=root,dc=ds,dc=test
+objectClass: account
+objectClass: posixAccount
+uid: root
+cn: Root R.
+gecos: Root R.
+uidNumber: 2980009
+gidNumber: 2980513
+homeDirectory: /home/ldroot
+loginShell: /bin/sh
+
+dn: cn=root,dc=ds,dc=test
+objectClass: posixGroup
+cn: root
+gidNumber: 2980700
+memberUid: ldalice
 ";
 
 const HIDDEN: [&str; 4] = ["run", "var/lib/sss", "var/log/sssd", "etc/sssd"];
@@ -546,7 +577,7 @@ fn certificate_maps(directory: &Slapd) {
     let settings = Settings::parse(&format!(
         "[cache]\npath = {}\nverify = 0\n\n\
          [domain {DIRECTORY}]\nkind = ldap\nuris = ldap://127.0.0.1:{}\nbase = dc=ds,dc=test\n\
-         schema = rfc2307\ncertificates = yes\n",
+         schema = rfc2307\nunix_nss_info = yes\ncertificates = yes\n",
         dir.path().join("cache").display(),
         directory.port,
     ))
@@ -570,7 +601,7 @@ fn cache_agrees(client: &mut Client, port: u16) {
     let text = format!(
         "[cache]\npath = {}\nverify = 0\n\n\
          [domain {DIRECTORY}]\nkind = ldap\nuris = ldap://127.0.0.1:{port}\nbase = dc=ds,dc=test\n\
-         schema = rfc2307\n",
+         schema = rfc2307\nunix_nss_info = yes\n",
         dir.path().join("cache").display(),
     );
     let settings = Settings::parse(&text).unwrap();
@@ -586,7 +617,7 @@ fn cache_agrees(client: &mut Client, port: u16) {
     let names = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(
         users.iter().map(|user| user.name.clone()).collect::<Vec<_>>(),
-        names(vec!["ldalice", "ldexpired"])
+        names(vec!["ldalice", "lddave", "ldexpired"])
     );
     assert_eq!(
         groups.iter().map(|group| group.name.clone()).collect::<Vec<_>>(),
@@ -599,7 +630,7 @@ fn cache_agrees(client: &mut Client, port: u16) {
     };
     assert_eq!(
         users.iter().map(|user| user.identity.clone()).collect::<Vec<_>>(),
-        [uuid(0x00), uuid(0x10)]
+        [uuid(0x00), uuid(0x40), uuid(0x10)]
     );
     assert_eq!(
         groups
@@ -612,6 +643,7 @@ fn cache_agrees(client: &mut Client, port: u16) {
     for (text, name) in [
         ("00112233-4455-4677-8899-aabbccddeeff", "ldalice"),
         ("10112233-4455-4677-8899-aabbccddeeff", "ldexpired"),
+        ("40112233-4455-4677-8899-aabbccddeeff", "lddave"),
     ] {
         let user = cache.user_by_uuid(&by_uuid(text)).unwrap();
         assert_eq!(user.map(|user| user.name).as_deref(), Some(name));
@@ -665,6 +697,17 @@ fn cache_agrees(client: &mut Client, port: u16) {
             "{group:?}"
         );
     }
+    let qualified = format!("root@{DIRECTORY}");
+    for name in ["root", qualified.as_str()] {
+        assert_eq!(client.getpwnam(name).unwrap(), None, "{name}");
+        assert_eq!(client.getgrnam(name).unwrap(), None, "{name}");
+        assert_eq!(cache.user_by_name(name, Case::Daemon).unwrap(), None, "{name}");
+        assert_eq!(cache.group_by_name(name, Case::Daemon).unwrap(), None, "{name}");
+    }
+    assert_eq!(client.getpwuid(2980009).unwrap(), None);
+    assert_eq!(client.getgrgid(2980700).unwrap(), None);
+    assert_eq!(cache.user_by_uid(2980009).unwrap(), None);
+    assert_eq!(cache.group_by_gid(2980700).unwrap(), None);
 }
 
 fn refresh_agrees(directory: &Slapd) {
@@ -676,7 +719,7 @@ fn refresh_agrees(directory: &Slapd) {
         Settings::parse(&format!(
             "[cache]\npath = {}\nverify = 0\npresence = {presence}\n\n\
              [domain {DIRECTORY}]\nkind = ldap\nuris = ldap://127.0.0.1:{}\nbase = dc=ds,dc=test\n\
-             schema = rfc2307\n",
+             schema = rfc2307\nunix_nss_info = yes\n",
             path.display(),
             directory.port,
         ))
@@ -748,7 +791,7 @@ fn refresh_agrees(directory: &Slapd) {
             .map(|user| user.name)
             .collect()
     };
-    assert_eq!(names(&cache), ["ldalice", "ldcarol", "ldexpired"]);
+    assert_eq!(names(&cache), ["ldalice", "ldcarol", "lddave", "ldexpired"]);
     let alice = cache
         .user_by_name("ldalice", truenas_ds_cache::Case::Daemon)
         .unwrap();
@@ -764,7 +807,7 @@ fn refresh_agrees(directory: &Slapd) {
         ),
         (Pass::ChangesAndPresence, 1, true)
     );
-    assert_eq!(names(&cache), ["ldalice", "ldcarol"]);
+    assert_eq!(names(&cache), ["ldalice", "ldcarol", "lddave"]);
 
     let fresh_dir = tempfile::tempdir().unwrap();
     let fresh = settings(&fresh_dir.path().join("cache"), 3600);
@@ -845,7 +888,7 @@ fn certificate_bind(directory: &Slapd) {
         "[cache]\npath = {}\nverify = 0\n\n\
          [domain {DIRECTORY}]\nkind = ldap\nuris = ldaps://127.0.0.1:{}\nbase = dc=ds,dc=test\n\
          schema = rfc2307\nbind = certificate\nclient_certificate = {}\nclient_key = {}\n\
-         validate_certificates = no\n",
+         validate_certificates = no\nunix_nss_info = yes\n",
         dir.path().join("cache").display(),
         directory.tls_port,
         directory.client.display(),
@@ -862,7 +905,7 @@ fn certificate_bind(directory: &Slapd) {
     let groups = cache.groups(&all).unwrap();
     assert_eq!(
         users.iter().map(|user| user.name.as_str()).collect::<Vec<_>>(),
-        ["ldalice", "ldexpired"]
+        ["ldalice", "lddave", "ldexpired"]
     );
     assert_eq!(
         groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(),

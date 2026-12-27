@@ -40,6 +40,8 @@ it builds on it; depend on the ones you need.
   with its `client` feature, connections on a callback loop of truenas_ros's io_uring client, with TLS through
   truenas_ktls, paged searches, the values Active Directory gives in ranges, changes to entries and extended
   operations, and a pool of connections to one directory
+- [`truenas_netlogon`](crates/truenas_netlogon/): The Netlogon Remote Protocol's secure channel to a domain
+  controller, and the PAC check that runs over it
 - [`truenas_pac`](crates/truenas_pac/): The PAC of a Kerberos ticket decoded with no I/O: the SIDs of the
   client's token, its UPN and DNS domain, and its name and time of authentication
 - [`truenas_rds_common`](crates/truenas_rds_common/): The infrastructure that the crates share: the io_uring
@@ -70,6 +72,8 @@ it builds on it; depend on the ones you need.
   run it) and fetches `truenas_mdb` from truenas_ros_utils by git. At run
   time it asks the nameservers of `resolv.conf` or those it is given, and its
   client needs io_uring
+- `libssl-dev` and `pkg-config` to build `truenas_netlogon`, whose `client` feature fetches truenas_ros by
+  git and needs io_uring at run time
 - Nothing extra to build `truenas_ds_client`; at run time it needs a
   winbindd of interface version 33 or an sssd, and the user that daemon runs
   as to own its socket directory
@@ -187,10 +191,13 @@ reads a user in each state an account can be in over LDAP. It skips without
 root, the tools or Samba's provisioning data;
 `TRUENAS_AD_REQUIRE_SAMBA_AD=1` makes that a failure. Its Active Directory
 suite runs against the controller that `TRUENAS_DS_AD_SERVER` and the
-variables beside it name, and writes nothing. It pings the controller,
-locates a DC through the controller's DNS, and reads the accounts and the
-group that every domain holds. It skips without a controller;
-`TRUENAS_AD_REQUIRE_AD=1` makes that a failure.
+variables beside it name. It pings the controller, locates a DC through the
+controller's DNS, and reads the accounts and the group that every domain
+holds. As the administrator it also writes to the domain. It joins computer
+accounts, adds two users and makes two organizational units, each named with
+the run's tag, and it deletes them, also when a step fails. What a killed
+run leaves, a later run removes once it is an hour old. It skips without a
+controller; `TRUENAS_AD_REQUIRE_AD=1` makes that a failure.
 
 CI runs these suites with their gates set in its `directory` job, a
 privileged Debian trixie container, whose winbindd speaks interface version
@@ -229,19 +236,19 @@ To run the suites under valgrind, as CI does:
 
 ```sh
 memcheck="valgrind --error-exitcode=99 \
-    --leak-check=full --errors-for-leak-kinds=definite --quiet \
+    --leak-check=full --errors-for-leak-kinds=definite --quiet --fair-sched=yes \
     --suppressions=$PWD/valgrind.supp --trace-children=yes \
     --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,\
-*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit"
+*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify"
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$memcheck" \
     cargo test --workspace -- --skip samba_ad
 ```
 
 `valgrind.supp` suppresses leaks inside a bound system library on paths the
-binding cannot release (currently two, in MIT libgssapi_krb5's credential
-acquisition and in the error state of the thread on which OpenSSL loads its
-configuration); each entry is scoped to the library so it can never mask a
-leak in this workspace's own code.
+binding cannot release. It covers three. One is in MIT libgssapi_krb5's credential acquisition, one in the
+error state of the thread on which OpenSSL loads its configuration, and one in MIT's PKINIT plugin where it
+fails to verify a KDC's certificate. Each entry is scoped to the library, so it can never mask a leak in this
+workspace's own code.
 
 `--trace-children=yes` follows the suites that re-execute their test
 binary, such as the hermetic Kerberos and LDAP suites, which run each case
@@ -252,6 +259,6 @@ follow.
 
 ## License
 
-`truenas_ad`, `truenas_ds_cache`, `truenas_ds_client`, `truenas_ipa` and
-`truenas_ldap` are GPL-3.0-or-later, see [`COPYING`](COPYING). The other crates
+`truenas_ad`, `truenas_ds_cache`, `truenas_ds_client`, `truenas_ipa`,
+`truenas_ldap` and `truenas_netlogon` are GPL-3.0-or-later, see [`COPYING`](COPYING). The other crates
 are MIT, see [`LICENSE`](LICENSE).

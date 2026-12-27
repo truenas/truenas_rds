@@ -1829,17 +1829,19 @@ impl Cache {
     /// its issuer and serial number, its subject key identifier, or its issuer and the SID that it carries,
     /// which is the user's own, or else where it carries the SID of an Active Directory user. Where neither
     /// gives a user, it maps to the user that it is published on. In a FreeIPA domain that holds certificate
-    /// mapping rules, those rules map it as sss-certmap(5) defines them, in place of a published certificate,
-    /// and a rule that the cache cannot evaluate as sssd does, where it might decide, maps it to no one. A
-    /// certificate without the key usage extension allows digital signatures, and one without the extended
-    /// key usage extension does not allow client authentication. A certificate that does not allow both is
-    /// [`Error::Certificate`]. A certificate that `altSecurityIdentities` gives to two users maps to no one,
-    /// and so does one published on two users that nothing else maps, one that carries two SIDs, in its SAN
-    /// URIs and the SID extension that its CA writes, and one whose SID is not that of the user that it
-    /// otherwise maps to. An Active Directory user is mapped only from a certificate that one of the domain's
-    /// [trusted CAs](Cache::trusted_cas) issued itself, as the CA's name and key identifier and the
-    /// certificate's signature show. The chain is not otherwise checked, so the server must check it against
-    /// the trusted CAs of the domain of the user that it maps to.
+    /// mapping rules, those rules map it as sss-certmap(5) defines them, in place of a published certificate.
+    /// A rule that the cache cannot evaluate as sssd does, where it might decide, maps the certificate to no
+    /// one in any domain, and so does a domain whose rules did not read, since the user that the domain might
+    /// give it and a user of another domain are two users. A certificate without the key usage extension
+    /// allows digital signatures, and one without the extended key usage extension does not allow client
+    /// authentication. A certificate that does not allow both is [`Error::Certificate`]. A certificate that
+    /// `altSecurityIdentities` gives to two users maps to no one, and so does one published on two users that
+    /// nothing else maps, one that carries two SIDs, in its SAN URIs and the SID extension that its CA
+    /// writes, and one whose SID is not that of the user that it otherwise maps to. An Active Directory user
+    /// is mapped only from a certificate that one of the domain's [trusted CAs](Cache::trusted_cas) issued
+    /// itself, as the CA's name and key identifier and the certificate's signature show. The chain is not
+    /// otherwise checked, so the server must check it against the trusted CAs of the domain of the user that
+    /// it maps to.
     pub fn user_by_certificate(&self, der: &[u8]) -> Result<Option<Mapped>> {
         let presented = certificate::presented(der)?;
         if presented.sids.len() > 1 {

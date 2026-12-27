@@ -15,12 +15,13 @@ use truenas_xdr::Strictness;
 
 use super::{
     Callback, Fetched, PAGE, Served, Slot, Store, aliases, attribute_keys, certificate_keys, dn_key,
-    each_batch, entry_name, follow_renames, into_mirror, later, mappings, mirrored, number, of, present,
-    staged, stream, text, texts,
+    each_batch, entry_name, follow_renames, into_mirror, later, mappings, mirrored, never_served, number, of,
+    present, staged, stream, text, texts,
 };
 use crate::certmap::{self, Rules};
 use crate::config::{Domain, Kind};
 use crate::error::{Error, Result};
+use crate::map::sss_home;
 use crate::mirror::{Class, Mirror, Mirrored, Override};
 use crate::model::{Group, Identity, User};
 use crate::store::{Account, Member, Staged, Staging};
@@ -289,10 +290,10 @@ fn certmap_rules(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<u8>>)
                     .iter()
                     .map(|entry| {
                         certmap::stored(
-                            text(entry, "cn"),
-                            text(entry, "ipaCertMapPriority").as_deref(),
-                            text(entry, "ipaCertMapMatchRule"),
-                            text(entry, "ipaCertMapMapRule"),
+                            single(entry, "cn")?,
+                            single(entry, "ipaCertMapPriority")?.as_deref(),
+                            single(entry, "ipaCertMapMatchRule")?,
+                            single(entry, "ipaCertMapMapRule")?,
                             texts(entry, "associatedDomain"),
                         )
                     })
@@ -307,6 +308,14 @@ fn certmap_rules(lp: &mut Loop, ldap: Ldap, base: &str, done: Callback<Vec<u8>>)
             rules => done(lp, certmap::encode(&rules)),
         }
     });
+}
+
+fn single(entry: &Entry, name: &str) -> Option<Option<String>> {
+    match entry.get(name).map(|attribute| attribute.values.as_slice()) {
+        None | Some([]) => Some(None),
+        Some([value]) => Some(Some(std::str::from_utf8(value).ok()?.to_owned())),
+        Some(_) => None,
+    }
 }
 
 fn trusted_for_clients(entry: &Entry) -> bool {
@@ -349,8 +358,8 @@ fn read_users(
     let Kind::Ipa(ipa) = &domain.kind else {
         unreachable!("the domain was IPA when its read began");
     };
-    let users_base = format!("cn=users,cn=accounts,{}", ipa.base);
-    let groups_base = format!("cn=groups,cn=accounts,{}", ipa.base);
+    let base = format!("cn=accounts,{}", ipa.base);
+    let groups_base = base.clone();
     let users_filter = changed("(objectClass=posixAccount)", since);
     let mut attributes = vec![
         "uid",
@@ -371,7 +380,7 @@ fn read_users(
     }
     let accounts = Query {
         attributes: &attributes,
-        ..Query::new(&users_base, Scope::Subtree, &users_filter)
+        ..Query::new(&base, Scope::Subtree, &users_filter)
     };
     let name: Arc<str> = Arc::from(domain.name.as_str());
     let making = Arc::clone(&name);
@@ -542,11 +551,11 @@ pub(super) fn presence(lp: &mut Loop, domain: Rc<Domain>, ldap: Ldap, slot: Slot
             Err(Error::Unsupported("a domain that is not IPA".to_owned())),
         );
     };
-    let users_base = format!("cn=users,cn=accounts,{}", ipa.base);
-    let groups_base = format!("cn=groups,cn=accounts,{}", ipa.base);
+    let base = format!("cn=accounts,{}", ipa.base);
+    let groups_base = base.clone();
     let users = Query {
         attributes: &["ipaUniqueID"],
-        ..Query::new(&users_base, Scope::Subtree, "(objectClass=posixAccount)")
+        ..Query::new(&base, Scope::Subtree, "(objectClass=posixAccount)")
     };
     let groups_slot = Rc::clone(&slot);
     present(
@@ -623,6 +632,10 @@ pub(super) fn derive(staging: &mut Staging, mirror: &Mirror, domain: &Domain, co
 }
 
 fn users(domain: &Domain, accounts: &[Entry], views: &Views) -> Result<Served<Account>> {
+    let Kind::Ipa(ipa) = &domain.kind else {
+        unreachable!("the domain was IPA when its read began");
+    };
+    let own = |given: Option<String>| given.filter(|value| ipa.unix_nss_info && !value.is_empty());
     let mut users = Vec::new();
     let mut unserved = Vec::new();
     for account in accounts {
@@ -632,7 +645,9 @@ fn users(domain: &Domain, accounts: &[Entry], views: &Views) -> Result<Served<Ac
             .as_deref()
             .map_or_else(Vec::new, |chosen| aliases(account, "uid", chosen));
         let (Some(name), Some(uid), Some(gid)) = (
-            view.and_then(|view| view.name.clone()).or(chosen),
+            view.and_then(|view| view.name.clone())
+                .or(chosen)
+                .filter(|name| !never_served(name)),
             view.and_then(|view| view.id)
                 .or_else(|| number(account, "uidNumber"))
                 .filter(|id| *id != 0),
@@ -643,8 +658,16 @@ fn users(domain: &Domain, accounts: &[Entry], views: &Views) -> Result<Served<Ac
             unserved.extend(nt_sid(account));
             continue;
         };
+        let home = view
+            .and_then(|view| view.home.clone())
+            .or_else(|| text(account, "homeDirectory"));
+        let shell = view
+            .and_then(|view| view.shell.clone())
+            .or_else(|| text(account, "loginShell"));
         let user = User {
             domain: domain.name.clone(),
+            home: own(home).unwrap_or_else(|| sss_home(&ipa.homedir, &domain.name, &name)),
+            shell: own(shell).unwrap_or_else(|| ipa.shell.clone()),
             name,
             uid,
             gid,
@@ -652,14 +675,6 @@ fn users(domain: &Domain, accounts: &[Entry], views: &Views) -> Result<Served<Ac
                 .and_then(|view| view.gecos.clone())
                 .or_else(|| text(account, "gecos"))
                 .or_else(|| text(account, "cn"))
-                .unwrap_or_default(),
-            home: view
-                .and_then(|view| view.home.clone())
-                .or_else(|| text(account, "homeDirectory"))
-                .unwrap_or_default(),
-            shell: view
-                .and_then(|view| view.shell.clone())
-                .or_else(|| text(account, "loginShell"))
                 .unwrap_or_default(),
             display_name: text(account, "displayName"),
             principal: principal(account),
@@ -706,7 +721,10 @@ fn groups(domain: &Domain, entries: &[Entry], views: &Views) -> Result<Served<St
         let aliases = chosen
             .as_deref()
             .map_or_else(Vec::new, |chosen| aliases(entry, "cn", chosen));
-        let name = view.and_then(|view| view.name.clone()).or(chosen);
+        let name = view
+            .and_then(|view| view.name.clone())
+            .or(chosen)
+            .filter(|name| !never_served(name));
         let gid = view
             .and_then(|view| view.id)
             .or_else(|| number(entry, "gidNumber"))
@@ -769,14 +787,15 @@ mod tests {
     use truenas_testkit::event_loop::{new_loop, turn_until, wait};
 
     use super::{
-        Mark, Views, changed, continues, decode_mark, encode_mark, groups, overrides, trusted_cas, users,
-        view,
+        Mark, Views, certmap_rules, changed, continues, decode_mark, encode_mark, groups, overrides,
+        trusted_cas, users, view,
     };
     use truenas_rds_common::sid::Sid;
 
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use crate::certmap::{self, Rules, Stored};
     use crate::config::Config;
     use crate::mirror::{Class, Mirror, Override};
     use crate::read::tests::entry_of;
@@ -855,6 +874,155 @@ mod tests {
         assert_eq!(staged[0].members, [Member::Dn("uid=a,dc=x".to_owned())]);
     }
 
+    /// The readers in the crate doc: a FreeIPA user and a group named `root` are passed over as one with an
+    /// id of 0 is, by the name that an ID view gives where it gives one, and an alias of that name is
+    /// dropped.
+    #[test]
+    fn nothing_named_root_is_served() {
+        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let domain = &config.domains[0];
+        let account = |dn: &str, names: &[&str], unique_id: &str, sid: &str| {
+            entry_of(
+                dn,
+                &[
+                    ("uid", names),
+                    ("uidNumber", &["5000"]),
+                    ("gidNumber", &["5000"]),
+                    ("ipaUniqueID", &[unique_id]),
+                    ("ipaNTSecurityIdentifier", &[sid]),
+                ],
+            )
+        };
+        let accounts = [
+            account("uid=root,dc=x", &["root"], "u1", "S-1-5-21-4-5-6-1001"),
+            account("uid=carol,dc=x", &["root", "carol"], "u2", "S-1-5-21-4-5-6-1002"),
+            account("uid=dave,dc=x", &["dave"], "u3", "S-1-5-21-4-5-6-1003"),
+        ];
+        let renamed = Override {
+            anchor: "u3".to_owned(),
+            name: Some("root".to_owned()),
+            ..Override::default()
+        };
+        let (found, unserved) = users(domain, &accounts, &views(&[&renamed], false)).unwrap();
+        let sid = |text: &str| text.parse::<Sid>().unwrap();
+        assert_eq!(unserved, [sid("S-1-5-21-4-5-6-1001"), sid("S-1-5-21-4-5-6-1003")]);
+        let named: Vec<(&str, &[String])> = found
+            .iter()
+            .map(|account| (account.name.as_str(), &account.aliases[..]))
+            .collect();
+        assert_eq!(named, [("carol", &[][..])]);
+        let (staged, unserved) = groups(
+            domain,
+            &[
+                entry_of(
+                    "cn=root,dc=x",
+                    &[
+                        ("cn", &["root"]),
+                        ("gidNumber", &["5000"]),
+                        ("member", &["uid=carol,dc=x"]),
+                        ("ipaNTSecurityIdentifier", &["S-1-5-21-4-5-6-1004"]),
+                    ],
+                ),
+                entry_of(
+                    "cn=ops,dc=x",
+                    &[("cn", &["root", "ops"]), ("gidNumber", &["5001"])],
+                ),
+            ],
+            &views(&[], true),
+        )
+        .unwrap();
+        assert_eq!(unserved, [sid("S-1-5-21-4-5-6-1004")]);
+        assert!(staged[0].group.is_none());
+        assert_eq!(staged[0].members, [Member::Dn("uid=carol,dc=x".to_owned())]);
+        let named = staged[1].group.as_ref().map(|group| group.name.as_str());
+        assert_eq!(named, Some("ops"));
+        assert!(staged[1].aliases.is_empty(), "{:?}", staged[1].aliases);
+    }
+
+    /// `config::Ipa`: a user has the home and the shell of its domain, `/var/empty` and `/usr/sbin/nologin`
+    /// unless set. Under `unix_nss_info` it has the directory's own, an ID view's before the entry's, where
+    /// the directory gives one that is not empty.
+    #[test]
+    fn a_users_home_and_shell_are_the_domains_unless_it_takes_the_directorys() {
+        let accounts = [
+            entry_of(
+                "uid=alice,dc=x",
+                &[
+                    ("uid", &["alice"]),
+                    ("uidNumber", &["2001"]),
+                    ("gidNumber", &["2001"]),
+                    ("homeDirectory", &["/home/alice"]),
+                    ("loginShell", &["/bin/bash"]),
+                    ("ipaUniqueID", &["u1"]),
+                ],
+            ),
+            entry_of(
+                "uid=bob,dc=x",
+                &[
+                    ("uid", &["bob"]),
+                    ("uidNumber", &["2002"]),
+                    ("gidNumber", &["2002"]),
+                    ("homeDirectory", &[""]),
+                    ("ipaUniqueID", &["u2"]),
+                ],
+            ),
+            entry_of(
+                "uid=carol,dc=x",
+                &[
+                    ("uid", &["carol"]),
+                    ("uidNumber", &["2003"]),
+                    ("gidNumber", &["2003"]),
+                    ("homeDirectory", &["/home/carol"]),
+                    ("loginShell", &["/bin/bash"]),
+                    ("ipaUniqueID", &["u3"]),
+                ],
+            ),
+        ];
+        let viewed = Override {
+            anchor: "u3".to_owned(),
+            home: Some("/home/viewed".to_owned()),
+            shell: Some("/bin/zsh".to_owned()),
+            ..Override::default()
+        };
+        let served = |settings: &str| {
+            let text = format!("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n{settings}");
+            let config = Config::parse(&text).unwrap();
+            let (found, _) = users(&config.domains[0], &accounts, &views(&[&viewed], false)).unwrap();
+            found
+                .into_iter()
+                .map(|account| {
+                    let user = account.user.unwrap();
+                    (user.name, user.home, user.shell)
+                })
+                .collect::<Vec<_>>()
+        };
+        let user = |name: &str, home: &str, shell: &str| (name.to_owned(), home.to_owned(), shell.to_owned());
+        assert_eq!(
+            served(""),
+            [
+                user("alice", "/var/empty", "/usr/sbin/nologin"),
+                user("bob", "/var/empty", "/usr/sbin/nologin"),
+                user("carol", "/var/empty", "/usr/sbin/nologin"),
+            ]
+        );
+        assert_eq!(
+            served("homedir = /mnt/tank/homes/%d/%u\nshell = /bin/sh\n"),
+            [
+                user("alice", "/mnt/tank/homes/ipa.example/alice", "/bin/sh"),
+                user("bob", "/mnt/tank/homes/ipa.example/bob", "/bin/sh"),
+                user("carol", "/mnt/tank/homes/ipa.example/carol", "/bin/sh"),
+            ]
+        );
+        assert_eq!(
+            served("homedir = /mnt/tank/homes/%d/%u\nunix_nss_info = yes\n"),
+            [
+                user("alice", "/home/alice", "/bin/bash"),
+                user("bob", "/mnt/tank/homes/ipa.example/bob", "/usr/sbin/nologin"),
+                user("carol", "/home/viewed", "/bin/zsh"),
+            ]
+        );
+    }
+
     /// The `id_override` record in the crate doc: an override of the host's view holds `:IPA:`, the domain
     /// and the entry's `ipaUniqueID` in its `ipaAnchorUUID`, and one of another domain or of an AD entry,
     /// `:SID:`, is passed over.
@@ -928,7 +1096,8 @@ mod tests {
     /// `ipaUniqueID` it names, and the rest is the directory's.
     #[test]
     fn a_view_applied() {
-        let config = Config::parse("[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\n").unwrap();
+        let text = "[cache]\npath = /c\n[domain ipa.example]\nkind = ipa\nunix_nss_info = yes\n";
+        let config = Config::parse(text).unwrap();
         let domain = &config.domains[0];
         let accounts = [
             entry_of(
@@ -992,7 +1161,7 @@ mod tests {
             shown,
             [
                 ("renamed", 5001, 1001, "/bin/zsh", "A"),
-                ("b", 1002, 1002, "", "")
+                ("b", 1002, 1002, "/usr/sbin/nologin", "")
             ]
         );
         let (staged, _) = groups(
@@ -1397,6 +1566,122 @@ mod tests {
                 "cn=CAcert,cn=ipa,cn=etc,dc=b",
                 "cn=certificates,cn=ipa,cn=etc,dc=c",
             ]
+        );
+    }
+
+    /// sssd reads an entry's `cn`, priority, matching rule and mapping rule as attributes of one value. Where
+    /// an entry gives two it keeps the rules that it had, which the cache cannot know, so the rules are
+    /// unreadable. A rule without a priority has the lowest, as sss-certmap(5) says under PRIORITY, and
+    /// `noSuchObject` of RFC 4511 §4.1.9 and Appendix A.1 is a domain without rules.
+    #[test]
+    fn the_certificate_mapping_rules_of_a_domain() {
+        let Some(mut lp) = new_loop() else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut asked = Vec::new();
+            while let Some(bytes) = truenas_testkit::ber_message(&mut stream) {
+                let message = Message::decode(&bytes).unwrap();
+                let Op::SearchRequest(request) = &message.op else {
+                    break;
+                };
+                let base = request.base.to_string();
+                let answer = |op| Message {
+                    id: message.id,
+                    op,
+                    controls: Vec::new(),
+                };
+                let done = |code| answer(Op::SearchResultDone(LdapResult::new(code)));
+                let rule = |attributes: &[(&'static str, &[&'static str])]| {
+                    answer(found("cn=r,cn=certmaprules,cn=certmap,dc=x", attributes))
+                };
+                let out = match base.as_str() {
+                    "cn=certmap,dc=a" => vec![
+                        rule(&[
+                            ("cn", &["first"]),
+                            ("ipaCertMapPriority", &["7"]),
+                            ("ipaCertMapMatchRule", &["<ISSUER>CN=CA"]),
+                            ("ipaCertMapMapRule", &["(mail={subject_rfc822_name})"]),
+                            ("associatedDomain", &["ipa.example", "ad.example"]),
+                        ]),
+                        rule(&[("cn", &["second"])]),
+                        done(ResultCode::SUCCESS),
+                    ],
+                    "cn=certmap,dc=b" => vec![done(ResultCode::NO_SUCH_OBJECT)],
+                    "cn=certmap,dc=c" => vec![done(ResultCode::SUCCESS)],
+                    "cn=certmap,dc=d" => {
+                        vec![rule(&[("cn", &["first", "alias"])]), done(ResultCode::SUCCESS)]
+                    }
+                    "cn=certmap,dc=e" => vec![
+                        rule(&[("cn", &["first"]), ("ipaCertMapPriority", &["1", "2"])]),
+                        done(ResultCode::SUCCESS),
+                    ],
+                    "cn=certmap,dc=f" => vec![
+                        rule(&[
+                            ("cn", &["first"]),
+                            ("ipaCertMapMatchRule", &["<ISSUER>CN=CA", "<ISSUER>CN=B"]),
+                        ]),
+                        done(ResultCode::SUCCESS),
+                    ],
+                    "cn=certmap,dc=g" => vec![
+                        rule(&[("cn", &["first"]), ("ipaCertMapMapRule", &["(uid=a)", "(uid=b)"])]),
+                        done(ResultCode::SUCCESS),
+                    ],
+                    _ => vec![rule(&[("ipaCertMapPriority", &["1"])]), done(ResultCode::SUCCESS)],
+                };
+                asked.push(base.clone());
+                for message in out {
+                    stream.write_all(&message.encode()).unwrap();
+                }
+            }
+            asked
+        });
+        let url: Url = format!("ldap://127.0.0.1:{port}").parse().unwrap();
+        let ldap: Ldap = wait(&mut lp, |lp, answer| {
+            Ldap::connect(lp, &Resolver::new(Vec::new()), &url, None, move |lp, ldap| {
+                answer(lp, ldap.unwrap())
+            });
+        });
+        let read = |lp: &mut Loop, base: &'static str| {
+            wait(lp, |lp, answer| {
+                certmap_rules(lp, ldap, base, Box::new(move |lp, rules| answer(lp, rules)))
+            })
+            .unwrap()
+        };
+        let rules = |lp: &mut Loop, base: &'static str| certmap::decode(&read(lp, base)).unwrap();
+        assert_eq!(
+            rules(&mut lp, "dc=a"),
+            Rules::Read(vec![
+                Stored {
+                    name: "first".to_owned(),
+                    priority: 7,
+                    matching: Some("<ISSUER>CN=CA".to_owned()),
+                    mapping: Some("(mail={subject_rfc822_name})".to_owned()),
+                    domains: vec!["ipa.example".to_owned(), "ad.example".to_owned()],
+                },
+                Stored {
+                    name: "second".to_owned(),
+                    priority: u32::MAX,
+                    matching: None,
+                    mapping: None,
+                    domains: Vec::new(),
+                },
+            ])
+        );
+        assert_eq!(read(&mut lp, "dc=b"), Vec::<u8>::new());
+        assert_eq!(read(&mut lp, "dc=c"), Vec::<u8>::new());
+        for base in ["dc=d", "dc=e", "dc=f", "dc=g", "dc=h"] {
+            assert_eq!(rules(&mut lp, base), Rules::Unreadable, "{base}");
+        }
+        ldap.unbind(&mut lp);
+        turn_until(&mut lp, Duration::from_secs(60), || server.is_finished());
+        assert_eq!(
+            server.join().unwrap(),
+            ["a", "b", "c", "d", "e", "f", "g", "h"].map(|domain| format!("cn=certmap,dc={domain}"))
         );
     }
 

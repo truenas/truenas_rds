@@ -14,10 +14,12 @@ use truenas_xdr::Strictness;
 
 use super::{
     Callback, Fetched, Slot, aliases, certificate_keys, dn_key, each_batch, entry_name, follow_renames,
-    follows_renames, into_mirror, later, mappings, mirrored, number, present, seconds, stream, text, texts,
+    follows_renames, into_mirror, later, mappings, mirrored, never_served, number, present, seconds, stream,
+    text, texts,
 };
 use crate::config::{Domain, Kind, LdapSchema};
 use crate::error::{Error, Result};
+use crate::map::sss_home;
 use crate::mirror::{Class, Mirror};
 use crate::model::{Group, Identity, User, Uuid};
 use crate::store::{Account, Member, Staged, Staging};
@@ -376,10 +378,11 @@ fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<Account>> {
     };
     let map = &settings.map;
     let served = |id: u32| id >= settings.min_id;
+    let own = |given: Option<String>| given.filter(|value| settings.unix_nss_info && !value.is_empty());
     let mut users = Vec::new();
     for account in accounts {
         let (Some(name), Some(uid), Some(gid)) = (
-            entry_name(account, &map.user_name),
+            entry_name(account, &map.user_name).filter(|name| !never_served(name)),
             number(account, &map.user_uid),
             number(account, &map.user_gid),
         ) else {
@@ -391,14 +394,15 @@ fn users(domain: &Domain, accounts: &[Entry]) -> Result<Vec<Account>> {
         let aliases = aliases(account, &map.user_name, &name);
         let user = User {
             domain: domain.name.clone(),
+            home: own(text(account, &map.user_home_directory))
+                .unwrap_or_else(|| sss_home(&settings.homedir, &domain.name, &name)),
+            shell: own(text(account, &map.user_shell)).unwrap_or_else(|| settings.shell.clone()),
             name,
             uid,
             gid,
             gecos: text(account, &map.user_gecos)
                 .or_else(|| text(account, "cn"))
                 .unwrap_or_default(),
-            home: text(account, &map.user_home_directory).unwrap_or_default(),
-            shell: text(account, &map.user_shell).unwrap_or_default(),
             display_name: None,
             principal: None,
             identity: Identity::Ldap {
@@ -426,9 +430,9 @@ fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
     for entry in entries {
         let members = texts(entry, &map.group_member)
             .into_iter()
-            .map(|member| match settings.schema {
-                LdapSchema::Rfc2307 => Member::Name(member),
-                LdapSchema::Rfc2307bis => Member::Dn(dn_key(&member)),
+            .filter_map(|member| match settings.schema {
+                LdapSchema::Rfc2307 => Some(member).filter(|name| !never_served(name)).map(Member::Name),
+                LdapSchema::Rfc2307bis => Some(Member::Dn(dn_key(&member))),
             })
             .collect();
         let gid = number(entry, &map.group_gid).filter(|gid| *gid >= settings.min_id);
@@ -436,7 +440,7 @@ fn groups(domain: &Domain, entries: &[Entry]) -> Result<Vec<Staged>> {
         let aliases = name
             .as_deref()
             .map_or_else(Vec::new, |name| aliases(entry, "cn", name));
-        let group = match (name, gid) {
+        let group = match (name.filter(|name| !never_served(name)), gid) {
             (Some(name), Some(gid)) => Some(Group {
                 domain: domain.name.clone(),
                 name,
@@ -589,6 +593,137 @@ mod tests {
         )
         .unwrap();
         assert_eq!(staged[0].aliases, ["staff"]);
+    }
+
+    /// The readers in the crate doc: a user and a group named `root` are passed over, an alias of that name
+    /// is dropped, and so is a member that a group of RFC 2307 gives by that name. A name is matched exactly.
+    #[test]
+    fn nothing_named_root_is_served() {
+        let text = "[cache]\npath = /c\n[domain ldap.example]\nkind = ldap\nuris = ldap://127.0.0.1:389\n\
+                    schema = rfc2307\n";
+        let config = Config::parse(text).unwrap();
+        let domain = &config.domains[0];
+        let ids = [("uidNumber", &["5000"][..]), ("gidNumber", &["5000"][..])];
+        let account = |dn: &str, names: &[&str]| entry_of(dn, &[[("uid", names)].as_slice(), &ids].concat());
+        let found = users(
+            domain,
+            &[
+                account("uid=root,dc=x", &["root"]),
+                account("uid=Root,dc=x", &["Root"]),
+                account("uid=carol,dc=x", &["root", "carol", "cee"]),
+            ],
+        )
+        .unwrap();
+        let named: Vec<(&str, &[String])> = found
+            .iter()
+            .map(|account| (account.name.as_str(), &account.aliases[..]))
+            .collect();
+        let cee = ["cee".to_owned()];
+        assert_eq!(named, [("Root", &[][..]), ("carol", &cee[..])]);
+        let staged = groups(
+            domain,
+            &[
+                entry_of(
+                    "cn=root,dc=x",
+                    &[
+                        ("cn", &["root"]),
+                        ("gidNumber", &["5000"]),
+                        ("memberUid", &["carol"]),
+                    ],
+                ),
+                entry_of(
+                    "cn=ops,dc=x",
+                    &[
+                        ("cn", &["root", "ops"]),
+                        ("gidNumber", &["5001"]),
+                        ("memberUid", &["root", "carol", "Root"]),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(staged[0].group.is_none());
+        assert_eq!(staged[0].members, [Member::Name("carol".to_owned())]);
+        let named = staged[1].group.as_ref().map(|group| group.name.as_str());
+        assert_eq!(named, Some("ops"));
+        assert!(staged[1].aliases.is_empty(), "{:?}", staged[1].aliases);
+        assert_eq!(
+            staged[1].members,
+            [Member::Name("carol".to_owned()), Member::Name("Root".to_owned())]
+        );
+    }
+
+    /// `config::Ldap`: a user has the home and the shell of its domain, `/var/empty` and `/usr/sbin/nologin`
+    /// unless set, and under `unix_nss_info` the directory's own where it gives one that is not empty, from
+    /// the attributes that the domain names.
+    #[test]
+    fn a_users_home_and_shell_are_the_domains_unless_it_takes_the_directorys() {
+        let accounts = [
+            entry_of(
+                "uid=alice,dc=x",
+                &[
+                    ("uid", &["alice"]),
+                    ("uidNumber", &["2001"]),
+                    ("gidNumber", &["2001"]),
+                    ("homeDirectory", &["/home/alice"]),
+                    ("loginShell", &["/bin/bash"]),
+                    ("unixHome", &["/srv/alice"]),
+                ],
+            ),
+            entry_of(
+                "uid=bob,dc=x",
+                &[
+                    ("uid", &["bob"]),
+                    ("uidNumber", &["2002"]),
+                    ("gidNumber", &["2002"]),
+                    ("loginShell", &[""]),
+                ],
+            ),
+        ];
+        let served = |settings: &str| {
+            let text = format!(
+                "[cache]\npath = /c\n[domain ldap.example]\nkind = ldap\nuris = ldap://127.0.0.1:389\n\
+                 {settings}"
+            );
+            let config = Config::parse(&text).unwrap();
+            users(&config.domains[0], &accounts)
+                .unwrap()
+                .into_iter()
+                .map(|account| {
+                    let user = account.user.unwrap();
+                    (user.name, user.home, user.shell)
+                })
+                .collect::<Vec<_>>()
+        };
+        let user = |name: &str, home: &str, shell: &str| (name.to_owned(), home.to_owned(), shell.to_owned());
+        assert_eq!(
+            served(""),
+            [
+                user("alice", "/var/empty", "/usr/sbin/nologin"),
+                user("bob", "/var/empty", "/usr/sbin/nologin"),
+            ]
+        );
+        assert_eq!(
+            served("homedir = /mnt/tank/people/%d/%u\nshell = /bin/sh\n"),
+            [
+                user("alice", "/mnt/tank/people/ldap.example/alice", "/bin/sh"),
+                user("bob", "/mnt/tank/people/ldap.example/bob", "/bin/sh"),
+            ]
+        );
+        assert_eq!(
+            served("shell = /bin/sh\nunix_nss_info = yes\n"),
+            [
+                user("alice", "/home/alice", "/bin/bash"),
+                user("bob", "/var/empty", "/bin/sh"),
+            ]
+        );
+        assert_eq!(
+            served("unix_nss_info = yes\nuser_home_directory = unixHome\n"),
+            [
+                user("alice", "/srv/alice", "/bin/bash"),
+                user("bob", "/var/empty", "/usr/sbin/nologin"),
+            ]
+        );
     }
 
     /// RFC 4514 §3, which lets a reader take forms other than the ones it writes: an entry whose RDN a server

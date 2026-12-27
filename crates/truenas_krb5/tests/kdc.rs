@@ -582,7 +582,7 @@ fn plugin(interface: &str, module: &str) -> bool {
         .flatten()
         .any(|entry| entry.path().join(&file).exists())
         || Path::new("/usr/lib").join(&file).exists();
-    if !found && std::env::var_os(REQUIRE_PLUGINS).is_some() {
+    if !found && std::env::var_os(REQUIRE_PLUGINS).is_some_and(|v| v == "1") {
         panic!("{REQUIRE_PLUGINS} is set but the {module} plugin of libkrb5 is not installed");
     }
     found

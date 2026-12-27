@@ -26,11 +26,12 @@ pub fn run_tag() -> &'static str {
     })
 }
 
-/// The variable that bounds how many seconds a live suite waits for a build or a refresh of the cache, 120
-/// unless set.
+/// The variable that bounds how many seconds a live suite waits for a build or a refresh of the cache and for
+/// an answer of winbindd, 120 unless set.
 pub const BUILD_LIMIT: &str = "TRUENAS_DS_BUILD_LIMIT";
 
-/// How long a live suite waits for a build or a refresh of the cache, from [`BUILD_LIMIT`].
+/// How long a live suite waits for a build or a refresh of the cache and for an answer of winbindd, from
+/// [`BUILD_LIMIT`].
 pub fn build_limit() -> std::time::Duration {
     let secs = match std::env::var(BUILD_LIMIT) {
         Ok(secs) => secs

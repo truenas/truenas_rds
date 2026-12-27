@@ -24,8 +24,6 @@ use crate::mirror::{Class, Mirror, Mirrored};
 use crate::model::{Group, Identity, User};
 use crate::store::{Account, Member, Staged, Staging};
 
-const SHELL: &str = "/bin/sh";
-
 const GROUP_TYPE_SECURITY_ENABLED: u32 = 0x8000_0000;
 
 const DOMAIN_USER_RID_GUEST: u32 = 0x1f5;
@@ -953,7 +951,7 @@ fn user(
     let from_directory =
         |name: fn(&Attributes) -> &String| nss_info.and_then(|names| text(&account.entry, name(names)));
     let home = from_directory(|names| &names.home).unwrap_or_else(|| ad.homedir.clone());
-    let shell = from_directory(|names| &names.shell).unwrap_or_else(|| SHELL.to_owned());
+    let shell = from_directory(|names| &names.shell).unwrap_or_else(|| ad.shell.clone());
     let expand = |what: &str, template: &str| {
         winbind_template(template, &ad.netbios_name, &account.account).map_err(|letter| Error::Mapping {
             domain: domain.name.clone(),
@@ -1501,6 +1499,84 @@ mod tests {
         assert!(reason.contains("home") && reason.contains("%N"), "{reason}");
         let (_, reason) = refused(read("/home/%U", "/bin/%h"));
         assert!(reason.contains("shell") && reason.contains("%h"), "{reason}");
+    }
+
+    /// `config::Ad::homedir`, `config::Ad::shell` and `unix_nss_info` of `config::Idmap::Ad`: a user has the
+    /// home and the shell of its domain, `/var/empty` and `/usr/sbin/nologin` unless set, and the directory's
+    /// own only under `unix_nss_info` and where the directory holds them.
+    #[test]
+    fn a_users_home_and_shell_are_the_domains_unless_it_takes_the_directorys() {
+        let names = Attributes {
+            uid: "uidNumber".to_owned(),
+            gid: "gidNumber".to_owned(),
+            home: "unixHomeDirectory".to_owned(),
+            shell: "loginShell".to_owned(),
+            gecos: "gecos".to_owned(),
+        };
+        let sid = DOMAIN.parse().unwrap();
+        let served = |settings: &str, names: Option<&Attributes>| {
+            let (domain, ad) = domain(settings);
+            let bob = principal(
+                1001,
+                "Bob",
+                &[
+                    ("uidNumber", "11001"),
+                    ("unixHomeDirectory", "/home/bob"),
+                    ("loginShell", "/bin/bash"),
+                ],
+            );
+            let eve = principal(1002, "Eve", &[("uidNumber", "11002")]);
+            let groups = vec![principal(
+                513,
+                "Domain Users",
+                &[("groupType", "-2147483646"), ("gidNumber", "10513")],
+            )];
+            let found = entries(&domain, &ad, names, &sid, vec![bob, eve], groups).unwrap();
+            found
+                .users
+                .into_iter()
+                .map(|user| (user.name, user.home, user.shell))
+                .collect::<Vec<_>>()
+        };
+        let user = |name: &str, home: &str, shell: &str| (name.to_owned(), home.to_owned(), shell.to_owned());
+        assert_eq!(
+            served("idmap = rid\nrange = 10000-19999\n", None),
+            [
+                user("AD\\bob", "/var/empty", "/usr/sbin/nologin"),
+                user("AD\\eve", "/var/empty", "/usr/sbin/nologin"),
+            ]
+        );
+        assert_eq!(
+            served(
+                "idmap = rid\nrange = 10000-19999\nhomedir = /mnt/tank/homes/%D/%U\nshell = /bin/sh\n",
+                None
+            ),
+            [
+                user("AD\\bob", "/mnt/tank/homes/AD/bob", "/bin/sh"),
+                user("AD\\eve", "/mnt/tank/homes/AD/eve", "/bin/sh"),
+            ]
+        );
+        assert_eq!(
+            served(
+                "idmap = ad\nrange = 10000-19999\nschema_mode = rfc2307\nshell = /bin/sh\n",
+                Some(&names)
+            ),
+            [
+                user("AD\\bob", "/var/empty", "/bin/sh"),
+                user("AD\\eve", "/var/empty", "/bin/sh"),
+            ]
+        );
+        assert_eq!(
+            served(
+                "idmap = ad\nrange = 10000-19999\nschema_mode = rfc2307\nunix_nss_info = yes\n\
+                 homedir = /mnt/tank/homes/%D/%U\n",
+                Some(&names)
+            ),
+            [
+                user("AD\\bob", "/home/bob", "/bin/bash"),
+                user("AD\\eve", "/mnt/tank/homes/AD/eve", "/usr/sbin/nologin"),
+            ]
+        );
     }
 
     /// The doc of `User::principal`: an Active Directory user's principal is its account name as the

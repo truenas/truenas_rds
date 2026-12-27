@@ -46,12 +46,16 @@ fn every_option_of_every_kind() {
                 unix_primary_group = yes\n\
                 unix_nss_info = true\n\
                 homedir = /mnt/tank/homes/%D/%U\n\
+                shell = /usr/bin/zsh\n\
                 \n\
                 [domain ipa.example]\n\
                 kind = ipa\n\
                 realm = IPA.EXAMPLE\n\
                 servers = server1.ipa.example, server2.ipa.example\n\
                 base = dc=ipa,dc=example\n\
+                homedir = /mnt/tank/homes/%d/%u\n\
+                shell = /bin/bash\n\
+                unix_nss_info = yes\n\
                 \n\
                 [domain ldap.example]\n\
                 kind = ldap\n\
@@ -78,6 +82,9 @@ fn every_option_of_every_kind() {
                 start_tls = on\n\
                 validate_certificates = no\n\
                 min_id = 2000\n\
+                homedir = /mnt/tank/people/%d/%u\n\
+                shell = /bin/sh\n\
+                unix_nss_info = on\n\
                 \n";
     let config = Config::parse(text).unwrap();
     assert_eq!(
@@ -128,6 +135,7 @@ fn every_option_of_every_kind() {
         }
     );
     assert_eq!(settings.homedir, "/mnt/tank/homes/%D/%U");
+    assert_eq!(settings.shell, "/usr/bin/zsh");
 
     let ipa = &config.domains[1];
     assert_eq!(ipa.credentials, Credentials::default());
@@ -137,6 +145,14 @@ fn every_option_of_every_kind() {
     assert_eq!(settings.realm, "IPA.EXAMPLE");
     assert_eq!(settings.servers, ["server1.ipa.example", "server2.ipa.example"]);
     assert_eq!(settings.base, "dc=ipa,dc=example");
+    assert_eq!(
+        (
+            settings.homedir.as_str(),
+            settings.shell.as_str(),
+            settings.unix_nss_info
+        ),
+        ("/mnt/tank/homes/%d/%u", "/bin/bash", true)
+    );
 
     let ldap = &config.domains[2];
     assert!(!ldap.enumerate);
@@ -174,6 +190,14 @@ fn every_option_of_every_kind() {
     assert!(settings.start_tls);
     assert!(!settings.validate_certificates);
     assert_eq!(settings.min_id, 2000);
+    assert_eq!(
+        (
+            settings.homedir.as_str(),
+            settings.shell.as_str(),
+            settings.unix_nss_info
+        ),
+        ("/mnt/tank/people/%d/%u", "/bin/sh", true)
+    );
 }
 
 #[test]
@@ -207,12 +231,17 @@ fn the_defaults() {
         }
     );
     assert_eq!(ad.homedir, "/var/empty");
+    assert_eq!(ad.shell, "/usr/sbin/nologin");
     let Kind::Ipa(ipa) = &config.domains[1].kind else {
         panic!()
     };
     assert_eq!(ipa.realm, "IPA.EXAMPLE");
     assert!(ipa.servers.is_empty());
     assert_eq!(ipa.base, "dc=ipa,dc=example");
+    assert_eq!(
+        (ipa.homedir.as_str(), ipa.shell.as_str(), ipa.unix_nss_info),
+        ("/var/empty", "/usr/sbin/nologin", false)
+    );
     let Kind::Ldap(ldap) = &config.domains[2].kind else {
         panic!()
     };
@@ -239,6 +268,10 @@ fn the_defaults() {
     assert!(!ldap.start_tls);
     assert!(ldap.validate_certificates);
     assert_eq!(ldap.min_id, 1000);
+    assert_eq!(
+        (ldap.homedir.as_str(), ldap.shell.as_str(), ldap.unix_nss_info),
+        ("/var/empty", "/usr/sbin/nologin", false)
+    );
     let Kind::Ldap(bis) = &config.domains[3].kind else {
         panic!()
     };
@@ -285,6 +318,7 @@ fn mistakes_are_refused() {
     let at = |section: &str, option: Option<&str>| (Some(section.to_owned()), option.map(str::to_owned));
     let ad = "domain ad.example";
     let ldap = "[cache]\npath = /c\n[domain l.example]\nkind = ldap\nuris = ldap://x\n";
+    let ipa = "[cache]\npath = /c\n[domain i.example]\nkind = ipa\n";
     for (text, expected) in [
         (
             "[domain ad.example]\nkind = ipa\n".to_owned(),
@@ -393,8 +427,48 @@ fn mistakes_are_refused() {
             at(ad, Some("expand_groups")),
         ),
         (
-            format!("{domain}range = 5-9\nshell = /bin/sh\n"),
+            format!("{domain}range = 5-9\nshell = bin/sh\n"),
             at(ad, Some("shell")),
+        ),
+        (
+            format!("{domain}range = 5-9\nshell = /bin/%s\n"),
+            at(ad, Some("shell")),
+        ),
+        (
+            format!("{domain}range = 5-9\nshell = /bin/a shell\n"),
+            at(ad, Some("shell")),
+        ),
+        (
+            format!("{ipa}homedir = /home/%D/%U\n"),
+            at("domain i.example", Some("homedir")),
+        ),
+        (
+            format!("{ipa}homedir = /home/%u\n"),
+            at("domain i.example", Some("homedir")),
+        ),
+        (
+            format!("{ipa}homedir = /home/%d/%u/files\n"),
+            at("domain i.example", Some("homedir")),
+        ),
+        (
+            format!("{ipa}shell = sh\n"),
+            at("domain i.example", Some("shell")),
+        ),
+        (
+            format!("{ipa}unix_nss_info = perhaps\n"),
+            at("domain i.example", Some("unix_nss_info")),
+        ),
+        (
+            format!("{ldap}homedir = home/%d/%u\n"),
+            at("domain l.example", Some("homedir")),
+        ),
+        (
+            format!("{ldap}homedir = /home/%%d/%d/%u\n"),
+            at("domain l.example", Some("homedir")),
+        ),
+        (
+            format!("{ldap}shell = /bin/%u\n"),
+            at("domain l.example", Some("shell")),
         ),
         (
             format!("{domain}range = 5-9\nbase = dc=ad,dc=example\n"),
@@ -641,7 +715,8 @@ fn trusted_domains() {
                 [domain ad.example]\nkind = ad\nnetbios_name = AD\nidmap = rid\nrange = 100-199\n\
                 trusted_domains = yes\n\
                 [trusted brook]\nidmap = rid\nrange = 200-299\n\
-                [trusted DARVO]\nidmap = ad\nrange = 300-399\nschema_mode = sfu\nenumerate = no\n";
+                [trusted DARVO]\nidmap = ad\nrange = 300-399\nschema_mode = sfu\nenumerate = no\n\
+                homedir = /mnt/tank/darvo/%D/%U\nshell = /bin/sh\n";
     let config = Config::parse(text).unwrap();
     let Kind::Ad(ad) = &config.domains[0].kind else {
         panic!()
@@ -656,6 +731,8 @@ fn trusted_domains() {
                 idmap: Idmap::Rid {
                     range: IdRange { low: 200, high: 299 },
                 },
+                homedir: None,
+                shell: None,
             },
             Trusted {
                 netbios_name: "DARVO".to_owned(),
@@ -666,6 +743,8 @@ fn trusted_domains() {
                     unix_primary_group: false,
                     unix_nss_info: false,
                 },
+                homedir: Some("/mnt/tank/darvo/%D/%U".to_owned()),
+                shell: Some("/bin/sh".to_owned()),
             },
         ]
     );
@@ -711,6 +790,14 @@ fn trusted_domain_mistakes_are_refused() {
         (
             format!("{with_trusts}[trusted BROOK]\nidmap = rid\nrange = 200-299\nschema_mode = sfu\n"),
             at("trusted BROOK", Some("schema_mode")),
+        ),
+        (
+            format!("{with_trusts}[trusted BROOK]\nidmap = rid\nrange = 200-299\nhomedir = /home/%d/%u\n"),
+            at("trusted BROOK", Some("homedir")),
+        ),
+        (
+            format!("{with_trusts}[trusted BROOK]\nidmap = rid\nrange = 200-299\nshell = sh\n"),
+            at("trusted BROOK", Some("shell")),
         ),
     ] {
         assert_eq!(refusal(&text), expected, "{text}");

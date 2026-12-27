@@ -110,8 +110,9 @@ fn host_port(authority: &str, start: usize) -> Result<(String, Option<u16>)> {
     let port = match port {
         None => None,
         Some(port) => Some(
-            port.parse::<u16>()
-                .ok()
+            Some(port)
+                .filter(|port| port.bytes().all(|digit| digit.is_ascii_digit()))
+                .and_then(|port| port.parse::<u16>().ok())
                 .filter(|port| *port != 0)
                 .ok_or(syntax(start + authority.len() - port.len()))?,
         ),
@@ -127,6 +128,7 @@ fn percent_decode(text: &str, start: usize) -> Result<Vec<u8>> {
         if bytes[i] == b'%' {
             let pair = bytes
                 .get(i + 1..i + 3)
+                .filter(|pair| pair.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|pair| std::str::from_utf8(pair).ok())
                 .and_then(|pair| u8::from_str_radix(pair, 16).ok())
                 .ok_or(Error::Syntax {
@@ -203,6 +205,21 @@ mod tests {
         assert_eq!(parse("ldapi://%2Frun%2Fldapi").unwrap().host(), None);
     }
 
+    /// RFC 3986 §2.1: a percent-encoded octet is `%` and two hexadecimal digits, so a sign is no digit.
+    #[test]
+    fn rfc3986_2_1_a_percent_encoding_is_two_hexadecimal_digits() {
+        for url in ["ldapi://a%+f", "ldapi://a%+2b", "ldapi://a%-1"] {
+            match parse(url) {
+                Err(Error::Syntax { at, .. }) => assert_eq!(at, 9, "{url}"),
+                other => panic!("{url}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            parse("ldapi://a%2f%2Bb").unwrap(),
+            Url::Ldapi { path: "a/+b".into() }
+        );
+    }
+
     /// RFC 3986 §3.2.2, which writes an IPv6 address in brackets.
     #[test]
     fn rfc3986_3_2_2_an_ipv6_address_needs_its_brackets() {
@@ -211,6 +228,21 @@ mod tests {
             ("ldaps://2001:db8::1:636", 13),
             ("ldap://::1", 7),
             ("ldap://dc:389:389", 10),
+        ] {
+            match parse(url) {
+                Err(Error::Syntax { at, .. }) => assert_eq!(at, stop, "{url}"),
+                other => panic!("{url}: {other:?}"),
+            }
+        }
+    }
+
+    /// RFC 3986 §3.2.3: a port is decimal digits alone, so a sign is no part of one.
+    #[test]
+    fn rfc3986_3_2_3_a_port_is_digits_alone() {
+        for (url, stop) in [
+            ("ldap://dc:+389", 10),
+            ("ldaps://dc:+636", 11),
+            ("ldap://[2001:db8::1]:+389", 21),
         ] {
             match parse(url) {
                 Err(Error::Syntax { at, .. }) => assert_eq!(at, stop, "{url}"),

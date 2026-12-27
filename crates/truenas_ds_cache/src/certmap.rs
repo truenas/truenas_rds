@@ -299,6 +299,7 @@ enum Part {
 struct Pattern {
     regex: Regex,
     ascii: bool,
+    anchored: bool,
 }
 
 #[derive(Debug)]
@@ -695,7 +696,7 @@ fn until_nul(bytes: &[u8]) -> &[u8] {
 
 impl Pattern {
     fn test(&self, text: &[u8]) -> Option<bool> {
-        if self.ascii && !text.is_ascii() {
+        if (self.ascii && !text.is_ascii()) || (self.anchored && text.contains(&b'\n')) {
             return None;
         }
         Some(self.regex.is_match(std::str::from_utf8(text).ok()?))
@@ -708,6 +709,7 @@ fn pattern(text: &str) -> Option<Pattern> {
         at: 0,
         out: String::from("(?s)"),
         ascii: false,
+        anchored: false,
     };
     parser.alternation()?;
     if parser.at != parser.chars.len() {
@@ -716,6 +718,7 @@ fn pattern(text: &str) -> Option<Pattern> {
     Some(Pattern {
         regex: Regex::new(&parser.out).ok()?,
         ascii: parser.ascii,
+        anchored: parser.anchored,
     })
 }
 
@@ -724,6 +727,7 @@ struct Posix {
     at: usize,
     out: String,
     ascii: bool,
+    anchored: bool,
 }
 
 impl Posix {
@@ -776,6 +780,7 @@ impl Posix {
             '^' | '$' => {
                 self.at += 1;
                 self.out.push(c);
+                self.anchored = true;
                 false
             }
             '[' => {
@@ -1047,7 +1052,9 @@ fn extended_field(name: &str, attribute: Option<&str>, conversion: Option<&str>)
                 Some(at) => (&conversion[..at], Some(&conversion[at + 1..])),
                 None => (conversion, None),
             };
-            MessageDigest::from_name(digest)?;
+            if !listed_digest(digest) {
+                return None;
+            }
             Some(Field::Digest(digest.to_owned(), hex_flags(flags)?))
         }
         "subject_dn_component" | "issuer_dn_component" if conversion.is_none() => {
@@ -1073,6 +1080,25 @@ fn extended_field(name: &str, attribute: Option<&str>, conversion: Option<&str>)
         },
         _ => None,
     }
+}
+
+fn listed_digest(name: &str) -> bool {
+    const ALIASES: [&str; 4] = ["ssl3-md5", "ssl3-sha1", "ripemd", "rmd160"];
+    if name.to_ascii_lowercase().contains("rsa") {
+        return false;
+    }
+    let Some(digest) = MessageDigest::from_name(name) else {
+        return false;
+    };
+    let nid = digest.type_();
+    let listed = [nid.long_name().ok(), nid.short_name().ok()]
+        .into_iter()
+        .flatten()
+        .chain(ALIASES)
+        .any(|known| known.eq_ignore_ascii_case(name));
+    let fetched = hash(digest, &[]).is_ok();
+    drop(openssl::error::ErrorStack::get());
+    listed && fetched
 }
 
 fn c_number(text: &str) -> Option<i32> {
@@ -2025,6 +2051,26 @@ mod tests {
         assert!(mapping_rule("LDAPU1:(a={cert!nosuchdigest})").is_none());
     }
 
+    // sss-certmap(5), MAPPING RULE, LDAPU1 extension: the digest of {cert!digest} is one that OpenSSL
+    // supports. sssd takes it from the names that OpenSSL lists for its digests, in either case, and leaves
+    // out the names of RSA signatures. A name that only a provider gives a digest, such as SHA2-256, is not
+    // listed.
+    #[test]
+    fn a_digest_is_one_of_the_names_that_sssd_lists() {
+        for listed in ["sha256", "SHA256", "sha1", "sha512_u", "SHA3-256_cr", "ssl3-sha1"] {
+            assert!(
+                mapping_rule(&format!("LDAPU1:(a={{cert!{listed}}})")).is_some(),
+                "{listed}"
+            );
+        }
+        for unlisted in ["RSA-SHA256", "sha256WithRSAEncryption", "SHA2-256", "SHA-256"] {
+            assert!(
+                mapping_rule(&format!("LDAPU1:(a={{cert!{unlisted}}})")).is_none(),
+                "{unlisted}"
+            );
+        }
+    }
+
     fn alice_der(content: &Content) -> Vec<u8> {
         content.der.clone()
     }
@@ -2145,6 +2191,22 @@ mod tests {
         assert_eq!(pattern("[^,]+").unwrap().test("é".as_bytes()), None);
         assert_eq!(pattern("é").unwrap().test("xéx".as_bytes()), Some(true));
         assert_eq!(pattern("a&&b|[a&&b]").unwrap().test(b"&"), Some(true));
+    }
+
+    // regex(7): without REG_NEWLINE a line feed is an ordinary character. glibc's matcher still lets an
+    // anchor inside a pattern stand beside one, so "$." matches a lone line feed there and "a.^b" matches
+    // "a\nb".
+    #[test]
+    fn an_anchor_over_a_text_with_a_line_feed_is_unknown() {
+        for anchored in ["$.", ".^", "a$.b", "a.^b", "^a$", "(^a|b$)"] {
+            let pattern = pattern(anchored).unwrap();
+            assert_eq!(pattern.test(b"\n"), None, "{anchored}");
+            assert_eq!(pattern.test(b"a\nb"), None, "{anchored}");
+        }
+        assert_eq!(pattern("a$.b").unwrap().test(b"a.b"), Some(false));
+        assert_eq!(pattern("^a$").unwrap().test(b"a"), Some(true));
+        assert_eq!(pattern("a\\$b").unwrap().test(b"a$b\n"), Some(true));
+        assert_eq!(pattern("[$^]").unwrap().test(b"^\n"), Some(true));
     }
 
     fn rule(priority: u32, matching: &str, mapping: &str, domains: &[&str]) -> Stored {

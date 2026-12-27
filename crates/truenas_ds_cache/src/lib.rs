@@ -3,16 +3,18 @@
 
 //! A cache of the users and groups of Active Directory, FreeIPA and generic LDAP domains.
 //!
-//! A build reads each domain's directory over LDAP and computes every name and id the way the domain's
-//! daemon does, from the settings that the [configuration](config) gives for the domain. winbindd serves
-//! Active Directory and sssd serves the others. The build asks neither daemon for its entries, so neither
-//! carries the load of a large domain. A [`build`] puts the pages of each search into the [store](Cache)'s
-//! mirror of each directory in batches as they come, so it never holds a directory whole. It derives the
-//! cache from the mirror a batch at a time, checks a few users of each domain against the daemon, and then
-//! makes the cache the one that readers see in one LMDB transaction. A [`refresh`] reads only what changed in
-//! each directory since the last read, checks for removed entries at an interval, and derives the cache again
-//! where anything changed. Both run on the caller's loop of `truenas_rds_common` and answer through a
-//! callback, and their blocking steps run on the loop's pool.
+//! A build reads each domain's directory over LDAP and computes every name and id the way the domain's daemon
+//! does, from the settings that the [configuration](config) gives for the domain. winbindd serves Active
+//! Directory and sssd serves the others. The build asks neither daemon for its entries, so neither carries
+//! the load of a large domain. A user's home and shell are `/var/empty` and `/usr/sbin/nologin` unless the
+//! configuration gives the user's domain others or has it take the directory's own. A [`build`] puts the
+//! pages of each search into the [store](Cache)'s mirror of each directory in batches as they come, so it
+//! never holds a directory whole. It derives the cache from the mirror a batch at a time, checks a few users
+//! of each domain against the daemon, and then makes the cache the one that readers see in one LMDB
+//! transaction. A [`refresh`] reads only what changed in each directory since the last read, checks for
+//! removed entries at an interval, and derives the cache again where anything changed. Both run on the
+//! caller's loop of `truenas_rds_common` and answer through a callback, and their blocking steps run on the
+//! loop's pool.
 //!
 //! Beside what NSS gives, each entry keeps the identifiers its kind of directory gives it, as an
 //! [`Identity`]: its SID, and the identifier that a rename keeps. The [`Cache`] finds an entry by either, and
@@ -87,11 +89,12 @@
 //! the SHA-256 of the name, so the names that differ in case alone share the start of their folded keys. The
 //! values of a FreeIPA or generic LDAP entry's name other than the one that names it are its aliases. Each is
 //! a folded key of its own that leads to the entry's name. An alias that is another entry's name, that two
-//! entries share or that holds a NUL is not kept, and the build says so in its [`Report`]. A lookup by name
-//! finds an entry of exactly that name or alias first. Then, where its [`Case`] allows, it finds the entries
-//! whose names or aliases fold to the same name. [`Cache::user_by_name_matched`] and
-//! [`Cache::group_by_name_matched`] also say how the name matched, as a [`NameMatch`]. A listing gives each
-//! entry once, under its name.
+//! entries share or that holds a NUL is not kept, and the build says so in its [`Report`]. sssd serves no
+//! user and no group named `root`, so a FreeIPA or generic LDAP entry of that name is not kept, and neither
+//! is an alias or a member of that name. A lookup by name finds an entry of exactly that name or alias first.
+//! Then, where its [`Case`] allows, it finds the entries whose names or aliases fold to the same name.
+//! [`Cache::user_by_name_matched`] and [`Cache::group_by_name_matched`] also say how the name matched, as a
+//! [`NameMatch`]. A listing gives each entry once, under its name.
 //!
 //! A lookup by name also takes the other forms of a name that the domain's daemon takes, which `meta`
 //! records for each domain read. winbindd takes `DOMAIN\name`, where `DOMAIN` is an Active Directory
@@ -298,7 +301,9 @@
 //! counts as no state. They are opaque, since an override whose text holds a NUL is kept, and the derivation
 //! passes it over, reports it and applies the rest of the view. A domain's `mark` and `context` are XDR too.
 //! Each kind of directory has a mark of its own, and a domain with no mark keeps an empty one. An Active
-//! Directory domain's context is an `ad_context`, and the context of a FreeIPA or LDAP domain is empty:
+//! Directory domain's context is an `ad_context`. A FreeIPA domain's context is the `certmap_rules` of the
+//! store where the domain reads certificates and holds enabled rules, and is otherwise empty. A generic LDAP
+//! domain's context is empty:
 //!
 //! ```text
 //! struct attribute_names {

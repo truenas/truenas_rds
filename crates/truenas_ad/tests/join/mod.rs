@@ -497,7 +497,10 @@ fn notified(
             admin.ldap().modify(lp, dn, &change, done);
         });
         changed.unwrap();
-        truenas_testkit::event_loop::turn_until(lp, std::time::Duration::from_secs(3), noted);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !noted() && std::time::Instant::now() < until {
+            truenas_testkit::event_loop::turn_for(lp, std::time::Duration::from_millis(50));
+        }
         if noted() {
             break;
         }

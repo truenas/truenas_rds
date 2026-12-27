@@ -125,12 +125,18 @@ impl Conn {
     }
 
     fn on<T>(&self, op: impl Fn(Ldap) -> truenas_ldap::Result<T>) -> truenas_ldap::Result<T> {
-        match (op(self.ldap.get()), &self.again) {
-            (Err(truenas_ldap::Error::Closed(_)), Some(again)) => {
+        let Some(again) = &self.again else {
+            return op(self.ldap.get());
+        };
+        if !LOOP.with(|lp| self.ldap.get().is_open(&lp.borrow())) {
+            self.ldap.set(again()?);
+        }
+        match op(self.ldap.get()) {
+            Err(truenas_ldap::Error::Closed(_)) => {
                 self.ldap.set(again()?);
                 op(self.ldap.get())
             }
-            (answered, _) => answered,
+            answered => answered,
         }
     }
 

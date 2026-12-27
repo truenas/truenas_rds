@@ -26,15 +26,18 @@ fn sid(text: &str) -> Sid {
 /// take their modes from the suite and not from the umask, so the client trusts them under a umask of 002.
 #[test]
 fn scripted_daemons_under_a_wide_umask() {
-    if std::env::var_os(UMASK_CHILD).is_none() {
+    let Some(done) = std::env::var_os(UMASK_CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "scripted_daemons_under_a_wide_umask", "--nocapture"])
-            .env(UMASK_CHILD, "1")
+            .env(UMASK_CHILD, &done)
             .status()
             .unwrap();
         assert!(status.success(), "the suite under a umask of 002: {status}");
+        assert!(done.exists(), "the child under a umask of 002 ran no test");
         return;
-    }
+    };
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o002));
     let winbind = winbind::Fake::answering(|_| winbind::ok(b""));
     let mut client = Client::connect_as(Backend::Winbind, winbind.dir(), winbind.uid()).unwrap();
@@ -42,6 +45,7 @@ fn scripted_daemons_under_a_wide_umask() {
     let pam = sss::Fake::pam(|_| Answer::Bytes(sss::reply(0xf3, &sss::words(&[0, 0]))));
     let checked = pam.connect_pam().account("alice", "sshd").unwrap();
     assert_eq!(checked.status, PamStatus::Success);
+    std::fs::write(done, b"").unwrap();
 }
 
 #[test]

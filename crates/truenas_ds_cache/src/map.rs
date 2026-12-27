@@ -70,9 +70,38 @@ fn inserted(name: &str) -> String {
         .collect()
 }
 
+pub(crate) fn sss_home(template: &str, domain: &str, name: &str) -> String {
+    let Some(share) = template.strip_suffix("/%d/%u") else {
+        return template.to_owned();
+    };
+    let own = match name {
+        "." | ".." => name.replace('.', "_"),
+        _ => name.replace('/', "_"),
+    };
+    format!("{share}/{domain}/{own}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fold, winbind_name, winbind_template};
+    use super::{fold, sss_home, winbind_name, winbind_template};
+
+    /// `config::Ipa::homedir`: a share's path followed by `/%d/%u` takes the domain's name and the user's,
+    /// and the home is always one directory below the domain's. A `/` of the name goes in as `_`, and so
+    /// does each dot of a name that is `.` or `..`.
+    #[test]
+    fn a_home_below_a_share() {
+        assert_eq!(sss_home("/var/empty", "ipa.example", "alice"), "/var/empty");
+        let home = |name: &str| sss_home("/mnt/tank/homes/%d/%u", "ipa.example", name);
+        assert_eq!(home("alice"), "/mnt/tank/homes/ipa.example/alice");
+        assert_eq!(
+            home("cifs/nas.ipa.example"),
+            "/mnt/tank/homes/ipa.example/cifs_nas.ipa.example"
+        );
+        assert_eq!(home("../../etc"), "/mnt/tank/homes/ipa.example/.._.._etc");
+        assert_eq!(home(".."), "/mnt/tank/homes/ipa.example/__");
+        assert_eq!(home("."), "/mnt/tank/homes/ipa.example/_");
+        assert_eq!(home("a..b"), "/mnt/tank/homes/ipa.example/a..b");
+    }
 
     /// `UnicodeData.txt`, whose fields 12 and 13 give a letter's uppercase and lowercase, and
     /// `SpecialCasing.txt`, which lowers İ and uppercases ß and a small letter with ypogegrammeni to more

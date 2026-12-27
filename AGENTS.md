@@ -300,14 +300,18 @@ test's thread frees to holding no part of a password, and each password's value 
 [`computer`](crates/truenas_ad/src/computer.rs) is a computer's account, without I/O.
 - `Computer` names the account. Its name is 1 to 15 letters, digits and hyphens. Its DNS name is in the
   domain, and its container is given.
-- Its entry holds:
+- Its entry holds the six attributes that [MS-ADTS] 3.1.1.5.2.2 lets a requester give who creates the account
+  through its quota of machine accounts:
   - `objectClass` computer;
+  - `sAMAccountName`, the name and `$`;
   - `userAccountControl` WORKSTATION_TRUST_ACCOUNT;
   - `dNSHostName`;
   - the `HOST/` and `RestrictedKrbHost/` SPNs of both names;
-  - `msDS-SupportedEncryptionTypes` with the AES bits of [MS-KILE] 2.2.7;
-  - the password;
-  - where asked, the UPN `host/<DNS name>@<realm>` and the operating system.
+  - the password.
+- `Computer::settings` are the changes that set what the entry leaves out. They are the UPN
+  `host/<DNS name>@<realm>` and the operating system where asked, and the aliases' DNS names and SPNs.
+- `Computer::enctypes_change` sets `msDS-SupportedEncryptionTypes`, which holds the AES bits of [MS-KILE]
+  2.2.7 unless the caller gives others.
 - `unicode_pwd` is the password in quotation marks as UTF-16LE, [MS-ADTS] 3.1.1.3.1.5.1.
   - It is written once into a buffer of its final length, so no other copy of the password is left in
     freed memory.
@@ -626,10 +630,18 @@ overlap another. The options are the settings that the host gives winbindd and s
 option gives has the daemon's default. An option the cache does not know, or one of another kind, bind or
 idmap backend, is an error, and so are an option set twice and any default.
 
-- An Active Directory domain carries the default domain, the home directory template, and the idmap
-  backend with its range and options. The template is `/var/empty` or a share's path followed by `/%D/%U`,
-  and any other is an error. The separator is `\` and the shell `/bin/sh`. The ranges of Active
-  Directory domains may not overlap.
+Every domain carries `homedir` and `shell`, the home and the shell of each of its users. They are `/var/empty`
+and `/usr/sbin/nologin` unless set, in every kind of domain, so a directory's user has no home and no shell on
+the host unless the host's configuration gives one. That default is the cache's own and no daemon's. `homedir`
+is `/var/empty` or a share's path followed by the domain and the user, which is `/%D/%U` in an Active
+Directory domain and `/%d/%u` in another, and any other is an error. `shell` is an absolute path of visible
+characters without `%`. `unix_nss_info` has a user take the home and the shell that the directory holds for
+it, where it holds one that is not empty, and the domain's otherwise. An Active Directory domain takes it only
+under `idmap_ad`, as winbindd does. A `[trusted NETBIOS]` section takes `homedir` and `shell` too, and they
+are the joined domain's unless set.
+
+- An Active Directory domain carries the default domain and the idmap backend with its range and options.
+  The separator is `\`. The ranges of Active Directory domains may not overlap.
 - A FreeIPA domain carries its realm, servers and base. Names are as the directory holds them.
 - A generic LDAP domain carries its servers, which are `ldap://` and `ldaps://` URIs, its base, search bases
   and schema, and the object classes and attributes of users and groups. It binds as no one, with a DN and
@@ -678,8 +690,9 @@ primary gids come from, are found by their SIDs before the users are read.
 [`read/ad.rs`](crates/truenas_ds_cache/src/read/ad.rs) gives entries as winbindd on a member gives
 them. Account names are lowered and qualified unless the default domain holds. A user's GECOS is empty and the
 primary group is Domain Users, or Guests for the guest account, as winbindd gives them with no logon cached.
-The home directory is the template with `%D` and `%U` filled in, and a name goes in with `$`, `` ` ``, `"`,
-`'`, `;`, `%` and line breaks turned to `_`, as winbindd puts it in. A home or a shell from the directory is
+The home directory is the domain's `homedir` with `%D` and `%U` filled in, and a name goes in with `$`,
+`` ` ``, `"`, `'`, `;`, `%` and line breaks turned to `_`, as winbindd puts it in. The shell is the domain's
+`shell`. A home or a shell from the directory is
 filled in the same way, and so is `%u` in it. One that uses a specifier that winbindd fills in from the host,
 such as `%N` or `%G`, is an error. The groups are the domain's security groups, which are the ones winbindd
 lists. A group's members are its users and the users of every security group of the domain nested in it, at
@@ -705,12 +718,24 @@ one of the entry's own domain.
 
 [`read/ipa.rs`](crates/truenas_ds_cache/src/read/ipa.rs) and
 [`read/openldap.rs`](crates/truenas_ds_cache/src/read/openldap.rs) give entries as sssd's IPA and LDAP
-providers give them. GECOS falls back to `cn`, as sssd's does. A FreeIPA or generic LDAP entry with several
+providers give them. GECOS falls back to `cn`, as sssd's does. A user's home is the domain's `homedir`, in
+which `%d` is the domain's name and `%u` the user's, and its shell is the domain's `shell`. A `/` of the name
+goes in as `_`, and so does each dot of a name that is `.` or `..`, so a home is always one directory below
+the domain's. Under `unix_nss_info` a user has the home and the shell that the directory holds for it, an ID
+view's before the entry's, where that is not empty. A FreeIPA or generic LDAP entry with several
 values of its name is named by the one that its RDN holds, or by the first where its RDN names another
 attribute, and an entry whose RDN holds another value has no name. The other values of its name are the
 entry's aliases. An ID view's name for the entry changes none of them. sssd's responder serves no user
 whose uid or primary gid is 0 and no group whose gid is 0, whatever `min_id` says, so the FreeIPA reader
-serves neither, and a group with a gid of 0 is kept only for the groups nested in it. FreeIPA's groups are the
+serves neither, and a group with a gid of 0 is kept only for the groups nested in it. sssd's responder serves
+no user and no group named `root` either. It refuses a lookup by that name and leaves a member of that name
+out of a group. So both readers pass over a user and a group of that name, by the name that an ID view gives
+where it gives one. They drop an alias of that name and leave out a member that a group of RFC 2307 gives by
+it, and such a group is kept only for the groups nested in it. The name is matched exactly, as sssd matches a
+name in these domains. sssd gives a user named `root` to a lookup by another of the user's names, and the
+readers give it to none. The FreeIPA reader searches `cn=accounts` under the domain's base, where sssd's IPA
+provider searches. Its users are the entries of the class `posixAccount` there, so the SMB service that a host
+adds is a user under both of its names. FreeIPA's groups are the
 entries of the classes `ipaUserGroup` and `posixGroup`, so each user's private group is one. A group under RFC
 2307bis or FreeIPA holds the users of every group nested in it at any depth. sssd itself follows
 `ldap_group_nesting_level` levels below a group it looks up and goes deeper only through groups it has read,
@@ -720,7 +745,8 @@ is its `krbCanonicalName`, or else its `krbPrincipalName` where that has one val
 several values in any order. A FreeIPA read applies the ID view of the host that it binds as, as sssd applies
 the view of its `ipa_hostname`. "Who am I?" names the bound entry, whose `ipaAssignedIDView` names the view,
 and the view's overrides whose `ipaAnchorUUID` is `:IPA:`, the domain and an entry's `ipaUniqueID` replace
-that entry's name, ids, GECOS, home and shell, or a group's name and gid, before it is staged, so a group's
+that entry's name, ids and GECOS, and under `unix_nss_info` its home and shell, or a group's name and gid,
+before it is staged, so a group's
 members take their users' names under the view. The bound entry's DN is the answer after `dn:`, past a space
 that a server may put there. The overrides are read a page at a time, and a view that is gone holds none. An
 override of an Active Directory entry, `:SID:`, is passed over, since no AD user is read
@@ -747,9 +773,10 @@ whatever order the directory gave its entries in, and with no more held than a c
 then checks `verify` of each domain's users against its daemon through `truenas_nss`. Before another build can
 begin, one transaction names the new generation in `meta`, clears the last, keeps each domain's counts with
 its state and clears the mark that the mirror changed. A reader sees the last build or this one whole, and
-nothing is kept unless every domain was read and checked. In Active Directory the check compares a user's
-name, uid, home and shell, since winbindd answers the GECOS and the primary gid of a user who has logged on
-from the logon that it cached.
+nothing is kept unless every domain was read and checked. The check compares a user's name and uid, and
+outside Active Directory its gid and GECOS too, since winbindd answers the GECOS and the primary gid of a user
+who has logged on from the logon that it cached. It compares no home and no shell, since the domain's
+settings give those and the daemon's own settings may give others.
 
 Where the joined domain sets `trusted_domains`, its read first asks its DC for its trusts and the domains of
 its forest, and the build then reads the trusted domains that the file names and that this host reaches: the
@@ -854,24 +881,31 @@ realm. It counts `KDC_ERR_CLIENT_REVOKED`, `KDC_ERR_POLICY`, `KDC_ERR_NAME_EXP` 
 other error.
 
 A FreeIPA domain that reads certificates also reads the enabled rules under `cn=certmap`, which go into its
-context, and its users' `ipaCertMapData` and `mail`
-([`certmap`](crates/truenas_ds_cache/src/certmap.rs)). Where the domain holds rules, they map a certificate
-as sss-certmap(5) defines them and as sssd's IPA provider applies them, in place of the published certificate.
-The rules go by priority, and the first whose matching rule matches decides, even where its filter finds no
-one. A rule that names domains applies only where it names this one, and a rule that sssd refuses is passed
-over. Where every rule is refused, the published certificate maps again. A certificate reads as the rules see
-it. A name is the string that the manual page calls RFC 4514's, as OpenSSL's RFC 2253 printing writes it, with
-the attribute names of NSS, and a SAN template takes the last name of its kind. A mapping rule expands into an
-LDAP filter, whose values are escaped as sssd escapes them. The filter is evaluated against indexes of the
-attributes that the domain's rules compare: `ipaCertMapData`, `krbPrincipalName`, `krbCanonicalName`, `uid`
-and `mail`, and the published certificate. Each comparison follows the attribute's matching rule over ASCII
-values. A certificate maps to no one in the domain where the cache cannot decide as sssd would. That covers:
+context, and its users' `ipaCertMapData` and `mail` ([`certmap`](crates/truenas_ds_cache/src/certmap.rs)).
+Where the domain holds rules, they map a certificate as sss-certmap(5) defines them and as sssd's IPA provider
+applies them, in place of the published certificate. The rules go by priority, and the first whose matching
+rule matches decides, even where its filter finds no one. A rule that names domains applies only where it
+names this one, and a rule that sssd refuses is passed over. Where every rule is refused, the published
+certificate maps again. A certificate reads as the rules see it. A name is the string that the manual page
+calls RFC 4514's, as OpenSSL's RFC 2253 printing writes it, with the attribute names of NSS, and a SAN
+template takes the last name of its kind. A mapping rule expands into an LDAP filter, whose values are escaped
+as sssd escapes them. A `{cert!digest}` template takes the digests that sssd lists, which are the names that
+OpenSSL registers for its digests, in either case, apart from the names of RSA signatures. The filter is
+evaluated against indexes of the attributes that the domain's rules compare: `ipaCertMapData`,
+`krbPrincipalName`, `krbCanonicalName`, `uid` and `mail`, and the published certificate. Each comparison
+follows the attribute's matching rule over ASCII values. Where the cache cannot decide as sssd would in one
+domain, the certificate maps to no one in any domain, since the user that the domain might give it and a user
+of another domain are two users. That covers:
 
 - a regular expression outside the dialect that the `regex` crate and glibc's POSIX matcher read alike;
 - a pattern whose meaning depends on the locale, over text beyond ASCII;
+- a pattern with an anchor, over text that holds a line feed, beside which glibc lets an anchor inside a
+  pattern stand;
 - the iPAddress SAN, which sssd reads as raw bytes;
 - a filter of another attribute, or of substrings, presence or negation;
-- two rules of one priority that both match, between which sssd's choice is undefined.
+- two rules of one priority that both match, between which sssd's choice is undefined;
+- a rule's entry with two values of its `cn`, its priority, its matching rule or its mapping rule, or with
+  a priority that is no number, where sssd keeps the rules that it had.
 
 A certificate that sssd cannot read maps to no one too, such as one with an x400Address or ediPartyName SAN,
 two SIDs in its SID extension, or a serial number that is not positive. The key usage and extended key usage
@@ -948,7 +982,8 @@ UUID's bytes to the example of RFC 4122 §3, a GUID that a packet carries to the
 key, the matching of case and the folded keys, how a lookup's name matched, a name's fold to the case pairs of
 Unicode, the forms of a name that the daemons take, and the naming and nesting rules. They hold the Active
 Directory mapping of groups, members, homes and shells, the search for the primary groups by SID, `min_id`,
-FreeIPA's entries with an id of 0, a FreeIPA and an Active Directory user's principal, the aliases that the
+FreeIPA's entries with an id of 0, the entries named `root`, a FreeIPA and an Active Directory user's
+principal, the home and the shell that a domain gives its users, the aliases that the
 readers give, an ID view written to the mirror a page at a time, an override found by its key, a view that
 changed told by its SHA-256 and a view that its read did not keep whole refused, an empty member value, which
 names no member, a certificate that names two users, and the servers whose names go into a URI. They hold an
@@ -1000,14 +1035,22 @@ Active Directory suite holds its own entries' SIDs and GUIDs to the directory's,
 `ipaUniqueID` and SID, and the sssd suite the `entryUUID` that its LDIF gives each entry. Each suite finds
 those entries by their UUID, and the Active Directory suite has the DC find each by its UUID's text as the
 string of a GUID, [MS-ADTS] 3.1.1.3.1.2.4. The FreeIPA suite builds from the joined host's key table, and
-holds the process's default credential cache to the ticket it held before the build. The sssd suite builds
+holds the process's default credential cache to the ticket it held before the build. It finds the SMB service
+that its host added in the cache by each of the names that sssd gives it. The sssd suite builds
 again over TLS with a client certificate, whose subject alone may read the directory there. Each suite asks
 its daemon and the cache for a name in another case: winbindd and `Case::Daemon` find it, and sssd and
-`Case::Daemon` do not. The builds there set `verify = 0`, since those daemons answer at sockets of their own
+`Case::Daemon` do not. The sssd suite's directory holds a user and a group named `root`, a user with that name
+beside its own and a group with a member of that name. sssd and the cache give neither the user nor the group
+by that name or by its id, and both leave that member out. The builds there set `verify = 0`, since those
+daemons answer at sockets of their own
 and NSS asks the system's. The Active Directory and FreeIPA suites then run one build with `verify` in a child
 that enters a mount namespace with the daemon's sockets at the system's path. That child runs outside
-memcheck, which does not follow `unshare`. The build passes, and it fails where the homes differ from
-winbindd's or where no sssd answers. Each of those suites also finds every cached user and group again by its
+memcheck, which does not follow `unshare`. The build passes, and it fails where the ids differ from
+winbindd's or where no sssd answers. Each suite gives its cache the home and the shell that its daemon serves,
+which are winbindd's templates in the Active Directory suite and `unix_nss_info` in the sssd and FreeIPA
+suites. The FreeIPA suite gives its sssd the cache's own home and shell as `fallback_homedir` and
+`default_shell`, for an entry that holds none. Each of those suites also finds every cached user and group
+again by its
 id and its SID, and the daemon gives the same name for each id. The Active Directory suite serves a user and a
 group whose names hold Ș under the small letter, finds each through the fold by the name that winbindd gives
 it, and gives it winbindd's id. The sssd suite and the Active Directory suite then change their directories
@@ -1219,8 +1262,8 @@ each state an account can be in, a service with a principal name, a group,
 and a fine-grained password policy that locks one user out at its first
 wrong password; passwords are set through `unicodePwd`, which the
 directory takes over the sealed connection. A domain controller closes a connection that has been idle for
-`MaxConnIdleTime`, 900 seconds unless set. The administrator's connection opens and binds again where the
-controller has closed it, because a run that compares every entry of a large domain leaves it idle for longer.
+`MaxConnIdleTime`, 900 seconds unless set. The administrator's connection opens and binds again where it is
+no longer open, because a run that compares every entry of a large domain leaves it idle for longer.
 It reads each state back, asks
 the KDC for each user's own ticket and, as the service, for one in each
 user's name. It gives alice a user principal name under another suffix, gets
@@ -1242,7 +1285,8 @@ build that names an absent key table fails. Where `TRUENAS_DS_AD_DNS=1`
 says that this host's DNS serves the domain, a build with no `servers`
 finds the controller through it and keeps it in its cache of lookups, and a
 generic LDAP domain with no `uris` finds it through the domain's `_ldap._tcp`
-records and reads `CN=Users` bound with the administrator's ticket.
+records and reads the suite's own user and group under its organizational unit, bound with the
+administrator's ticket.
 Where `TRUENAS_DS_AD_SAM_LDB` names the DC's own database, as CI's Samba job sets it, the suite writes a
 SID into the history of alice and of its group with `ldbmodify`, since Samba refuses `sIDHistory` over
 LDAP, and finds both in a cache built from the domain by those SIDs. Without it that step is ignored.
@@ -1262,8 +1306,9 @@ its name does not resolve here. The member then maps that domain under
 `idmap_rid` too. The cache built under `idmap_rid` reads it through the
 trust, and each of its entries agrees with winbindd as the joined domain's
 do. That build keeps a cache of lookups, and the DC that the read through
-the locator was bound to must be kept as the domain's last used. Under `idmap_rid` each other
-form of a name that winbindd takes gives what winbindd gives. These are a
+the locator was bound to must be kept as the domain's last used. The suite asks for both as of the build's
+end, because they are kept for 15 minutes and a comparison at scale takes longer. Under `idmap_rid` each
+other form of a name that winbindd takes gives what winbindd gives. These are a
 domain's DNS name before the account name, a user's UPN under the domain's
 DNS name or realm, and a bare name. The trusted domain's SRV records must
 resolve through the host's nameservers. `TRUENAS_DS_REQUIRE_AD_TRUST=1` makes
@@ -2354,10 +2399,14 @@ The crate also holds what more than one suite needs, so that no suite keeps a co
   quick, and `0` takes every entry for a run at scale. `verify_count` is the `verify` that has a build check
   as many users against the domain's daemon. A build or a refresh of the cache takes longer the larger the
   domain, so a suite waits `TRUENAS_DS_BUILD_LIMIT` seconds for one, 120 unless set, which the lab runs raise.
-  The tag is eight random digits from OpenSSL that the process makes once, so that runs at once against one
-  server name nothing alike, even where their processes have the same id in pid namespaces of their own. It is
-  short enough that every computer's name that a suite builds from it stays within the 15 characters of a
-  NetBIOS name.
+  A group of many members can take a DC longer than winbindd's own limits allow, so the Active Directory suite
+  waits that long for an answer of winbindd and sets its member's `winbind request timeout` and `ldap timeout`
+  to it. A page of a large domain can take a busy DC longer than the 60 seconds that a domain of the cache
+  waits for an LDAP operation, so the suite gives its domains that limit as their `timeout` too. The tag is
+  eight random digits from OpenSSL that the process makes once, so that runs at once against one server name
+  nothing alike, even where their processes have the same id in pid namespaces of their own. It is short
+  enough that every computer's name that a suite builds from it stays within the 15 characters of a NetBIOS
+  name.
 - Under the `tls` feature, `tls` makes the P-256 keys, the certificate builder, the CA and the certificates
   that it issues for the suites' TLS servers. The acceptors and the probes of kernel TLS stay in their suites,
   so the crate takes no `truenas_ktls`.

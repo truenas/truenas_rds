@@ -22,9 +22,9 @@ pub struct User {
     pub gid: u32,
     /// The GECOS field, as the daemon gives it.
     pub gecos: String,
-    /// The home directory.
+    /// The home directory, which is the domain's `homedir` unless the domain takes the directory's own.
     pub home: String,
-    /// The login shell.
+    /// The login shell, which is the domain's `shell` unless the domain takes the directory's own.
     pub shell: String,
     /// The name the directory gives for display. winbindd leaves it out of GECOS.
     pub display_name: Option<String>,

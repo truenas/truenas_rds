@@ -17,21 +17,25 @@ activate = 1
 ";
 
 pub fn in_child(name: &str) -> bool {
-    if std::env::var_os(CHILD).is_some() {
+    if let Some(entered) = std::env::var_os(CHILD) {
+        fs::write(entered, b"").unwrap();
         return true;
     }
     let config = std::env::temp_dir().join(format!("truenas_netlogon-{}-{name}.cnf", std::process::id()));
+    let entered = config.with_extension("entered");
     fs::write(&config, NULL_ALONE).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env("OPENSSL_CONF", &config)
-        .env(CHILD, "1")
+        .env(CHILD, &entered)
         .status();
     fs::remove_file(&config).unwrap();
+    let ran = fs::remove_file(&entered).is_ok();
     let status = status.unwrap();
     assert!(
         status.success(),
         "{name} in a child without OpenSSL's algorithms: {status}"
     );
+    assert!(ran, "{name} ran no test in its child");
     false
 }

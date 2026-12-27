@@ -67,11 +67,13 @@ pub struct PassedOver {
 /// the build kept, or with why it stopped, and never before this call returns. Readers see the last build
 /// until every domain has been read and checked.
 ///
-/// In an Active Directory domain the check compares a user's name, uid, home and shell, since winbindd
-/// answers the GECOS and the primary gid of a user who has logged on from the logon that it cached. winbindd
-/// keeps some capitals beyond ASCII that the cache lowers, so its name or home matches the cache's where the
-/// cache's holds the small letters of such capitals. The check asks winbindd about a user by the account name
-/// of its principal, since a DC may hold the folded name apart from the account's.
+/// In an Active Directory domain the check compares a user's name and uid, since winbindd answers the GECOS
+/// and the primary gid of a user who has logged on from the logon that it cached. In a domain of another
+/// kind it compares the gid and the GECOS too. It compares no home and no shell, since the domain's settings
+/// give those and the daemon's own settings may give others. winbindd keeps some capitals beyond ASCII that
+/// the cache lowers, so its name matches the cache's where the cache's holds the small letters of such
+/// capitals. The check asks winbindd about a user by the account name of its principal, since a DC may hold
+/// the folded name apart from the account's.
 ///
 /// The domains are read one after another. Once every domain is read, a domain that the mirror holds and that
 /// the build did not read is cleared from it, and each domain read is derived from the mirror, a batch at a
@@ -549,8 +551,6 @@ fn verify(domain: &Domain, sample: &[User]) -> Result<()> {
             uid: answer.uid,
             gid: answer.gid,
             gecos: answer.gecos,
-            home: answer.dir,
-            shell: answer.shell,
         };
         if let Some(difference) = difference(domain, user, &theirs) {
             return Err(differ(difference));
@@ -565,8 +565,6 @@ struct Answer {
     uid: u32,
     gid: u32,
     gecos: String,
-    home: String,
-    shell: String,
 }
 
 fn asked(domain: &Domain, user: &User) -> String {
@@ -587,8 +585,6 @@ fn difference(domain: &Domain, ours: &User, theirs: &Answer) -> Option<String> {
         ("uid", ours.uid.to_string(), theirs.uid.to_string(), true, false),
         ("gid", ours.gid.to_string(), theirs.gid.to_string(), !ad, false),
         ("gecos", ours.gecos.clone(), theirs.gecos.clone(), !ad, false),
-        ("home", ours.home.clone(), theirs.home.clone(), true, ad),
-        ("shell", ours.shell.clone(), theirs.shell.clone(), true, false),
     ]
     .into_iter()
     .find(|(_, ours, theirs, compared, lowered)| {
@@ -603,10 +599,10 @@ mod tests {
     use crate::config::Config;
     use crate::model::{Identity, User};
 
-    /// The doc of `build`: in an Active Directory domain the check compares a user's name, uid, home and
-    /// shell, and in a domain of another kind every field. An Active Directory name or home matches where the
-    /// cache's holds the small letter of a capital beyond ASCII that winbindd's keeps, and winbindd is asked
-    /// about an Active Directory user by the account name of its principal.
+    /// The doc of `build`: in an Active Directory domain the check compares a user's name and uid, and in a
+    /// domain of another kind the gid and the GECOS too. An Active Directory name matches where the cache's
+    /// holds the small letter of a capital beyond ASCII that winbindd's keeps, and winbindd is asked about an
+    /// Active Directory user by the account name of its principal.
     #[test]
     fn what_the_check_compares() {
         let config = Config::parse(
@@ -632,8 +628,6 @@ mod tests {
             uid: 101_104,
             gid: 101_200,
             gecos: "Alice Liddell".to_owned(),
-            home: "/var/empty".to_owned(),
-            shell: "/bin/sh".to_owned(),
         };
         let (ad, ldap) = (&config.domains[0], &config.domains[1]);
         assert_eq!(difference(ad, &ours, &logged_on), None);
@@ -649,13 +643,13 @@ mod tests {
             difference(ldap, &ours, &gecos).as_deref(),
             Some("gecos: \"\" vs \"Alice Liddell\"")
         );
-        let moved = Answer {
-            home: "/home/alice".to_owned(),
-            ..logged_on
+        let mapped = Answer {
+            uid: 101_105,
+            ..logged_on.clone()
         };
         assert_eq!(
-            difference(ad, &ours, &moved).as_deref(),
-            Some("home: \"/var/empty\" vs \"/home/alice\"")
+            difference(ad, &ours, &mapped).as_deref(),
+            Some("uid: \"101104\" vs \"101105\"")
         );
 
         let stefan = User {
@@ -674,8 +668,7 @@ mod tests {
         );
         let capital = Answer {
             name: "AD\\Ștefan".to_owned(),
-            home: "/home/AD/Ștefan".to_owned(),
-            ..moved.clone()
+            ..logged_on
         };
         assert_eq!(difference(ad, &stefan, &capital), None);
         assert_eq!(

@@ -11,7 +11,10 @@
 //! file sets no defaults. A simple bind's password is kept in a separate file that [`Secrets`] reads.
 //!
 //! The options are the settings that the host gives winbindd and sssd, and no others. A setting that no
-//! option gives has the daemon's default.
+//! option gives has the daemon's default, apart from a user's home and shell. Those are the domain's
+//! `homedir` and `shell`, `/var/empty` and `/usr/sbin/nologin` unless set, so that a directory's user has no
+//! home and no shell on the host unless the file gives one. `unix_nss_info` has a user take the directory's
+//! own where the directory holds them.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -52,6 +55,10 @@ pub struct Trusted {
     pub enumerate: bool,
     /// The idmap backend and its range, from `idmap` and `range`.
     pub idmap: Idmap,
+    /// The home of the domain's users, from `homedir`, the joined domain's unless set.
+    pub homedir: Option<String>,
+    /// The shell of the domain's users, from `shell`, the joined domain's unless set.
+    pub shell: Option<String>,
 }
 
 /// The cache's own settings, from `[cache]`.
@@ -141,6 +148,9 @@ pub struct Ad {
     /// `template homedir`, from `homedir`. It is `/var/empty`, the default, or a share's path followed by
     /// `/%D/%U`, and any other is refused.
     pub homedir: String,
+    /// `template shell`, from `shell`, `/usr/sbin/nologin` unless set. It is an absolute path of visible
+    /// characters without `%`.
+    pub shell: String,
     /// The SID that the domain's naming context must have, which a trusted domain takes from the joined
     /// domain's record of its trust. A domain that the file configures has none.
     pub sid: Option<Sid>,
@@ -168,7 +178,7 @@ pub enum Idmap {
         schema: AdSchema,
         /// Whether a user's primary group is its own `gidNumber`, from `unix_primary_group`.
         unix_primary_group: bool,
-        /// Whether a user's home and shell come from the directory, from `unix_nss_info`.
+        /// Whether a user's home and shell come from the directory where it sets them, from `unix_nss_info`.
         unix_nss_info: bool,
     },
     /// `idmap_rfc2307`.
@@ -232,6 +242,14 @@ pub struct Ipa {
     pub servers: Vec<String>,
     /// The domain's base, from `base`, the domain's `dc=` components unless set.
     pub base: String,
+    /// The home of every user, from `homedir`. It is `/var/empty`, the default, or a share's path followed
+    /// by `/%d/%u`, and any other is refused.
+    pub homedir: String,
+    /// The shell of every user, from `shell`, `/usr/sbin/nologin` unless set. It is an absolute path of
+    /// visible characters without `%`.
+    pub shell: String,
+    /// Whether a user's home and shell come from the directory where it sets them, from `unix_nss_info`.
+    pub unix_nss_info: bool,
 }
 
 /// The settings of a generic LDAP domain, mirroring sssd's LDAP provider for it.
@@ -261,6 +279,14 @@ pub struct Ldap {
     pub validate_certificates: bool,
     /// The lowest uid or gid sssd serves, from `min_id`, 1000 unless set.
     pub min_id: u32,
+    /// The home of every user, from `homedir`. It is `/var/empty`, the default, or a share's path followed
+    /// by `/%d/%u`, and any other is refused.
+    pub homedir: String,
+    /// The shell of every user, from `shell`, `/usr/sbin/nologin` unless set. It is an absolute path of
+    /// visible characters without `%`.
+    pub shell: String,
+    /// Whether a user's home and shell come from the directory where it sets them, from `unix_nss_info`.
+    pub unix_nss_info: bool,
 }
 
 /// The object classes and attributes of a generic LDAP domain's users and groups, each from the option of
@@ -382,6 +408,8 @@ impl Config {
                     netbios_name: netbios_name.to_ascii_uppercase(),
                     enumerate: section.flag("enumerate", true)?,
                     idmap: parse_idmap(&section)?,
+                    homedir: parse_homedir(&section, AD_HOMES)?,
+                    shell: parse_shell(&section)?,
                 });
             } else {
                 return Err(Error::config(
@@ -457,18 +485,8 @@ fn parse_ad(section: &Section<'_>, name: &str) -> Result<Ad> {
         ));
     }
     let idmap = parse_idmap(section)?;
-    let homedir = section
-        .text("homedir")?
-        .unwrap_or_else(|| "/var/empty".to_owned());
-    let share = homedir
-        .strip_suffix("/%D/%U")
-        .is_some_and(|path| path.starts_with('/') && !path.contains('%'));
-    if homedir != "/var/empty" && !share {
-        return Err(section.error(
-            "homedir",
-            "the home is /var/empty or a share's path followed by /%D/%U",
-        ));
-    }
+    let homedir = parse_homedir(section, AD_HOMES)?.unwrap_or_else(|| NO_HOME.to_owned());
+    let shell = parse_shell(section)?.unwrap_or_else(|| NO_SHELL.to_owned());
     Ok(Ad {
         realm: section
             .text("realm")?
@@ -481,9 +499,47 @@ fn parse_ad(section: &Section<'_>, name: &str) -> Result<Ad> {
         trusted_domains: section.flag("trusted_domains", false)?,
         idmap,
         homedir,
+        shell,
         sid: None,
         history_from: None,
     })
+}
+
+const NO_HOME: &str = "/var/empty";
+const NO_SHELL: &str = "/usr/sbin/nologin";
+const AD_HOMES: (&str, &str) = (
+    "/%D/%U",
+    "the home is /var/empty or a share's path followed by /%D/%U",
+);
+const SSS_HOMES: (&str, &str) = (
+    "/%d/%u",
+    "the home is /var/empty or a share's path followed by /%d/%u",
+);
+
+fn parse_homedir(section: &Section<'_>, (letters, reason): (&str, &'static str)) -> Result<Option<String>> {
+    let Some(homedir) = section.text("homedir")? else {
+        return Ok(None);
+    };
+    let share = homedir
+        .strip_suffix(letters)
+        .is_some_and(|path| path.starts_with('/') && !path.contains('%'));
+    if homedir != NO_HOME && !share {
+        return Err(section.error("homedir", reason));
+    }
+    Ok(Some(homedir))
+}
+
+fn parse_shell(section: &Section<'_>) -> Result<Option<String>> {
+    let Some(shell) = section.text("shell")? else {
+        return Ok(None);
+    };
+    if !shell.starts_with('/') || !shell.bytes().all(|b| b.is_ascii_graphic() && b != b'%') {
+        return Err(section.error(
+            "shell",
+            "the shell is an absolute path of visible characters without %",
+        ));
+    }
+    Ok(Some(shell))
 }
 
 fn parse_idmap(section: &Section<'_>) -> Result<Idmap> {
@@ -524,6 +580,9 @@ fn parse_ipa(section: &Section<'_>, name: &str) -> Result<Ipa> {
             .unwrap_or_else(|| name.to_ascii_uppercase()),
         servers: section.list("servers")?,
         base: section.text("base")?.unwrap_or_else(|| naming_context(name)),
+        homedir: parse_homedir(section, SSS_HOMES)?.unwrap_or_else(|| NO_HOME.to_owned()),
+        shell: parse_shell(section)?.unwrap_or_else(|| NO_SHELL.to_owned()),
+        unix_nss_info: section.flag("unix_nss_info", false)?,
     })
 }
 
@@ -629,6 +688,9 @@ fn parse_ldap(section: &Section<'_>, name: &str) -> Result<Ldap> {
         start_tls,
         validate_certificates: section.flag("validate_certificates", true)?,
         min_id,
+        homedir: parse_homedir(section, SSS_HOMES)?.unwrap_or_else(|| NO_HOME.to_owned()),
+        shell: parse_shell(section)?.unwrap_or_else(|| NO_SHELL.to_owned()),
+        unix_nss_info: section.flag("unix_nss_info", false)?,
     })
 }
 

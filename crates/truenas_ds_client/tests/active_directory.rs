@@ -399,12 +399,14 @@ fn sid_history(config: &Config, domain: &Domain, users: &Users, sam: &Path) {
     let settings = Settings::parse(&format!(
         "[cache]\npath = {path}\nverify = 0\n\n\
          [domain {name}]\nkind = ad\nrealm = {realm}\nnetbios_name = {netbios}\nservers = {server}\n\
-         idmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\nhomedir = /home/%D/%U\n",
+         timeout = {limit}\nidmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\nhomedir = /home/%D/%U\n\
+         shell = /bin/sh\n",
         path = path.display(),
         name = config.domain,
         realm = config.realm,
         netbios = domain.netbios,
         server = config.server,
+        limit = truenas_testkit::live::build_limit().as_secs(),
     ))
     .unwrap();
     on_loop::build(&settings, Secrets::default()).unwrap();
@@ -1181,12 +1183,14 @@ fn map_certificates(
     let settings = Settings::parse(&format!(
         "[cache]\npath = {path}\nverify = 0\n\n\
          [domain {name}]\nkind = ad\nrealm = {realm}\nnetbios_name = {netbios}\nservers = {server}\n\
-         idmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\nhomedir = /home/%D/%U\ncertificates = yes\n",
+         timeout = {limit}\nidmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\nhomedir = /home/%D/%U\n\
+         shell = /bin/sh\ncertificates = yes\n",
         path = dir.path().join("cache").display(),
         name = config.domain,
         realm = config.realm,
         netbios = domain.netbios,
         server = config.server,
+        limit = truenas_testkit::live::build_limit().as_secs(),
     ))
     .unwrap();
     on_loop::build(&settings, Secrets::default()).unwrap();
@@ -1293,12 +1297,14 @@ fn refresh(config: &Config, tag: &str, domain: &Domain, users: &Users, admin: &C
         Settings::parse(&format!(
             "[cache]\npath = {path}\nverify = 0\npresence = {presence}\n\n\
              [domain {name}]\nkind = ad\nrealm = {realm}\nnetbios_name = {netbios}\nservers = {server}\n\
-             idmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\nhomedir = /home/%D/%U\n",
+             timeout = {limit}\nidmap = rid\nrange = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\n\
+             homedir = /home/%D/%U\nshell = /bin/sh\n",
             path = path.display(),
             name = config.domain,
             realm = config.realm,
             netbios = domain.netbios,
             server = config.server,
+            limit = truenas_testkit::live::build_limit().as_secs(),
         ))
         .unwrap()
     };
@@ -2231,7 +2237,10 @@ fn member_conf(
          template shell = /bin/sh\n\
          template homedir = /home/%D/%U\n\
          winbind use default domain = no\n\
-         winbind expand groups = {EXPAND_GROUPS}\n",
+         winbind expand groups = {EXPAND_GROUPS}\n\
+         winbind request timeout = {limit}\n\
+         ldap timeout = {limit}\n",
+        limit = truenas_testkit::live::build_limit().as_secs(),
         realm = config.realm,
         netbios = domain.netbios,
         server = config.server,
@@ -2567,6 +2576,9 @@ fn cache_agrees(
     use truenas_ds_cache::config::{Config as Settings, Secrets};
     use truenas_ds_cache::{Cache, Case, Identity, NameMatch, Page};
 
+    client
+        .set_timeout(Some(truenas_testkit::live::build_limit()))
+        .unwrap();
     let label = match mapping {
         Mapping::Rid => "rid",
         Mapping::Ad { .. } => "idmap_ad",
@@ -2605,16 +2617,18 @@ fn cache_agrees(
     let text = format!(
         "[cache]\npath = {path}\nverify = 0\n{resolve}\n\
          [domain {name}]\nkind = ad\nrealm = {realm}\nnetbios_name = {netbios}\nservers = {server}\n\
-         {bind}{idmap}homedir = /home/%D/%U\n{trusts}",
+         timeout = {limit}\n{bind}{idmap}homedir = /home/%D/%U\nshell = /bin/sh\n{trusts}",
         name = config.domain,
         realm = config.realm,
         netbios = domain.netbios,
         server = config.server,
+        limit = truenas_testkit::live::build_limit().as_secs(),
     );
     let settings = Settings::parse(&text).unwrap();
     let report = truenas_testkit::check!(format!("member::{label}::build"), || {
         on_loop::build(&settings, Secrets::default()).unwrap()
     });
+    let built = SystemTime::now();
     let elsewhere = |text: &str| {
         let other = tempfile::tempdir().unwrap();
         let moved = text.replace(&path, &other.path().join("cache").display().to_string());
@@ -2809,11 +2823,10 @@ fn cache_agrees(
         );
 
         let kept = truenas_dns::cache::Cache::open(&lookups).unwrap();
-        let now = SystemTime::now();
         let dcs = truenas_ad::cache::DcCache::new(&kept).unwrap();
-        let found = dcs.located(&trusted.domain, now).unwrap();
+        let found = dcs.located(&trusted.domain, built).unwrap();
         let found = found.unwrap_or_else(|| panic!("no DC of {} is kept", trusted.domain));
-        let mut expected = vec![2];
+        let mut expected = vec![1];
         match found.address {
             SocketAddr::V4(v4) => {
                 expected.push(4);
@@ -2829,7 +2842,7 @@ fn cache_agrees(
         }
         let used = kept.table(truenas_ad::cache::AFFINITY_TABLE).unwrap();
         let used = used
-            .get(format!("used:{}", trusted.domain).as_bytes(), now)
+            .get(format!("used:{}", trusted.domain).as_bytes(), built)
             .unwrap();
         assert_eq!(used, Some(expected));
 
@@ -3102,12 +3115,15 @@ fn cache_agrees(
         });
         truenas_testkit::check!(format!("member::{label}::verify_compares"), || {
             let (_other, moved) = elsewhere(&text);
+            let range = format!("range = {RID_RANGE_LOW}-{RID_RANGE_HIGH}\n");
+            let shifted = format!("range = {}-{}\n", RID_RANGE_LOW + 1, RID_RANGE_HIGH + 1);
+            assert!(moved.contains(&range), "{moved}");
             let differs = moved
                 .replace("verify = 0\n", &format!("verify = {}\n", verify_count()))
-                .replace("homedir = /home/%D/%U\n", "homedir = /elsewhere/%D/%U\n");
+                .replace(&range, &shifted);
             let outcome = verified(&differs, &member.sockets());
             assert!(
-                outcome.contains("the cache and the daemon differ in home"),
+                outcome.contains("the cache and the daemon differ in uid"),
                 "{outcome}"
             );
         });

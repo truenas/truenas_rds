@@ -1629,7 +1629,9 @@ fn sssd(config: &Config, dir: &Path, fqdn: &str, keytab: &Path, users: &Users, h
              krb5_realm = {realm}\n\
              use_fully_qualified_names = false\n\
              cache_credentials = false\n\
-             dyndns_update = false\n",
+             dyndns_update = false\n\
+             default_shell = /usr/sbin/nologin\n\
+             fallback_homedir = /var/empty\n",
             domain = config.domain,
             server = config.server,
             realm = config.realm,
@@ -1763,7 +1765,7 @@ fn cache_agrees(
     let text = format!(
         "[cache]\npath = {path}\nverify = 0\n\n\
          [domain {domain}]\nkind = ipa\nrealm = {realm}\nservers = {server}\nbase = {base}\n\
-         keytab = {keytab}\nprincipal = host/{fqdn}@{realm}\n",
+         keytab = {keytab}\nprincipal = host/{fqdn}@{realm}\nunix_nss_info = yes\n",
         domain = config.domain,
         realm = config.realm,
         server = config.server,
@@ -1858,6 +1860,32 @@ fn cache_agrees(
     assert_eq!(cache.group_by_name("ADMINS", Case::Daemon).unwrap(), None);
     let alice = cache.user_by_name(&upper, Case::Insensitive).unwrap();
     assert_eq!(alice.map(|user| user.name), Some(users.alice.clone()));
+
+    let service = format!("cifs/{fqdn}");
+    let machine = format!(
+        "{}$",
+        fqdn.split('.')
+            .next()
+            .unwrap()
+            .replace('-', "")
+            .to_ascii_uppercase()
+    );
+    for name in [&service, &machine] {
+        let entry = nss.getpwnam(name).unwrap();
+        let entry = entry.unwrap_or_else(|| panic!("sssd does not know {name}"));
+        assert_eq!(
+            (&*entry.name, &*entry.dir),
+            (service.as_str(), "/dev/null"),
+            "{name}"
+        );
+        let cached = cache.user_by_name(name, Case::Daemon).unwrap();
+        let cached = cached.unwrap_or_else(|| panic!("{name} is not cached"));
+        assert_eq!(
+            (&*cached.name, cached.uid, cached.gid, &*cached.home),
+            (&*entry.name, entry.uid, entry.gid, &*entry.dir),
+            "{name}"
+        );
+    }
 
     for user in &compared_users {
         let entry = nss.getpwnam(&user.name).unwrap();

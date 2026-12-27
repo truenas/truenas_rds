@@ -189,7 +189,8 @@ pub(crate) fn trusted_domains(
                 default_domain: false,
                 trusted_domains: false,
                 idmap: trusted.idmap.clone(),
-                homedir: ad.homedir.clone(),
+                homedir: trusted.homedir.clone().unwrap_or_else(|| ad.homedir.clone()),
+                shell: trusted.shell.clone().unwrap_or_else(|| ad.shell.clone()),
                 sid: sid.cloned(),
                 history_from: routed.clone(),
             }),
@@ -439,6 +440,7 @@ fn root_domain(
             trusted_domains: false,
             idmap: ad.idmap.clone(),
             homedir: ad.homedir.clone(),
+            shell: ad.shell.clone(),
             sid: None,
             history_from: None,
         }),
@@ -1727,10 +1729,14 @@ fn texts(entry: &Entry, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn never_served(name: &str) -> bool {
+    name == "root"
+}
+
 fn aliases(entry: &Entry, attribute: &str, name: &str) -> Vec<String> {
     texts(entry, attribute)
         .into_iter()
-        .filter(|value| value != name)
+        .filter(|value| value != name && !never_served(value))
         .collect()
 }
 
@@ -2307,8 +2313,8 @@ mod tests {
         Config::parse(&format!(
             "[cache]\npath = /c\n\
              [domain ad.example]\nkind = ad\nnetbios_name = AD\nidmap = rid\nrange = 100-199\ntimeout = 7\n\
-             trusted_domains = yes\nhomedir = /mnt/tank/homes/%D/%U\nkeytab = /etc/krb5.keytab\n\
-             principal = HOST$\n{trusted}"
+             trusted_domains = yes\nhomedir = /mnt/tank/homes/%D/%U\nshell = /usr/bin/zsh\n\
+             keytab = /etc/krb5.keytab\nprincipal = HOST$\n{trusted}"
         ))
         .unwrap()
     }
@@ -2318,7 +2324,8 @@ mod tests {
         let config = joined(
             "[trusted BROOK]\nidmap = rid\nrange = 200-299\n\
              [trusted ONEWAY]\nidmap = rid\nrange = 300-399\n\
-             [trusted CHILD]\nidmap = rid\nrange = 400-499\n\
+             [trusted CHILD]\nidmap = rid\nrange = 400-499\nhomedir = /mnt/tank/child/%D/%U\n\
+             shell = /bin/sh\n\
              [trusted OTHERCHILD]\nidmap = rid\nrange = 500-599\n\
              [trusted GONE]\nidmap = rid\nrange = 600-699\n\
              [trusted NOPE]\nidmap = rid\nrange = 700-799\nenumerate = no\n",
@@ -2361,7 +2368,15 @@ mod tests {
             ("BROOK.EXAMPLE", "brook", "dc=brook,dc=example")
         );
         assert_eq!(brook.idmap.range(), config.trusted[0].idmap.range());
-        assert_eq!(brook.homedir, "/mnt/tank/homes/%D/%U");
+        assert_eq!(
+            (brook.homedir.as_str(), brook.shell.as_str()),
+            ("/mnt/tank/homes/%D/%U", "/usr/bin/zsh")
+        );
+        let Kind::Ad(child) = &read[1].kind else { panic!() };
+        assert_eq!(
+            (child.homedir.as_str(), child.shell.as_str()),
+            ("/mnt/tank/child/%D/%U", "/bin/sh")
+        );
         assert!(!brook.default_domain && !brook.trusted_domains && brook.servers.is_empty());
         assert_eq!(read[0].credentials, config.domains[0].credentials);
         assert!(read[0].enumerate);
@@ -2656,7 +2671,7 @@ mod tests {
     ) -> (crate::config::Config, crate::store::Staging) {
         use crate::mirror::{Class, Mirrored, State};
         let text = format!(
-            "[cache]\npath = {}\n[domain ipa.example]\nkind = ipa\n",
+            "[cache]\npath = {}\n[domain ipa.example]\nkind = ipa\nunix_nss_info = yes\n",
             dir.join("cache").display()
         );
         let config = crate::config::Config::parse(&text).unwrap();

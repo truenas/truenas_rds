@@ -79,7 +79,8 @@ impl Request<'_> {
     /// The request as the bytes that go on the wire. A method or a field name that is not a token is refused,
     /// and so are a target and a value that hold CR, LF or NUL, which would split the message (RFC 9112
     /// §11.1). A value with whitespace at either end is refused too, since its reader would not keep it. The
-    /// codec writes Host, Content-Length and Transfer-Encoding itself, so a field of those names is refused.
+    /// codec writes Host and Content-Length itself and gives a request no transfer coding, so a Host,
+    /// Content-Length or Transfer-Encoding field is refused.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if !token(self.method.as_bytes()) {
             return Err(Error::Refused("a method that is not a token"));

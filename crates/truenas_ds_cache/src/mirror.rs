@@ -1307,8 +1307,9 @@ mod tests {
         );
     }
 
-    /// The `domain_state` record in the crate doc: a state of the form that held the ID view's overrides,
-    /// with one or with none, does not decode, and counts as no state, so the domain is read whole.
+    /// The `domain_state` record in the crate doc: a record that holds a list of overrides, with one or with
+    /// none, where the SHA-256 of the view belongs does not decode, and counts as no state, so the domain is
+    /// read whole.
     #[test]
     fn a_state_that_does_not_decode_is_none() {
         let (_dir, mirror) = mirror();

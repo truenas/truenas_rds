@@ -16,8 +16,9 @@ fn hermetic(test: &str, body: fn()) {
 }
 
 fn hermetic_with(test: &str, libdefaults: &str, env: &[(&str, &str)], body: fn()) {
-    if std::env::var_os(MARKER).is_some() {
+    if let Some(done) = std::env::var_os(MARKER) {
         body();
+        std::fs::write(done, b"").unwrap();
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -41,9 +42,10 @@ fn hermetic_with(test: &str, libdefaults: &str, env: &[(&str, &str)], body: fn()
     .unwrap();
     let empty_kt = dir.path().join("empty.keytab");
     std::fs::write(&empty_kt, [0x05, 0x02]).unwrap();
+    let done = dir.path().join("done");
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--test-threads=1", "--nocapture", "--exact", test])
-        .env(MARKER, "1")
+        .env(MARKER, &done)
         .env("KRB5_CONFIG", &conf)
         .env("TRUENAS_GSSAPI_EMPTY_KT", &empty_kt)
         .env_remove("KRB5_KTNAME")
@@ -51,6 +53,7 @@ fn hermetic_with(test: &str, libdefaults: &str, env: &[(&str, &str)], body: fn()
         .status()
         .unwrap();
     assert!(status.success(), "hermetic child for `{test}` failed");
+    assert!(done.exists(), "hermetic child for `{test}` ran no test");
 }
 
 fn service(host: &str) -> String {
