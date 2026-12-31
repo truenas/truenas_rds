@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+[package]
+name = "truenas_dsd_client"
+version = "0.1.0"
+description = "The directory users and groups of a host, from truenas_dsd over its request socket"
+categories = ["authentication", "network-programming"]
+keywords = ["passwd", "group", "active-directory", "xdr", "truenas"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# The handler that tells a child of a fork from its parent, which neither std nor rustix registers. The
+# suite of processes also forks, waits and handles a signal through it.
+libc = "0.2"
+# A connect that the send timeout bounds and a send that raises no SIGPIPE, neither of which std gives.
+rustix = { version = "1", features = ["net"] }
+serde = { version = "1", features = ["derive"] }
+
+[dependencies.truenas_xdr]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+truenas_testkit = { path = "../truenas_testkit" }
+
+[lints]
+workspace = true

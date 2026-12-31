@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+[package]
+name = "truenas_dsd_nss"
+version = "0.1.0"
+description = "The module of truenas_dsd for glibc's Name Service Switch"
+categories = ["authentication", "external-ffi-bindings"]
+keywords = ["passwd", "group", "nss", "active-directory", "truenas"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# The shared library is what is installed. cargo builds it for the tests only beside a kind that they link.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The structures that glibc has a module fill, and the allocator of the list that it has one grow.
+libc = "0.2"
+truenas_dsd_client = { path = "../truenas_dsd_client" }
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+truenas_testkit = { path = "../truenas_testkit", features = ["dsd"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+line-length = 110
+target-version = "py313"
+
+[lint]
+select = ["E", "F", "ASYNC", "TID", "I"]
+
+[lint.isort]
+force-sort-within-sections = true

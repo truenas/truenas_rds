@@ -23,6 +23,7 @@ use truenas_dns::client::{Loop, Resolver};
 use truenas_dns::message::{RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_SRV};
 use truenas_dns::{Data, Dnssec, Error, Failure, Step, Target, Walk};
 use truenas_ros::net::ClientConfig;
+use truenas_ros::net::client::UdpOpts;
 
 const NAME: &str = "_ldap._tcp.dc._msdcs.example.test";
 
@@ -715,7 +716,7 @@ fn a_query_waits_for_a_socket_that_another_holds() {
     };
     let elsewhere = silent(LOOPBACKS[0]);
     let held: Vec<_> = (0..3)
-        .map(|_| lp.open_udp(elsewhere, |_, _| {}).unwrap())
+        .map(|_| lp.open_udp(elsewhere, UdpOpts::default(), |_, _| {}).unwrap())
         .collect();
     let resolver = Resolver::new(vec![udp(LOOPBACKS[0], |query| vec![numbered(query)])]);
     let found = wait_all(&mut lp, 2, |lp, callback| {

@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+[package]
+name = "truenas_dsd_capi"
+version = "0.1.0"
+description = "The client of truenas_dsd for C and Python: a shared library, its header and a ctypes package"
+categories = ["authentication", "external-ffi-bindings"]
+keywords = ["passwd", "group", "active-directory", "ffi", "truenas"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# The shared library is what is installed. cargo builds it for the tests only beside a kind that they link.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+truenas_dsd_client = { path = "../truenas_dsd_client" }
+truenas_rds_common = { path = "../truenas_rds_common", default-features = false }
+
+[dev-dependencies]
+# Writes the header from the source, to which a test holds the one in the tree.
+cbindgen = { version = "0.29", default-features = false }
+truenas_testkit = { path = "../truenas_testkit", features = ["dsd"] }
+
+[lints]
+workspace = true

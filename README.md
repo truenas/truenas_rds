@@ -1,7 +1,8 @@
 # truenas_rds
 
 Bindings to the system's Kerberos and GSSAPI libraries, an LDAP client, the client side of FreeIPA,
-Active Directory, and the local winbindd and sssd, and a cache of the users and groups of those domains.
+Active Directory, and the local winbindd and sssd, a cache of the users and groups of those domains, a daemon
+that serves it, and clients of that daemon for Rust, C and Python.
 
 A virtual workspace with no umbrella crate. A member takes another only where
 it builds on it; depend on the ones you need.
@@ -23,6 +24,15 @@ it builds on it; depend on the ones you need.
   changed in each directory, and able to map a client certificate to its user
 - [`truenas_ds_client`](crates/truenas_ds_client/): Users, groups, SIDs and domains from the local winbindd
   and sssd, over their client protocols
+- [`truenas_dsd`](crates/truenas_dsd/): A daemon that keeps the cache of `truenas_ds_cache` up to date and
+  answers for it over two Unix sockets: users, groups and domains for every user of the host in XDR, and its
+  status, refreshes, configuration and stop for root in JSON-RPC 2.0
+- [`truenas_dsd_capi`](crates/truenas_dsd_capi/): The client of `truenas_dsd` as a C library with its header,
+  and a Python package over that library
+- [`truenas_dsd_client`](crates/truenas_dsd_client/): A blocking client of `truenas_dsd`, and the protocol of
+  its requests in the language of RFC 4506 and in Rust
+- [`truenas_dsd_nss`](crates/truenas_dsd_nss/): The module of `truenas_dsd` for glibc's Name Service Switch,
+  which answers the `passwd`, `group` and `initgroups` databases from the daemon
 - [`truenas_gssapi`](crates/truenas_gssapi/): GSSAPI over the system `libgssapi_krb5`: names, key-table and
   credential-cache credentials, and both sides of the security-context loop, for SPNEGO and Kerberos, with
   channel bindings, and the PAC of an initiator's ticket where the library verified it
@@ -74,6 +84,11 @@ it builds on it; depend on the ones you need.
   client needs io_uring
 - `libssl-dev` and `pkg-config` to build `truenas_netlogon`, whose `client` feature fetches truenas_ros by
   git and needs io_uring at run time
+- What `truenas_ds_cache` needs, to build and run `truenas_dsd`, whose build also fetches `truenas_jsonrpc`
+  from truenas_ros_utils by git; at run time it needs io_uring and Linux 6.18.16 or later
+- Nothing extra to build `truenas_dsd_client`, `truenas_dsd_capi` and `truenas_dsd_nss`, whose builds fetch
+  `truenas_xdr` from truenas_ros_utils by git; at run time they need `truenas_dsd`, the Python package needs
+  Python 3.13 or later, and the module needs glibc
 - Nothing extra to build `truenas_ds_client`; at run time it needs a
   winbindd of interface version 33 or an sssd, and the user that daemon runs
   as to own its socket directory
@@ -102,6 +117,7 @@ Optional, for the full test suite:
   `truenas_ipa`'s live suite; for its sssd part, root, `unshare`, `mount`,
   `chroot`, an sssd with its IPA provider (`sssd-ipa`), and
   `libsasl2-modules-gssapi-mit`, with which that sssd binds
+- `python3` of version 3.13 or later, for the Python package of `truenas_dsd_capi`
 - `valgrind` for the memcheck run
 
 ## Building and testing
@@ -212,6 +228,18 @@ each SID with the daemon's, and their own entries' identifiers with the
 directory's. The sssd and Active Directory suites then change their
 directories, refresh the cache, and hold it to a new build of each.
 
+`truenas_dsd`'s suite runs the daemon over a scripted LDAP directory on a loopback port and talks to it over
+its sockets. It skips without io_uring, or where io_uring does not give the credentials and the pidfd of a
+Unix socket's peer, as before Linux 6.18.16; `TRUENAS_REQUIRE_IO_URING=1`, which CI sets, makes either a
+failure.
+
+`truenas_dsd_client`'s suites need nothing: the client runs against a scripted daemon on a socket of its own.
+So does `truenas_dsd_capi`'s C program, which the suite compiles with the C compiler that rustc links with.
+`truenas_dsd_nss`'s suite compiles a C program the same way, which makes the module the one service of its
+own lookups and calls glibc's functions against such a daemon.
+The suite of its Python package skips without `python3` of version 3.13 or later;
+`TRUENAS_DSD_REQUIRE_PYTHON=1`, which CI sets, makes that a failure.
+
 `truenas_pac`'s suites need nothing.
 
 `truenas_ipa`'s codec and refusal suites need nothing. Its live suite runs
@@ -239,7 +267,7 @@ memcheck="valgrind --error-exitcode=99 \
     --leak-check=full --errors-for-leak-kinds=definite --quiet --fair-sched=yes \
     --suppressions=$PWD/valgrind.supp --trace-children=yes \
     --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,\
-*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify"
+*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify,*/cc,*/python3"
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$memcheck" \
     cargo test --workspace -- --skip samba_ad
 ```
@@ -259,6 +287,6 @@ follow.
 
 ## License
 
-`truenas_ad`, `truenas_ds_cache`, `truenas_ds_client`, `truenas_ipa`,
-`truenas_ldap` and `truenas_netlogon` are GPL-3.0-or-later, see [`COPYING`](COPYING). The other crates
+`truenas_ad`, `truenas_ds_cache`, `truenas_ds_client`, `truenas_dsd`, `truenas_ipa`, `truenas_ldap` and
+`truenas_netlogon` are GPL-3.0-or-later, see [`COPYING`](COPYING). The other crates
 are MIT, see [`LICENSE`](LICENSE).

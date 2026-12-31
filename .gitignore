@@ -1,4 +1,7 @@
 # Cargo build artifacts
 /target
 
+# What Python compiles where the package is imported from the tree
+__pycache__/
+
 # Cargo.lock is committed (this workspace ships a binary-relevant CI); keep it.

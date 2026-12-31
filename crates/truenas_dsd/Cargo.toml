@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "truenas_dsd"
+version = "0.1.0"
+description = """\
+    A daemon that keeps the cache of a host's directory users and groups up to date and answers for it over \
+    Unix sockets"""
+categories = ["authentication", "network-programming"]
+keywords = ["ldap", "active-directory", "freeipa", "daemon", "truenas"]
+edition.workspace = true
+license = "GPL-3.0-or-later"
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+truenas_ds_cache = { path = "../truenas_ds_cache" }
+truenas_dsd_client = { path = "../truenas_dsd_client" }
+truenas_rds_common = { path = "../truenas_rds_common", features = ["event_loop"] }
+
+[dependencies.truenas_jsonrpc]
+workspace = true
+
+# `net-server-readers` lets the server's thread run the cache's loop and take the signals.
+[dependencies.truenas_ros]
+workspace = true
+features = ["log", "net-client-async", "net-server", "net-server-readers", "signal"]
+
+[dev-dependencies]
+# The suite makes a socket that a child connects, and it signals the daemon.
+rustix = { version = "1", features = ["net", "process"] }
+serde_json = "1"
+tempfile = "3"
+# The messages of the scripted directory that the suite's daemon reads.
+truenas_ldap = { path = "../truenas_ldap" }
+truenas_testkit = { path = "../truenas_testkit", features = ["event_loop"] }
+
+[lints]
+workspace = true

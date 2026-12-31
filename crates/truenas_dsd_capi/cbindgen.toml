@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: MIT
+# How cbindgen writes include/truenas_dsd_client.h, which tests/header.rs holds to the source.
+language = "C"
+style = "tag"
+documentation_style = "c99"
+line_length = 110
+include_guard = "TRUENAS_DSD_CLIENT_H"
+no_includes = true
+sys_includes = ["stddef.h", "stdint.h"]
+usize_is_size_t = true
+cpp_compat = true
+autogen_warning = "// cbindgen writes this file from the source of truenas_dsd_capi. Change it there."
+
+# What holds for every function stands here once, and the doc of each function in the source adds its own.
+header = """
+// SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+// SPDX-License-Identifier: MIT
+
+// The users and groups of a host's directories, from the daemon truenas_dsd. Link with -ltruenas_dsd_client.
+//
+// A function that gives an int gives 0, or an errno where it failed, and dsd_client_error() then has the
+// reason. A lookup that finds nothing has not failed. It gives 0 and sets what it found to NULL.
+//
+//   EAGAIN           The daemon has not read the directories yet, or it is stopping, or its cache lacks the
+//                    entry and it could not ask the directory in time.
+//   EINVAL           An argument is not one that the function takes.
+//   EIO              The daemon could not read its cache, or the library failed.
+//   EMSGSIZE         The answer takes more than a reply of the daemon holds.
+//   ENOTUNIQ         Several names differ from the one asked for in case alone, or the one that matches does
+//                    so beyond ASCII case, which no domain controller has confirmed.
+//   EPROTO           The daemon's answer does not follow the protocol.
+//   EPROTONOSUPPORT  The daemon speaks another version of the protocol.
+//   ETIMEDOUT        The daemon did not answer within the client's timeout.
+//
+// Any other errno is that of a call on the daemon's socket, such as ENOENT and ECONNREFUSED where no daemon
+// runs.
+//
+// The library allocates every answer, and one call of the answer's own function frees all of it. Until then
+// it stays as it is, even once its client is freed.
+//
+// The calls of one client may not overlap, so threads that ask at the same time each need a client of their
+// own. No function is a cancellation point. A cancellation that comes while a thread is inside a function
+// acts after the function has returned, so a thread that waits for the daemon ends no sooner than its call
+// does.
+//
+// A client keeps its connection from one call to the next. The connection takes no descriptor below 3, even
+// in a program that has closed its standard input, output or error. A child after fork() may use its parent's
+// client, unless a call of it was under way at the fork. The library knows a child of fork() by a handler
+// of pthread_atfork() and any other child by its pid, so a child that fork() did not make and that has its
+// parent's pid needs a client of its own.
+//
+// A text is UTF-8 and ends in a NUL."""

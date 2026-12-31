@@ -18,6 +18,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
+name = "cbindgen"
+version = "0.29.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ecb53484c9c167ba674026b656d8a27d7657a58e6066aa902bfb1a4aa00ae20"
+dependencies = [
+ "heck",
+ "indexmap",
+ "log",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -32,6 +50,12 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "errno"
@@ -90,6 +114,28 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown",
 ]
 
 [[package]]
@@ -330,6 +376,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -393,6 +448,45 @@ checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "toml"
+version = "0.9.12+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf92845e79fc2e2def6a5d828f0801e29a2f8acc037becc5ab08595c7d5e9863"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.7.5+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e1cfed4a3038bc5a127e35a2d360f145e1f4b971b551a2ba5fd7aedf7e1347"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -513,6 +607,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "truenas_dsd"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "truenas_ds_cache",
+ "truenas_dsd_client",
+ "truenas_jsonrpc",
+ "truenas_ldap",
+ "truenas_rds_common",
+ "truenas_ros",
+ "truenas_testkit",
+]
+
+[[package]]
+name = "truenas_dsd_capi"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "libc",
+ "truenas_dsd_client",
+ "truenas_rds_common",
+ "truenas_testkit",
+]
+
+[[package]]
+name = "truenas_dsd_client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "tempfile",
+ "truenas_testkit",
+ "truenas_xdr",
+]
+
+[[package]]
+name = "truenas_dsd_nss"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "truenas_dsd_client",
+ "truenas_rds_common",
+ "truenas_testkit",
+]
+
+[[package]]
 name = "truenas_gssapi"
 version = "0.1.0"
 dependencies = [
@@ -542,6 +687,15 @@ dependencies = [
  "truenas_rds_common",
  "truenas_ros",
  "truenas_testkit",
+]
+
+[[package]]
+name = "truenas_jsonrpc"
+version = "0.1.0"
+source = "git+https://github.com/truenas/truenas_ros_utils?rev=2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa#2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -631,7 +785,7 @@ dependencies = [
 [[package]]
 name = "truenas_ros"
 version = "0.1.0"
-source = "git+https://github.com/truenas/truenas_ros?rev=99a3c47359ea8daaed0b406932b1288c5fdeb58d#99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+source = "git+https://github.com/truenas/truenas_ros?rev=fb1da1fab3f42f60f0d27cbcb1d8126e87ebf1e2#fb1da1fab3f42f60f0d27cbcb1d8126e87ebf1e2"
 dependencies = [
  "bitflags",
  "libc",
@@ -645,6 +799,7 @@ dependencies = [
  "libc",
  "openssl",
  "tempfile",
+ "truenas_dsd_client",
  "truenas_rds_common",
  "truenas_ros",
 ]
@@ -706,6 +861,18 @@ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zmij"

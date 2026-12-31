@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use truenas_dns::client::Resolver;
 use truenas_ldap::client::Loop;
 use truenas_rds_common::event_loop::{later, random};
-use truenas_ros::net::client::{SockId, TimerId};
+use truenas_ros::net::client::{SockId, TimerId, UdpOpts};
 
 #[cfg(feature = "cache")]
 use crate::cache::DcCache;
@@ -516,7 +516,7 @@ fn socket(lp: &mut Loop, round: &Rc<RefCell<Round>>, to: SocketAddr) -> std::io:
         return Ok(*sock);
     }
     let heard = Rc::clone(round);
-    let sock = lp.open_udp(to, move |lp, datagram| {
+    let sock = lp.open_udp(to, UdpOpts::default(), move |lp, datagram| {
         if let Some(pings) = heard.borrow_mut().pings.as_mut() {
             match datagram {
                 Ok(datagram) => pings.received(to, &datagram),

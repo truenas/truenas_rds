@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 iXsystems, Inc, DBA TrueNAS
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[Unit]
+Description=Cache of directory users and groups
+# The daemon answers for users and groups, so what looks them up is ordered behind it.
+Wants=nss-user-lookup.target
+Before=nss-user-lookup.target
+# No limit on starts, since every lookup of the host waits on the daemon. RestartSec= paces a daemon that
+# fails again and again.
+StartLimitIntervalSec=0
+
+[Service]
+# The daemon says READY=1 once both sockets listen.
+Type=notify
+# --secrets and --log-level go into TRUENAS_DSD_OPTIONS, which is empty unless the file sets it.
+Environment=TRUENAS_DSD_OPTIONS=
+EnvironmentFile=-/etc/default/truenas_dsd
+ExecStart=/usr/bin/truenas_dsd $TRUENAS_DSD_OPTIONS
+# A reload has ended when systemctl returns, and it fails where the daemon does not take the configuration.
+ExecReload=/usr/bin/truenas_dsd --reload $TRUENAS_DSD_OPTIONS
+# The thread that answers every request says WATCHDOG=1 twice in this time.
+WatchdogSec=30s
+Restart=on-failure
+RestartSec=1s
+# 2 is a wrong command line and 78 a configuration that cannot be read. Neither mends without a change.
+RestartPreventExitStatus=2 78
+# A stop waits 10 seconds at most for the answers under way.
+TimeoutStopSec=30s
+# 16384 connections, and as many again for the cache and the directory's servers.
+LimitNOFILE=32768
+# The daemon reads the namespaces of each peer's process, which takes CAP_SYS_PTRACE for a process of
+# another user. Its files belong to root, so it needs no capability to reach them.
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+# /usr, /boot and /etc are read-only. The cache and the sockets are elsewhere.
+ProtectSystem=full
+# PrivateUsers= and PrivatePIDs= stay unset. The daemon takes a peer for root or for its own user only
+# where the peer shares its user namespace and its PID namespace.
+# ProcSubset= stays unset. The daemon reads the host's name under /proc/sys and its IPv6 addresses under
+# /proc/net.
+
+[Install]
+WantedBy=multi-user.target

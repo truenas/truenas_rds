@@ -210,6 +210,8 @@ fn a_member_list_given_in_parts_is_read_whole() {
             ("small".to_owned(), vec!["bob".to_owned()]),
         ]
     );
+    assert_eq!(cache.gids_of("alice").unwrap(), [3001]);
+    assert_eq!(cache.gids_of("bob").unwrap(), [3001, 3002]);
 }
 
 fn built(lp: &mut Loop, settings: &Config, secrets: Rc<Secrets>) -> truenas_ds_cache::Result<Report> {

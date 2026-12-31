@@ -59,6 +59,8 @@
 //! | `user_history` | a SID of the user's history | the name's key |
 //! | `group_history` | a SID of the group's history | the name's key |
 //! | `unserved_sids` | the SID of an object that the build read and does not serve | empty |
+//! | `memberships` | a member's name's key | the number of the set of its gids, an `unsigned int` |
+//! | `gid_sets` | the number of a set | its gids in rising order, an `unsigned int gids<>` |
 //! | `meta` | `version` | the version of the layout and of the fold's Unicode, a `store_version` |
 //! | `meta` | `generation` | the generation that readers use, 0 or 1, an `unsigned int` |
 //! | `meta` | `domains` | how each domain read names its entries, a `domain_record domains<>` |
@@ -74,6 +76,18 @@
 //! each kept group can be given every member at any depth. The aliases go into runs of their own, which are
 //! merged last beside the runs of the folded names, so that an alias that is a name or that two entries share
 //! is known before any alias is kept.
+//!
+//! Once the groups are merged, the build indexes their members. It reads the generation's groups in the order
+//! of their names and keeps the number of a set of gids for each member. A group moves each member that it
+//! lists from the member's set to the set that the group's gid makes of it, so the members that the same
+//! groups list have one set between them. While the sets grow they are chains of links in `stage.links`. A
+//! link holds the number of the set that it extends, or 0 where it begins one, and the gid that it adds. The
+//! number of a set is the place of its last link, counted from 1. The build then writes each set that a
+//! member ends with into `gid_sets`, and each member with the number of its set into `memberships`. Both hold
+//! what the generation's groups list and nothing else, and [`Cache::gids_of`] reads a member's gids there
+//! without reading a group. The build holds about 32 MiB of members at a time. Where the groups list more, it
+//! reads the groups once for each range of names that fits, and the members of two ranges have no set between
+//! them.
 //!
 //! A name's key is the name where it is no longer than 506 bytes, which a build can sort under the five bytes
 //! of a run within the 511 bytes that LMDB takes in a key. A longer name's key is its first 473 bytes, then
@@ -205,8 +219,9 @@
 //! be read. A cache holds the records of the one version that `meta` gives, and a cache of another version is
 //! not read, whether its layout or the Unicode that folded its names differs. A build over a store of another
 //! version begins from an empty store. Each read checks the version in the snapshot that it reads, so a
-//! [`Cache`] that a build of another version rewrote after it was opened refuses the read as
-//! [`Error::Stale`] and must be opened again.
+//! [`Cache`] that a build of another version cleared or rewrote after it was opened refuses the read as
+//! [`Error::Stale`] and must be opened again. [`Cache::read`] asks any number of things of one [`Snapshot`],
+//! and so of one build, and the texts of the entries that it gives are those of the store and not copies.
 //!
 //! # The mirror
 //!
@@ -352,6 +367,7 @@ mod certmap;
 pub mod config;
 mod confirm;
 mod error;
+mod gid_sets;
 mod map;
 mod mirror;
 mod model;
@@ -364,5 +380,5 @@ pub use confirm::{Confirm, Confirmed};
 pub use error::{Error, Result};
 pub use model::{Group, Identity, User, Uuid};
 pub use read::Pass;
-pub use store::{Cache, Case, NameMatch, Page};
+pub use store::{Cache, Case, NameMatch, Page, Snapshot};
 pub use truenas_rds_common::sid::Sid;

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use truenas_ros::Errno;
-use truenas_ros::net::client::{Message, SockId, TimerId};
+use truenas_ros::net::client::{Message, SockId, TimerId, UdpOpts};
 use truenas_ros::net::{CloseReason, ConnId, ConnectOpts, Framing};
 
 use crate::answer::{Answer, HostAnswers, Target, answer};
@@ -732,7 +732,7 @@ fn ask_udp(lp: &mut Loop, query: &Query, at: usize) -> io::Result<()> {
         return lp.send_datagram(sock, bytes);
     }
     let handled = Rc::clone(query);
-    let sock = lp.open_udp(server, move |lp, datagram| {
+    let sock = lp.open_udp(server, UdpOpts::default(), move |lp, datagram| {
         on_datagram(lp, &handled, at, datagram)
     })?;
     if let Err(err) = lp.send_datagram(sock, bytes) {

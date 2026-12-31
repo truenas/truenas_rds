@@ -12,6 +12,8 @@ rust-version.workspace = true
 publish = false
 
 [features]
+# A scripted daemon for the suites of those that ask `truenas_dsd` through its client.
+dsd = ["dep:truenas_dsd_client"]
 # Loops of `truenas_rds_common` for the tests of the clients.
 event_loop = ["dep:truenas_rds_common", "dep:libc", "dep:truenas_ros"]
 # What the live suites share, with certificates from the `openssl` crate.
@@ -22,6 +24,7 @@ tls = ["dep:openssl"]
 [dependencies]
 tempfile = "3"
 openssl = { version = "0.10", optional = true }
+truenas_dsd_client = { path = "../truenas_dsd_client", optional = true }
 truenas_rds_common = { path = "../truenas_rds_common", optional = true }
 libc = { version = "0.2", optional = true }
 

@@ -9,46 +9,76 @@ use truenas_rds_common::sid::Sid;
 use crate::error::Error;
 
 /// A user, as its domain's daemon gives it to NSS, with the directory's display name and identifiers
-/// beside it.
+/// beside it. A [`Snapshot`](crate::Snapshot) gives one whose texts are `&str` and borrow from the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct User {
+pub struct User<T = String> {
     /// The DNS name of the user's domain.
-    pub domain: String,
+    pub domain: T,
     /// The name, as the daemon writes it.
-    pub name: String,
+    pub name: T,
     /// The uid, which the idmap gives in an Active Directory domain and the directory gives in the others.
     pub uid: u32,
     /// The primary group's gid.
     pub gid: u32,
     /// The GECOS field, as the daemon gives it.
-    pub gecos: String,
+    pub gecos: T,
     /// The home directory, which is the domain's `homedir` unless the domain takes the directory's own.
-    pub home: String,
+    pub home: T,
     /// The login shell, which is the domain's `shell` unless the domain takes the directory's own.
-    pub shell: String,
+    pub shell: T,
     /// The name the directory gives for display. winbindd leaves it out of GECOS.
-    pub display_name: Option<String>,
+    pub display_name: Option<T>,
     /// The principal that the KDC issues the user's tickets in, where the directory names one. A FreeIPA
     /// user's is its `krbCanonicalName`, or else its `krbPrincipalName` where that has one value. An Active
     /// Directory user's is its `sAMAccountName` at the realm of its domain. A generic LDAP user has none.
-    pub principal: Option<String>,
+    pub principal: Option<T>,
     /// The identifiers the directory gives the entry.
     pub identity: Identity,
 }
 
-/// A group, as its domain's daemon gives it to NSS, with the directory's identifiers beside it.
+impl From<User<&str>> for User {
+    fn from(user: User<&str>) -> User {
+        User {
+            domain: user.domain.to_owned(),
+            name: user.name.to_owned(),
+            uid: user.uid,
+            gid: user.gid,
+            gecos: user.gecos.to_owned(),
+            home: user.home.to_owned(),
+            shell: user.shell.to_owned(),
+            display_name: user.display_name.map(str::to_owned),
+            principal: user.principal.map(str::to_owned),
+            identity: user.identity,
+        }
+    }
+}
+
+/// A group, as its domain's daemon gives it to NSS, with the directory's identifiers beside it. A
+/// [`Snapshot`](crate::Snapshot) gives one whose texts are `&str` and borrow from the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Group {
+pub struct Group<T = String> {
     /// The DNS name of the group's domain.
-    pub domain: String,
+    pub domain: T,
     /// The name, as the daemon writes it.
-    pub name: String,
+    pub name: T,
     /// The gid, which the idmap gives in an Active Directory domain and the directory gives in the others.
     pub gid: u32,
     /// The members' names, as the daemon writes them, sorted.
-    pub members: Vec<String>,
+    pub members: Vec<T>,
     /// The identifiers the directory gives the entry.
     pub identity: Identity,
+}
+
+impl From<Group<&str>> for Group {
+    fn from(group: Group<&str>) -> Group {
+        Group {
+            domain: group.domain.to_owned(),
+            name: group.name.to_owned(),
+            gid: group.gid,
+            members: group.members.into_iter().map(str::to_owned).collect(),
+            identity: group.identity,
+        }
+    }
 }
 
 /// The identifiers of an entry, as its kind of directory has them: its SID, where it has one, and the
@@ -169,13 +199,13 @@ impl FromStr for Uuid {
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (at, byte) in self.0.iter().enumerate() {
-            if matches!(at, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{byte:02x}")?;
+        let mut text = [b'-'; 36];
+        let digits = (0..text.len()).filter(|at| !HYPHENS.contains(at));
+        let nibbles = self.0.iter().flat_map(|byte| [byte >> 4, byte & 0xf]);
+        for (at, nibble) in digits.zip(nibbles) {
+            text[at] = b"0123456789abcdef"[usize::from(nibble)];
         }
-        Ok(())
+        f.write_str(std::str::from_utf8(&text).expect("a UUID's text is ASCII"))
     }
 }
 

@@ -251,6 +251,36 @@ fn a_change_on_a_server_behind_the_caches_clock() {
     assert_eq!(held.gecos, "Alice Liddell");
 }
 
+/// The store in the crate doc: a derivation makes `memberships` of the groups that it keeps, so a refresh
+/// that reads a group whose members changed gives each member's gids as the groups now list them.
+#[test]
+fn a_refresh_gives_the_gids_of_a_member_as_the_groups_now_list_it() {
+    let Some(mut scripted) = scripted() else {
+        return;
+    };
+    {
+        let mut held = scripted.directory.lock().unwrap();
+        held.users = vec![
+            user("alice", 2001, U1, "20000101000000"),
+            user("bob", 2002, U2, "20000101000000"),
+        ];
+        held.groups = vec![group("staff", 3001, &["alice"], G1, "20000101000000")];
+    }
+    let settings = scripted.settings("");
+    scripted.run(&settings, false);
+    let cache = Cache::open(&settings.cache.path).unwrap();
+    assert_eq!(cache.gids_of("alice").unwrap(), [3001]);
+    assert_eq!(cache.gids_of("bob").unwrap(), [0u32; 0]);
+    scripted.directory.lock().unwrap().groups = vec![group("staff", 3001, &["bob"], G1, "20000101000010")];
+    let refreshed = scripted.run(&settings, true);
+    assert_eq!(
+        (refreshed.domains[0].pass, refreshed.domains[0].changed),
+        (Pass::Changes, 1)
+    );
+    assert_eq!(cache.gids_of("alice").unwrap(), [0u32; 0]);
+    assert_eq!(cache.gids_of("bob").unwrap(), [3001]);
+}
+
 /// The `domain_state` record in the crate doc: a refresh under settings other than those that a domain was
 /// last read under reads it whole and derives it again, and the next refresh goes on from its mark.
 #[test]

@@ -15,9 +15,12 @@
 //! and [`dns_name`] writes a name as the labels of a DNS message. [`ber_message`] reads a message of X.690
 //! off a stream, and [`tlv`] writes an element of X.690. [`http_request`] reads a request of HTTP/1.1 off a
 //! stream, and [`hole`] fills the accept queue of a listener, so that a connect there goes unanswered.
-//! [`kdc`] runs a realm of MIT Kerberos of a test's own, and [`samba`] a Samba AD DC. `live`, under the
-//! feature of that name, holds what the live suites share, and `tls`, under its own, makes the keys and
-//! certificates of the suites' TLS servers. [`skip!`] skips a suite that cannot run unless its gate is set.
+//! [`framed`] serves a Unix socket whose messages come behind their length, and `dsd`, under the feature of
+//! that name, is a scripted `truenas_dsd`. [`library`] finds the shared library that a package builds and
+//! runs C programs over it. [`kdc`] runs a realm of MIT Kerberos of a test's own, and [`samba`] a Samba AD
+//! DC. `live`, under the feature of that name, holds what the live suites share, and `tls`, under its own,
+//! makes the keys and certificates of the suites' TLS servers. [`skip!`] skips a suite that cannot run unless
+//! its gate is set.
 //!
 //! ```
 //! let sum = truenas_testkit::check!("adds", || 2 + 2);
@@ -26,9 +29,13 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dsd")]
+pub mod dsd;
 #[cfg(feature = "event_loop")]
 pub mod event_loop;
+pub mod framed;
 pub mod kdc;
+pub mod library;
 #[cfg(feature = "live")]
 pub mod live;
 pub mod samba;

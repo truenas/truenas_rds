@@ -22,8 +22,8 @@ fn runs() {
     assert!(!is_run("other-42", "tnrds-"));
 }
 
-/// AGENTS.md, `truenas_testkit`: the run's tag is eight digits that the process makes once, and a sweep's
-/// check takes a name that the run gives with it as the run's.
+/// The crate's `AGENTS.md`: the run's tag is eight digits that the process makes once, and a sweep's check
+/// takes a name that the run gives with it as the run's.
 #[test]
 fn a_run_tag_is_eight_digits_made_once() {
     let tag = run_tag();

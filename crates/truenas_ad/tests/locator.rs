@@ -18,6 +18,7 @@ use truenas_dns::client::Resolver;
 use truenas_dns::message::{CLASS_IN, RCODE_NOERROR, RCODE_NXDOMAIN, TYPE_A, TYPE_SRV};
 use truenas_ldap::client::Loop;
 use truenas_rds_common::event_loop::{ClientConfig, Options, config};
+use truenas_ros::net::client::UdpOpts;
 use truenas_testkit::dns_name;
 use truenas_testkit::event_loop::{new_loop, new_loop_configured, wait};
 
@@ -532,7 +533,7 @@ fn a_ping_waits_for_a_socket() {
     let count = Arc::new(Mutex::new(0));
     let address = dc(Some(writable("dc1.ad.test", HERE, HERE)), count.clone());
     let sockets: Vec<_> = (0..lp.config().udp_sockets)
-        .map(|_| lp.open_udp(address, |_, _| {}).unwrap())
+        .map(|_| lp.open_udp(address, UdpOpts::default(), |_, _| {}).unwrap())
         .collect();
     lp.timer(Duration::from_millis(200), move |lp| {
         for sock in sockets {
@@ -612,7 +613,7 @@ mod cached {
         let live = dc(Some(writable("dc1.ad.test", HERE, HERE)), Arc::new(Mutex::new(0)));
         dcs.set_affinity(DOMAIN, live, SystemTime::now()).unwrap();
         let sockets: Vec<_> = (0..lp.config().udp_sockets)
-            .map(|_| lp.open_udp(live, |_, _| {}).unwrap())
+            .map(|_| lp.open_udp(live, UdpOpts::default(), |_, _| {}).unwrap())
             .collect();
         let mut locator = Locator::new(Resolver::new(Vec::new()));
         locator.set_timeout(Duration::from_millis(300));

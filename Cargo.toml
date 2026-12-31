@@ -17,8 +17,12 @@ rust-version = "1.100.1"
 # workspace through a deliberate edit here.
 [workspace.dependencies.truenas_ros]
 git = "https://github.com/truenas/truenas_ros"
-rev = "99a3c47359ea8daaed0b406932b1288c5fdeb58d"
+rev = "fb1da1fab3f42f60f0d27cbcb1d8126e87ebf1e2"
 default-features = false
+
+[workspace.dependencies.truenas_jsonrpc]
+git = "https://github.com/truenas/truenas_ros_utils"
+rev = "2f897bdf7110f77e4f5196d8c35e89f91fc3ecaa"
 
 [workspace.dependencies.truenas_ktls]
 git = "https://github.com/truenas/truenas_ros_utils"

@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::{File, TryLockError};
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use crate::build::PassedOver;
 use crate::certificate::{self, Mapped, Mapping};
 use crate::certmap::{self, Chosen, Found, Rules};
 use crate::error::{Error, Result};
+use crate::gid_sets::{self, GidSets};
 use crate::map::fold;
 use crate::mirror::{Mirror, State, resume};
 use crate::model::{Group, Identity, User, Uuid};
@@ -66,6 +68,8 @@ const UNSERVED: &str = "unserved_sids";
 const USERS_FOLDED: &str = "users_folded";
 const GROUPS_FOLDED: &str = "groups_folded";
 const CERTIFICATES: &str = "certificates";
+const MEMBERSHIPS: &str = "memberships";
+const GID_SETS: &str = "gid_sets";
 const META: &str = "meta";
 const META_VERSION: &[u8] = b"version";
 const META_GENERATION: &[u8] = b"generation";
@@ -79,12 +83,15 @@ const STAGE_MEMBERS: &str = "stage.members";
 const STAGE_RUNS: &str = "stage.runs";
 const STAGE_DOMAIN_RUNS: &str = "stage.domain_runs";
 const STAGE_PRIMARIES: &str = "stage.primaries";
+const STAGE_LINKS: &str = "stage.links";
 
 const LOCK: &str = "build.lock";
 
 const FLATTEN_BATCH: usize = 1000;
 
 const RUN_BYTES: usize = 8 << 20;
+
+const MEMBER_BYTES: usize = 32 << 20;
 
 fn options() -> EnvOptions {
     EnvOptions {
@@ -218,6 +225,8 @@ struct Generation {
     user_history: Db,
     group_history: Db,
     unserved: Db,
+    memberships: Db,
+    gid_sets: Db,
 }
 
 impl Generation {
@@ -245,10 +254,12 @@ impl Generation {
             user_history: db(USER_HISTORY)?,
             group_history: db(GROUP_HISTORY)?,
             unserved: db(UNSERVED)?,
+            memberships: db(MEMBERSHIPS)?,
+            gid_sets: db(GID_SETS)?,
         })
     }
 
-    fn all(&self) -> [&Db; 14] {
+    fn all(&self) -> [&Db; 16] {
         [
             &self.users,
             &self.uids,
@@ -264,6 +275,8 @@ impl Generation {
             &self.user_history,
             &self.group_history,
             &self.unserved,
+            &self.memberships,
+            &self.gid_sets,
         ]
     }
 }
@@ -276,10 +289,11 @@ struct Stage {
     runs: Db,
     domain_runs: Db,
     primaries: Db,
+    links: Db,
 }
 
 impl Stage {
-    fn all(&self) -> [&Db; 7] {
+    fn all(&self) -> [&Db; 8] {
         [
             &self.users,
             &self.groups,
@@ -288,6 +302,7 @@ impl Stage {
             &self.runs,
             &self.domain_runs,
             &self.primaries,
+            &self.links,
         ]
     }
 
@@ -467,6 +482,7 @@ pub(crate) struct Staging {
     groups: usize,
     chunk: usize,
     flatten: usize,
+    held: usize,
     mirror: Mirror,
     changed: usize,
     domain_sids: Vec<(Sid, String)>,
@@ -560,6 +576,7 @@ impl Staging {
             runs: Db::create(&env, STAGE_RUNS)?,
             domain_runs: Db::create(&env, STAGE_DOMAIN_RUNS)?,
             primaries: Db::create(&env, STAGE_PRIMARIES)?,
+            links: Db::create(&env, STAGE_LINKS)?,
         };
         Ok(Staging {
             env,
@@ -574,6 +591,7 @@ impl Staging {
             groups: 0,
             chunk: RUN_BYTES,
             flatten: FLATTEN_BATCH,
+            held: MEMBER_BYTES,
             mirror,
             changed: 0,
             domain_sids: Vec::new(),
@@ -950,11 +968,12 @@ impl Staging {
             })?;
             self.merge_generation()?;
         }
+        self.index_members()?;
         self.merge_aliases(Index::UserAliases, Index::UsersFolded)?;
         self.merge_aliases(Index::GroupAliases, Index::GroupsFolded)?;
         self.env.write(|txn| {
             txn.clear(&self.stage.runs)?;
-            Ok(())
+            txn.clear(&self.stage.links)
         })?;
         for runs in &mut self.runs {
             runs.clear();
@@ -998,6 +1017,108 @@ impl Staging {
             )?);
         }
         Ok(clashes)
+    }
+
+    fn index_members(&self) -> Result<()> {
+        let mut sets = GidSets::new(self.held);
+        let mut after = None;
+        loop {
+            after = self.add_members(&mut sets, after.as_deref())?;
+            self.stage_links(&mut sets)?;
+            if after.is_some() {
+                continue;
+            }
+            self.write_sets(&mut sets)?;
+            if !sets.next_range() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn add_members(&self, sets: &mut GidSets, after: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+        self.env.read(|txn| {
+            let mut cursor = txn.cursor(&self.generation.groups)?;
+            let mut at = resume(&mut cursor, &[], after)?;
+            while let Some((key, record)) = at {
+                let added = truenas_xdr::from_bytes_with::<GroupRecord<'_>>(record, Strictness::Strict)
+                    .map_err(Error::from)
+                    .and_then(|group| {
+                        let members = group.members.iter().filter(|name| !name.is_empty());
+                        sets.add(group.gid, members.map(|name| name_key(name)))
+                    });
+                if let Err(err) = added {
+                    return Ok(Err(err));
+                }
+                if sets.links_full() {
+                    return Ok(Ok(Some(key.to_vec())));
+                }
+                at = cursor.next()?;
+            }
+            Ok(Ok(None))
+        })?
+    }
+
+    fn stage_links(&self, sets: &mut GidSets) -> Result<()> {
+        let (first, links) = sets.take_parts();
+        self.env.write(|txn| {
+            for (at, part) in (first as u32..).zip(links.chunks(gid_sets::PART)) {
+                let links = part.as_flattened().as_flattened();
+                txn.put_append(&self.stage.links, at.to_be_bytes(), links)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn write_sets(&self, sets: &mut GidSets) -> Result<()> {
+        let members = sets.take_members();
+        let mut numbers: Vec<u32> = members.iter().map(|(_, set)| *set).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut left = &numbers[..];
+        while !left.is_empty() {
+            let records = self.env.read(|txn| {
+                let mut parts = Vec::new();
+                let mut cursor = txn.cursor(&self.stage.links)?;
+                let mut at = cursor.first()?;
+                while let Some((_, part)) = at {
+                    parts.push(part.as_chunks().0.as_chunks().0);
+                    at = cursor.next()?;
+                }
+                let mut records = Vec::new();
+                let mut weight = 0;
+                for set in left {
+                    let gids = gid_sets::gids(&parts, *set);
+                    let record = match gids.and_then(|gids| Ok(truenas_xdr::to_bytes(&gids)?)) {
+                        Ok(record) => record,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    weight += record.len();
+                    records.push(record);
+                    if weight > sets.batch() {
+                        break;
+                    }
+                }
+                Ok(Ok(records))
+            })??;
+            let (written, later) = left.split_at(records.len());
+            self.env.write(|txn| {
+                for (set, record) in written.iter().zip(&records) {
+                    txn.put_append(&self.generation.gid_sets, set.to_be_bytes(), record)?;
+                }
+                Ok(())
+            })?;
+            left = later;
+        }
+        for members in members.chunks(sets.batch() / gid_sets::ENTRY + 1) {
+            self.env.write(|txn| {
+                for (member, set) in members {
+                    txn.put_append(&self.generation.memberships, member, set.to_be_bytes())?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn merge_aliases(&mut self, aliases: Index, names: Index) -> Result<()> {
@@ -1218,7 +1339,7 @@ impl Staging {
                 };
                 if user.domain == domain {
                     if seen % step == 0 {
-                        sample.push(user);
+                        sample.push(user.into());
                     }
                     seen += 1;
                 }
@@ -1656,12 +1777,8 @@ fn key_within(bytes: &[u8], max: usize) -> Cow<'_, [u8]> {
     Cow::Owned(key)
 }
 
-fn folded_start(name: &str) -> [u8; DIGEST_LEN] {
-    sha256(fold(name).as_bytes())
-}
-
 fn folded_key(name: &str) -> Vec<u8> {
-    [folded_start(name), sha256(name.as_bytes())].concat()
+    [sha256(fold(name).as_bytes()), sha256(name.as_bytes())].concat()
 }
 
 fn kind(identity: &Identity) -> u32 {
@@ -1677,23 +1794,23 @@ trait Named {
     fn domain(&self) -> &str;
 }
 
-impl Named for User {
+impl Named for User<&str> {
     fn name(&self) -> &str {
-        &self.name
+        self.name
     }
 
     fn domain(&self) -> &str {
-        &self.domain
+        self.domain
     }
 }
 
-impl Named for Group {
-    fn domain(&self) -> &str {
-        &self.domain
+impl Named for Group<&str> {
+    fn name(&self) -> &str {
+        self.name
     }
 
-    fn name(&self) -> &str {
-        &self.name
+    fn domain(&self) -> &str {
+        self.domain
     }
 }
 
@@ -1709,7 +1826,8 @@ pub struct Page<'a> {
 }
 
 /// The users and groups of the last build that was kept. Each read checks the store's version in the
-/// snapshot that it reads, and a version other than this crate's is [`Error::Stale`].
+/// snapshot that it reads. A version other than this crate's is [`Error::Stale`], and so is a store that a
+/// build of such a version has cleared.
 pub struct Cache {
     env: Env,
     meta: Db,
@@ -1756,31 +1874,44 @@ impl Cache {
         })
     }
 
-    fn current(&self, txn: &ReadTxn<'_>) -> Result<()> {
-        match txn.get(&self.meta, META_VERSION)? {
-            Some(version) if version != version_record() => Err(Error::Stale(self.env.path().to_owned())),
-            _ => Ok(()),
-        }
-    }
-
     fn live(&self, txn: &ReadTxn<'_>) -> Result<&Generation> {
-        self.current(txn)?;
+        let stale = || Err(Error::Stale(self.env.path().to_owned()));
+        let version = txn.get(&self.meta, META_VERSION)?;
+        if version.is_some_and(|version| version != version_record()) {
+            return stale();
+        }
         match txn.get(&self.meta, META_GENERATION)? {
             Some(bytes) => match truenas_xdr::from_bytes_with::<u32>(bytes, Strictness::Strict)? {
                 generation @ (0 | 1) => Ok(&self.generations[generation as usize]),
                 _ => Err(Error::Record("a generation that is neither 0 nor 1")),
             },
-            None => Err(Error::Record("no build has been kept here")),
+            None => stale(),
         }
+    }
+
+    /// Read from one snapshot of the store, so that all that `read` asks of it is answered from one build. A
+    /// thread has one read of a cache under way at a time, so `read` asks the snapshot and not the cache.
+    pub fn read<T, E: From<Error>>(
+        &self,
+        read: impl FnOnce(&Snapshot<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let done = self.env.read(|txn| {
+            Ok(match self.live(txn) {
+                Ok(generation) => read(&Snapshot {
+                    cache: self,
+                    txn,
+                    generation,
+                }),
+                Err(err) => Err(err.into()),
+            })
+        });
+        done.unwrap_or_else(|err| Err(Error::from(err).into()))
     }
 
     /// The DNS names of the domains that the last build read whole, in the order of the configuration, and
     /// then those of the trusted domains that it read.
     pub fn domains(&self) -> Result<Vec<String>> {
-        let namings = self
-            .env
-            .read(|txn| Ok(self.current(txn).and_then(|()| self.namings(txn))))??;
-        Ok(namings.into_iter().map(|naming| naming.domain).collect())
+        self.read(|snapshot| snapshot.domains())
     }
 
     fn namings(&self, txn: &ReadTxn<'_>) -> Result<Vec<Naming>> {
@@ -1799,29 +1930,28 @@ impl Cache {
 
     /// The user that [`user_by_name`](Cache::user_by_name) finds, and how its name matched.
     pub fn user_by_name_matched(&self, name: &str, case: Case) -> Result<Option<(User, NameMatch)>> {
-        self.by_any_name(|g| (&g.users, &g.users_folded), name, case, decode_user, true)
+        self.read(|snapshot| {
+            let found = snapshot.user_by_name_matched(name, case)?;
+            Ok(found.map(|(user, matched)| (user.into(), matched)))
+        })
     }
 
     /// The user whose uid is `uid`.
     pub fn user_by_uid(&self, uid: u32) -> Result<Option<User>> {
-        self.record(|g| (&g.users, &g.uids), &uid.to_be_bytes(), decode_user)
+        self.read(|snapshot| Ok(snapshot.user_by_uid(uid)?.map(User::from)))
     }
 
     /// The user whose SID is `sid`, or else the user whose history holds it, as a DC resolves a SID of an
     /// account's history to the account, [MS-LSAT] 3.1.1.1.7. [`Identity::sid`] tells the two apart. A SID
     /// that a group or an object that the build read and does not serve holds as its own is no user's.
     pub fn user_by_sid(&self, sid: &Sid) -> Result<Option<User>> {
-        self.record_or(
-            |g| (&g.users, &g.user_sids, &g.group_sids, &g.user_history),
-            &sid.to_bytes(),
-            decode_user,
-        )
+        self.read(|snapshot| Ok(snapshot.user_by_sid(sid)?.map(User::from)))
     }
 
     /// The user whose UUID is `uuid`, as [`Identity::uuid`] gives an entry's. An Active Directory user is
     /// found by its `objectGUID`, which [`Uuid::from_guid`] reads as a DC gives it.
     pub fn user_by_uuid(&self, uuid: &Uuid) -> Result<Option<User>> {
-        self.record(|g| (&g.users, &g.user_uuids), uuid.as_bytes(), decode_user)
+        self.read(|snapshot| Ok(snapshot.user_by_uuid(uuid)?.map(User::from)))
     }
 
     /// The user that the client certificate `der` maps to, and by which [`Mapping`], among the domains that
@@ -1857,7 +1987,8 @@ impl Cache {
                         .any(|naming| naming.domain == domain && matches!(naming.kind, NamingKind::Ad { .. }))
                 };
                 let user = |held: &[u8]| -> Result<Option<User>> {
-                    txn.get(&generation.users, held)?.map(decode_user).transpose()
+                    let user = txn.get(&generation.users, held)?.map(decode_user);
+                    Ok(user.transpose()?.map(User::from))
                 };
                 let holders = |key: &[u8]| -> Result<Vec<Vec<u8>>> {
                     let prefix = sha256(key);
@@ -1997,7 +2128,6 @@ impl Cache {
     }
 
     fn certmaps(&self, txn: &ReadTxn<'_>) -> Result<Vec<(String, Rules)>> {
-        self.current(txn)?;
         let mut held = Vec::new();
         let mut cursor = txn.cursor(&self.meta)?;
         let mut at = cursor.seek(META_CERTMAP)?;
@@ -2019,13 +2149,10 @@ impl Cache {
     /// NTAuth store, and the CA that issued a user's certificate must be one of them itself, so a chain that
     /// reaches one of them through another CA does not suffice.
     pub fn trusted_cas(&self, domain: &str) -> Result<Option<Vec<Vec<u8>>>> {
-        self.env.read(|txn| {
-            Ok(self.current(txn).and_then(|()| {
-                Ok(self
-                    .cas_in(txn, domain)?
-                    .map(|cas| cas.into_iter().map(<[u8]>::to_vec).collect()))
-            }))
-        })?
+        self.read(|snapshot| {
+            let cas = self.cas_in(snapshot.txn, domain)?;
+            Ok(cas.map(|cas| cas.into_iter().map(<[u8]>::to_vec).collect()))
+        })
     }
 
     fn cas_in<'t>(&self, txn: &'t ReadTxn<'_>, domain: &str) -> Result<Option<Vec<&'t [u8]>>> {
@@ -2045,150 +2172,256 @@ impl Cache {
 
     /// The group that [`group_by_name`](Cache::group_by_name) finds, and how its name matched.
     pub fn group_by_name_matched(&self, name: &str, case: Case) -> Result<Option<(Group, NameMatch)>> {
-        self.by_any_name(|g| (&g.groups, &g.groups_folded), name, case, decode_group, false)
+        self.read(|snapshot| {
+            let found = snapshot.group_by_name_matched(name, case)?;
+            Ok(found.map(|(group, matched)| (group.into(), matched)))
+        })
     }
 
     /// The group whose gid is `gid`.
     pub fn group_by_gid(&self, gid: u32) -> Result<Option<Group>> {
-        self.record(|g| (&g.groups, &g.gids), &gid.to_be_bytes(), decode_group)
+        self.read(|snapshot| Ok(snapshot.group_by_gid(gid)?.map(Group::from)))
     }
 
     /// The group whose SID is `sid`, or else the group whose history holds it, as for
     /// [`user_by_sid`](Cache::user_by_sid). A SID that a user or an object that the build read and does not
     /// serve holds as its own is no group's.
     pub fn group_by_sid(&self, sid: &Sid) -> Result<Option<Group>> {
-        self.record_or(
-            |g| (&g.groups, &g.group_sids, &g.user_sids, &g.group_history),
-            &sid.to_bytes(),
-            decode_group,
-        )
+        self.read(|snapshot| Ok(snapshot.group_by_sid(sid)?.map(Group::from)))
     }
 
     /// The group whose UUID is `uuid`, as [`Identity::uuid`] gives an entry's. An Active Directory group is
     /// found by its `objectGUID`, which [`Uuid::from_guid`] reads as a DC gives it.
     pub fn group_by_uuid(&self, uuid: &Uuid) -> Result<Option<Group>> {
-        self.record(|g| (&g.groups, &g.group_uuids), uuid.as_bytes(), decode_group)
+        self.read(|snapshot| Ok(snapshot.group_by_uuid(uuid)?.map(Group::from)))
+    }
+
+    /// The gids of the groups that list `member` among their members, in rising order. A group lists a user
+    /// by the user's name as the cache serves it, and `member` must be that name exactly. The groups of a
+    /// user need not include its primary group. A name that no group lists has no gids.
+    pub fn gids_of(&self, member: &str) -> Result<Vec<u32>> {
+        self.read(|snapshot| snapshot.gids_of(member))
     }
 
     /// A page of the users, in the order of their names.
     pub fn users(&self, page: &Page<'_>) -> Result<Vec<User>> {
-        self.page(|g| &g.users, page, decode_user)
+        self.read(|snapshot| snapshot.users(page)?.map(|user| Ok(user?.into())).collect())
     }
 
     /// A page of the groups, in the order of their names.
     pub fn groups(&self, page: &Page<'_>) -> Result<Vec<Group>> {
-        self.page(|g| &g.groups, page, decode_group)
+        self.read(|snapshot| snapshot.groups(page)?.map(|group| Ok(group?.into())).collect())
+    }
+}
+
+/// One snapshot of the store, which [`Cache::read`] gives. Its functions answer as those of [`Cache`] do, and
+/// the texts of an entry borrow from the store.
+pub struct Snapshot<'t> {
+    cache: &'t Cache,
+    txn: &'t ReadTxn<'t>,
+    generation: &'t Generation,
+}
+
+impl std::fmt::Debug for Snapshot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'t> Snapshot<'t> {
+    /// As [`Cache::domains`].
+    pub fn domains(&self) -> Result<Vec<String>> {
+        let namings = self.cache.namings(self.txn)?;
+        Ok(namings.into_iter().map(|naming| naming.domain).collect())
+    }
+
+    /// As [`Cache::user_by_name_matched`].
+    pub fn user_by_name_matched(&self, name: &str, case: Case) -> Result<Option<(User<&'t str>, NameMatch)>> {
+        let g = self.generation;
+        self.by_any_name((&g.users, &g.users_folded), name, case, decode_user, true)
+    }
+
+    /// As [`Cache::user_by_uid`].
+    pub fn user_by_uid(&self, uid: u32) -> Result<Option<User<&'t str>>> {
+        let g = self.generation;
+        self.by_key((&g.users, &g.uids), &uid.to_be_bytes(), decode_user)
+    }
+
+    /// As [`Cache::user_by_sid`].
+    pub fn user_by_sid(&self, sid: &Sid) -> Result<Option<User<&'t str>>> {
+        let g = self.generation;
+        self.by_sid(
+            (&g.users, &g.user_sids, &g.group_sids, &g.user_history),
+            sid,
+            decode_user,
+        )
+    }
+
+    /// As [`Cache::user_by_uuid`].
+    pub fn user_by_uuid(&self, uuid: &Uuid) -> Result<Option<User<&'t str>>> {
+        let g = self.generation;
+        self.by_key((&g.users, &g.user_uuids), uuid.as_bytes(), decode_user)
+    }
+
+    /// As [`Cache::group_by_name_matched`].
+    pub fn group_by_name_matched(
+        &self,
+        name: &str,
+        case: Case,
+    ) -> Result<Option<(Group<&'t str>, NameMatch)>> {
+        let g = self.generation;
+        self.by_any_name((&g.groups, &g.groups_folded), name, case, decode_group, false)
+    }
+
+    /// As [`Cache::group_by_gid`].
+    pub fn group_by_gid(&self, gid: u32) -> Result<Option<Group<&'t str>>> {
+        let g = self.generation;
+        self.by_key((&g.groups, &g.gids), &gid.to_be_bytes(), decode_group)
+    }
+
+    /// As [`Cache::group_by_sid`].
+    pub fn group_by_sid(&self, sid: &Sid) -> Result<Option<Group<&'t str>>> {
+        let g = self.generation;
+        self.by_sid(
+            (&g.groups, &g.group_sids, &g.user_sids, &g.group_history),
+            sid,
+            decode_group,
+        )
+    }
+
+    /// As [`Cache::group_by_uuid`].
+    pub fn group_by_uuid(&self, uuid: &Uuid) -> Result<Option<Group<&'t str>>> {
+        let g = self.generation;
+        self.by_key((&g.groups, &g.group_uuids), uuid.as_bytes(), decode_group)
+    }
+
+    /// As [`Cache::gids_of`].
+    pub fn gids_of(&self, member: &str) -> Result<Vec<u32>> {
+        if member.is_empty() {
+            return Ok(Vec::new());
+        }
+        let g = self.generation;
+        let Some(set) = self.txn.get(&g.memberships, name_key(member))? else {
+            return Ok(Vec::new());
+        };
+        let gids = self
+            .txn
+            .get(&g.gid_sets, set)?
+            .ok_or(Error::Record("a member whose gid set is missing"))?;
+        Ok(truenas_xdr::from_bytes_with(gids, Strictness::Strict)?)
+    }
+
+    /// The users of a page, as [`Cache::users`]. Each is read as the iterator comes to it, and the iterator
+    /// ends behind the first error that it gives.
+    pub fn users<'p>(
+        &self,
+        page: &Page<'p>,
+    ) -> Result<impl Iterator<Item = Result<User<&'t str>>> + use<'t, 'p>> {
+        self.page(&self.generation.users, page, decode_user)
+    }
+
+    /// The groups of a page, as [`Cache::groups`]. Each is read as the iterator comes to it, and the iterator
+    /// ends behind the first error that it gives.
+    pub fn groups<'p>(
+        &self,
+        page: &Page<'p>,
+    ) -> Result<impl Iterator<Item = Result<Group<&'t str>>> + use<'t, 'p>> {
+        self.page(&self.generation.groups, page, decode_group)
     }
 
     fn by_any_name<T: Named>(
         &self,
-        dbs: fn(&Generation) -> (&Db, &Db),
+        dbs: (&Db, &Db),
         name: &str,
         case: Case,
-        decode: fn(&[u8]) -> Result<T>,
+        decode: fn(&'t [u8]) -> Result<T>,
         users: bool,
     ) -> Result<Option<(T, NameMatch)>> {
-        self.env.read(|txn| {
-            let find = || -> Result<Option<(T, NameMatch)>> {
-                let generation = self.live(txn)?;
-                if let Some(found) = by_name(txn, dbs(generation), name, case, decode)? {
-                    return Ok(Some(found));
-                }
-                if !name.contains(['\\', '@']) {
-                    return Ok(None);
-                }
-                for (domain, kept) in forms(&self.namings(txn)?, name, users) {
-                    if let Some(found) = by_name(txn, dbs(generation), &kept, case, decode)?
-                        && found.0.domain() == domain
-                    {
-                        return Ok(Some(found));
-                    }
-                }
-                Ok(None)
-            };
-            Ok(find())
-        })?
-    }
-
-    fn record_or<T>(
-        &self,
-        dbs: fn(&Generation) -> (&Db, &Db, &Db, &Db),
-        key: &[u8],
-        decode: fn(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
-        self.env.read(|txn| {
-            let generation = match self.live(txn) {
-                Ok(generation) => generation,
-                Err(err) => return Ok(Err(err)),
-            };
-            let (db, index, other, then) = dbs(generation);
-            let name = match txn.get(index, key)? {
-                Some(name) => Some(name),
-                None if txn.get(other, key)?.is_some() || txn.get(&generation.unserved, key)?.is_some() => {
-                    None
-                }
-                None => txn.get(then, key)?,
-            };
-            Ok(match name {
-                None => Ok(None),
-                Some(name) => txn.get(db, name)?.map(decode).transpose(),
-            })
-        })?
-    }
-
-    fn record<T>(
-        &self,
-        dbs: fn(&Generation) -> (&Db, &Db),
-        key: &[u8],
-        decode: fn(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
-        self.env.read(|txn| {
-            let (db, index) = match self.live(txn) {
-                Ok(generation) => dbs(generation),
-                Err(err) => return Ok(Err(err)),
-            };
-            Ok(match txn.get(index, key)? {
-                None => Ok(None),
-                Some(name) => txn.get(db, name)?.map(decode).transpose(),
-            })
-        })?
-    }
-
-    fn page<T: Named>(
-        &self,
-        db: fn(&Generation) -> &Db,
-        page: &Page<'_>,
-        decode: fn(&[u8]) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let stem = &page.prefix.as_bytes()[..page.prefix.len().min(STEM)];
-        let after = page
-            .after
-            .filter(|after| after.as_bytes() >= page.prefix.as_bytes())
-            .map(name_key);
-        self.env.read(|txn| {
-            let db = match self.live(txn) {
-                Ok(generation) => db(generation),
-                Err(err) => return Ok(Err(err)),
-            };
-            let mut cursor = txn.cursor(db)?;
-            let mut at = resume(&mut cursor, stem, after.as_deref())?;
-            let mut out = Vec::new();
-            while let Some((key, value)) = at {
-                if out.len() >= page.limit || !key.starts_with(stem) {
-                    break;
-                }
-                let entry = decode(value);
-                let within = match &entry {
-                    Ok(entry) => entry.name().starts_with(page.prefix),
-                    Err(_) => true,
-                };
-                if within {
-                    out.push(entry);
-                }
-                at = cursor.next()?;
+        if let Some(found) = by_name(self.txn, dbs, name, case, decode)? {
+            return Ok(Some(found));
+        }
+        if !name.contains(['\\', '@']) {
+            return Ok(None);
+        }
+        for (domain, kept) in forms(&self.cache.namings(self.txn)?, name, users) {
+            if let Some(found) = by_name(self.txn, dbs, &kept, case, decode)?
+                && found.0.domain() == domain
+            {
+                return Ok(Some(found));
             }
-            Ok(out.into_iter().collect())
-        })?
+        }
+        Ok(None)
+    }
+
+    fn by_sid<T>(
+        &self,
+        (db, index, other, then): (&Db, &Db, &Db, &Db),
+        sid: &Sid,
+        decode: fn(&'t [u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let (txn, key) = (self.txn, sid.to_bytes());
+        let name = match txn.get(index, &key)? {
+            Some(name) => Some(name),
+            None if txn.contains_key(other, &key)? => None,
+            None if txn.contains_key(&self.generation.unserved, &key)? => None,
+            None => txn.get(then, &key)?,
+        };
+        self.named(db, name, decode)
+    }
+
+    fn by_key<T>(
+        &self,
+        (db, index): (&Db, &Db),
+        key: &[u8],
+        decode: fn(&'t [u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.named(db, self.txn.get(index, key)?, decode)
+    }
+
+    fn named<T>(&self, db: &Db, name: Option<&[u8]>, decode: fn(&'t [u8]) -> Result<T>) -> Result<Option<T>> {
+        match name {
+            Some(name) => self.txn.get(db, name)?.map(decode).transpose(),
+            None => Ok(None),
+        }
+    }
+
+    fn page<'p, T: Named>(
+        &self,
+        db: &Db,
+        page: &Page<'p>,
+        decode: fn(&'t [u8]) -> Result<T>,
+    ) -> Result<impl Iterator<Item = Result<T>> + use<'t, 'p, T>> {
+        let Page { after, prefix, limit } = *page;
+        let stem = &prefix.as_bytes()[..prefix.len().min(STEM)];
+        let after = after
+            .filter(|after| after.as_bytes() >= prefix.as_bytes())
+            .map(name_key);
+        let mut cursor = self.txn.cursor(db)?;
+        let mut first = Some(resume(&mut cursor, stem, after.as_deref())?);
+        let mut ended = false;
+        let entries = iter::from_fn(move || {
+            if ended {
+                return None;
+            }
+            let found = match first.take() {
+                Some(first) => Ok(first),
+                None => cursor.next(),
+            };
+            let entry = match found {
+                Ok(Some((key, value))) if key.starts_with(stem) => Some(decode(value)),
+                Ok(_) => None,
+                Err(err) => Some(Err(err.into())),
+            };
+            ended = !matches!(entry, Some(Ok(_)));
+            entry
+        });
+        let within = move |entry: &Result<T>| match entry {
+            Ok(entry) => entry.name().starts_with(prefix),
+            Err(_) => true,
+        };
+        Ok(entries.filter(within).take(limit))
     }
 }
 
@@ -2316,12 +2549,18 @@ fn encode_group(group: &Group) -> Result<Vec<u8>> {
     })?)
 }
 
-fn by_name<T: Named>(
-    txn: &ReadTxn<'_>,
+fn folded_record(value: &[u8]) -> Result<(&[u8], &[u8])> {
+    value
+        .split_at_checked(size_of::<u32>())
+        .ok_or(Error::Record("a folded name that is cut off"))
+}
+
+fn by_name<'t, T: Named>(
+    txn: &'t ReadTxn<'_>,
     (db, folded): (&Db, &Db),
     name: &str,
     case: Case,
-    decode: fn(&[u8]) -> Result<T>,
+    decode: fn(&'t [u8]) -> Result<T>,
 ) -> Result<Option<(T, NameMatch)>> {
     if name.is_empty() {
         return Ok(None);
@@ -2329,8 +2568,9 @@ fn by_name<T: Named>(
     if let Some(bytes) = txn.get(db, name_key(name))? {
         return decode(bytes).map(|found| Some((found, NameMatch::Exact)));
     }
-    if let Some(value) = txn.get(folded, folded_key(name))? {
-        let key = value.get(size_of::<u32>()..).unwrap_or_default();
+    let wanted = folded_key(name);
+    if let Some(value) = txn.get(folded, &wanted)? {
+        let (_, key) = folded_record(value)?;
         let bytes = txn
             .get(db, key)?
             .ok_or(Error::Record("an alias whose entry is missing"))?;
@@ -2339,15 +2579,15 @@ fn by_name<T: Named>(
     if case == Case::Sensitive {
         return Ok(None);
     }
-    let start = folded_start(name);
+    let start = &wanted[..DIGEST_LEN];
     let mut matches = Vec::new();
     let mut cursor = txn.cursor(folded)?;
     let mut at = cursor.seek(start)?;
     while let Some((key, value)) = at {
-        if !key.starts_with(&start) {
+        if !key.starts_with(start) {
             break;
         }
-        let (kind, key) = value.split_at(size_of::<u32>());
+        let (kind, key) = folded_record(value)?;
         if (case == Case::Insensitive || kind == DS_AD.to_be_bytes()) && !matches.contains(&key) {
             matches.push(key);
         }
@@ -2468,29 +2708,29 @@ fn decode_domains(bytes: &[u8]) -> Result<Vec<Naming>> {
         .collect())
 }
 
-fn decode_user(bytes: &[u8]) -> Result<User> {
+fn decode_user(bytes: &[u8]) -> Result<User<&str>> {
     let record: UserRecord<'_> = truenas_xdr::from_bytes_with(bytes, Strictness::Strict)?;
     Ok(User {
-        domain: record.domain.to_owned(),
-        name: record.name.to_owned(),
+        domain: record.domain,
+        name: record.name,
         uid: record.uid,
         gid: record.gid,
-        gecos: record.gecos.to_owned(),
-        home: record.home.to_owned(),
-        shell: record.shell.to_owned(),
-        display_name: record.display_name.map(str::to_owned),
-        principal: record.principal.map(str::to_owned),
+        gecos: record.gecos,
+        home: record.home,
+        shell: record.shell,
+        display_name: record.display_name,
+        principal: record.principal,
         identity: identity(&record.identity)?,
     })
 }
 
-fn decode_group(bytes: &[u8]) -> Result<Group> {
+fn decode_group(bytes: &[u8]) -> Result<Group<&str>> {
     let record: GroupRecord<'_> = truenas_xdr::from_bytes_with(bytes, Strictness::Strict)?;
     Ok(Group {
-        domain: record.domain.to_owned(),
-        name: record.name.to_owned(),
+        domain: record.domain,
+        name: record.name,
         gid: record.gid,
-        members: record.members.into_iter().map(str::to_owned).collect(),
+        members: record.members,
         identity: identity(&record.identity)?,
     })
 }
@@ -2504,8 +2744,8 @@ mod tests {
 
     use super::{
         Account, Cache, Case, GROUPS_FOLDED, META, META_GENERATION, META_VERSION, Member, NameMatch, Naming,
-        NamingKind, Page, Staged, Staging, USERS_FOLDED, VERSION, decode_group, decode_user, encode_group,
-        encode_user, options, write,
+        NamingKind, Page, Staged, Staging, USERS, USERS_FOLDED, VERSION, decode_group, decode_user,
+        encode_group, encode_user, options, write,
     };
     use crate::error::Error;
     use crate::mirror::State;
@@ -2751,6 +2991,7 @@ mod tests {
         let mut staging = Staging::begin(path).unwrap();
         staging.chunk = 1;
         staging.flatten = 1;
+        staging.held = 1;
         staging
     }
 
@@ -2775,6 +3016,35 @@ mod tests {
         Page {
             limit: usize::MAX,
             ..Page::default()
+        }
+    }
+
+    fn live(env: &Env, name: &str) -> Db {
+        let meta = Db::open(env, META).unwrap();
+        let generation = env
+            .read(|txn| Ok(txn.get(&meta, META_GENERATION)?.unwrap().to_vec()))
+            .unwrap();
+        Db::open(env, &format!("{name}.{}", generation[3])).unwrap()
+    }
+
+    fn held(env: &Env, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let held = live(env, name).iter().unwrap();
+        held.collect::<truenas_mdb::Result<_>>().unwrap()
+    }
+
+    fn memberships(path: &std::path::Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let env = Env::open_with(path, &options()).unwrap();
+        let sets: HashMap<_, _> = held(&env, super::GID_SETS).into_iter().collect();
+        let members = held(&env, super::MEMBERSHIPS).into_iter();
+        members
+            .map(|(member, set)| (member, sets[&set].clone()))
+            .collect()
+    }
+
+    fn stale<T: std::fmt::Debug>(read: crate::error::Result<T>) -> std::path::PathBuf {
+        match read {
+            Err(Error::Stale(path)) => path,
+            other => panic!("{other:?}"),
         }
     }
 
@@ -2833,6 +3103,188 @@ mod tests {
                 ("q".to_owned(), held(&[])),
             ]
         );
+    }
+
+    /// The store's layout in the crate doc: `memberships` holds the number of a set for each member, and
+    /// `gid_sets` holds that set as a count and the gids in rising order. They are the gids of the groups
+    /// that list the member at any depth, and a name that begins another finds only its own.
+    #[test]
+    fn the_gids_of_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let mut staging = finest(&path);
+        let users = [("a", 1), ("ab", 2), ("abc", 3), ("b", 4)]
+            .map(|(name, uid)| by_dn(&format!("uid={name}"), user(name, uid, None)));
+        staging.add_users(&users, &[]).unwrap();
+        staging.index_users().unwrap();
+        staging
+            .add_groups(
+                &[
+                    staged("cn=few", Some(group("few", 256)), &["uid=abc", "uid=ab"]),
+                    staged("cn=big", Some(group("big", 65_536)), &["uid=ab"]),
+                    staged("cn=low", Some(group("low", 2)), &["uid=ab", "uid=a"]),
+                ],
+                &[],
+            )
+            .unwrap();
+        staging
+            .add_groups(
+                &[
+                    staged("cn=ten", Some(group("ten", 10)), &["cn=few"]),
+                    staged("cn=top", Some(group("top", 16_777_216)), &["uid=b", "cn=ten"]),
+                    staged("cn=none", Some(group("none", 7)), &[]),
+                ],
+                &[],
+            )
+            .unwrap();
+        staging.end_domain().unwrap();
+        staging.finish().unwrap();
+        staging.commit(&[], &[], &[]).unwrap();
+        let held = |member: &str, gids: &[[u8; 4]]| (member.as_bytes().to_vec(), gids.concat());
+        assert_eq!(
+            memberships(&path),
+            [
+                held("a", &[[0, 0, 0, 1], [0, 0, 0, 2]]),
+                held(
+                    "ab",
+                    &[
+                        [0, 0, 0, 5],
+                        [0, 0, 0, 2],
+                        [0, 0, 0, 10],
+                        [0, 0, 1, 0],
+                        [0, 1, 0, 0],
+                        [1, 0, 0, 0],
+                    ]
+                ),
+                held("abc", &[[0, 0, 0, 3], [0, 0, 0, 10], [0, 0, 1, 0], [1, 0, 0, 0]]),
+                held("b", &[[0, 0, 0, 1], [1, 0, 0, 0]]),
+            ]
+        );
+        let cache = Cache::open(&path).unwrap();
+        let gids = |member: &str| cache.gids_of(member).unwrap();
+        assert_eq!(gids("ab"), [2, 10, 256, 65_536, 16_777_216]);
+        assert_eq!(gids("a"), [2]);
+        assert_eq!(gids("abc"), [10, 256, 16_777_216]);
+        assert_eq!(gids("b"), [16_777_216]);
+        for none in ["", "c", "abcd", "few", "none"] {
+            assert_eq!(gids(none), [0u32; 0], "{none}");
+        }
+    }
+
+    /// The store in the crate doc: the members that the same groups list have one set between them, and those
+    /// of two ranges of names have none. What a build stages of the sets is gone once it has written them.
+    #[test]
+    fn members_of_the_same_groups_share_a_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["u1", "u2", "u3", "u4", "u5"];
+        let users = names.map(|name| by_dn(name, user(name, name.as_bytes()[1].into(), None)));
+        let groups = [
+            staged("all", Some(group("all", 1)), &names),
+            staged("odd", Some(group("odd", 2)), &["u1", "u3", "u5"]),
+            staged("one", Some(group("one", 3)), &["u5"]),
+        ];
+        for (held_at_once, sets) in [(super::MEMBER_BYTES, 3), (300, 5), (1, 5)] {
+            let path = dir.path().join(format!("cache-{held_at_once}"));
+            let mut staging = Staging::begin(&path).unwrap();
+            staging.held = held_at_once;
+            staging.add_users(&users, &[]).unwrap();
+            staging.index_users().unwrap();
+            staging.add_groups(&groups, &[]).unwrap();
+            staging.end_domain().unwrap();
+            staging.finish().unwrap();
+            let kept = |db: &Db| db.stat().unwrap().entries;
+            assert_eq!(kept(&staging.generation.gid_sets), sets, "{held_at_once}");
+            assert_eq!(kept(&staging.stage.links), 0, "{held_at_once}");
+            staging.commit(&[], &[], &[]).unwrap();
+            let cache = Cache::open(&path).unwrap();
+            assert_eq!(
+                names.map(|name| cache.gids_of(name).unwrap()),
+                [vec![1, 2], vec![1], vec![1, 2], vec![1], vec![1, 2, 3]],
+                "{held_at_once}"
+            );
+        }
+    }
+
+    /// The docs of [`Cache::gids_of`]: a name that no group lists has no gids. An empty name is one, whatever
+    /// account of a group has it, and the group's other members keep their gids.
+    #[test]
+    fn a_member_with_an_empty_name_has_no_gids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let mut staging = finest(&path);
+        let account = |name: &str| super::Account {
+            dn: format!("uid={name}"),
+            name: name.to_owned(),
+            user: None,
+            member: true,
+            primary: None,
+            aliases: Vec::new(),
+        };
+        staging.add_accounts(&[account(""), account("ann")], &[]).unwrap();
+        staging.index_users().unwrap();
+        staging
+            .add_groups(&[staged("cn=g", Some(group("g", 10)), &["uid=", "uid=ann"])], &[])
+            .unwrap();
+        staging.end_domain().unwrap();
+        staging.finish().unwrap();
+        staging.commit(&[], &[], &[]).unwrap();
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(cache.gids_of("").unwrap(), [0u32; 0]);
+        assert_eq!(cache.gids_of("ann").unwrap(), [10]);
+    }
+
+    #[test]
+    fn a_member_whose_set_is_missing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        write(&path, &[], &[group("g", 10)], &[]).unwrap();
+        let env = Env::open_with(&path, &options()).unwrap();
+        live(&env, super::GID_SETS).clear().unwrap();
+        let read = Cache::open(&path).unwrap().gids_of("a1");
+        assert!(
+            matches!(read, Err(Error::Record("a member whose gid set is missing"))),
+            "{read:?}"
+        );
+    }
+
+    /// The names' keys in the crate doc: a member's name of up to 506 bytes is its key in `memberships`, and
+    /// a longer one's key is its first 473 bytes, the byte 0xFF and its SHA-256.
+    #[test]
+    fn the_gids_of_a_member_with_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let (whole, cut) = ("w".repeat(506), "w".repeat(507));
+        let shared = "l".repeat(590);
+        let (first, second) = (format!("{shared}0123456789"), format!("{shared}9876543210"));
+        let listing = |name: &str, gid: u32, members: &[&str]| Group {
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+            ..group(name, gid)
+        };
+        let groups = [
+            listing("g1", 1, &[&whole, &first]),
+            listing("g2", 2, &[&cut, &second]),
+            listing("g3", 3, &[&whole, &cut, &first, &second]),
+        ];
+        write(&path, &[], &groups, &[]).unwrap();
+        let cut_key = |name: &str| [&name.as_bytes()[..473], &[0xff], &sha256(name.as_bytes())].concat();
+        let held = |key: Vec<u8>, gid: u8| (key, vec![0, 0, 0, 2, 0, 0, 0, gid, 0, 0, 0, 3]);
+        let mut expected = [
+            held(whole.clone().into_bytes(), 1),
+            held(cut_key(&cut), 2),
+            held(cut_key(&first), 1),
+            held(cut_key(&second), 2),
+        ];
+        expected.sort();
+        assert_eq!(memberships(&path), expected);
+        let cache = Cache::open(&path).unwrap();
+        let gids = |member: &str| cache.gids_of(member).unwrap();
+        assert_eq!(gids(&whole), [1, 3]);
+        assert_eq!(gids(&cut), [2, 3]);
+        assert_eq!(gids(&first), [1, 3]);
+        assert_eq!(gids(&second), [2, 3]);
+        for none in ["w".repeat(505), "w".repeat(508), shared] {
+            assert_eq!(gids(&none), [0u32; 0], "{}", none.len());
+        }
     }
 
     #[test]
@@ -2981,7 +3433,7 @@ mod tests {
             ];
             let groups = [
                 staged("cn=g", Some(group("g", 10)), &["uid=f", "uid=s", "uid=k"]),
-                staged("cn=h1", Some(group("h1", 20)), &[]),
+                staged("cn=h1", Some(group("h1", 20)), &["uid=k"]),
                 staged("cn=h2", Some(group("h2", 20)), &[]),
             ];
             if apart {
@@ -3018,6 +3470,14 @@ mod tests {
             let held = cache.group_by_name("g", Case::Sensitive).unwrap().unwrap();
             assert_eq!(held.members, ["k"], "{apart}");
             assert_eq!(cache.group_by_gid(20).unwrap(), None, "{apart}");
+            assert_eq!(cache.gids_of("k").unwrap(), [10], "{apart}");
+            for passed_over in ["f", "s", "x"] {
+                assert_eq!(
+                    cache.gids_of(passed_over).unwrap(),
+                    [0u32; 0],
+                    "{apart} {passed_over}"
+                );
+            }
         }
     }
 
@@ -3038,6 +3498,68 @@ mod tests {
         write(&path, &[user("new", 2, None)], &[], &[]).unwrap();
         assert_eq!(names(cache.users(&all()).unwrap()), ["new"]);
         assert_eq!(cache.user_by_name("old", Case::Sensitive).unwrap(), None);
+    }
+
+    /// The docs of `Snapshot::users` and `Snapshot::groups`: a listing ends behind the first error that it
+    /// gives.
+    #[test]
+    fn a_listing_ends_behind_its_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let users = [user("ann", 1, None), user("bo", 2, None), user("cy", 3, None)];
+        write(&path, &users, &[group("g", 10), group("h", 11)], &[]).unwrap();
+        let env = Env::open_with(&path, &options()).unwrap();
+        let (held, groups) = (live(&env, USERS), live(&env, super::GROUPS));
+        env.write(|txn| {
+            txn.put(&held, b"bo", [0xff])?;
+            txn.put(&groups, b"g", [0xff])
+        })
+        .unwrap();
+        let cache = Cache::open(&path).unwrap();
+        let listed = cache.read(|snapshot| {
+            let users = snapshot.users(&all())?;
+            let users = users.map(|user| user.ok().map(|user| user.name.to_owned()));
+            let groups = snapshot.groups(&all())?;
+            let groups = groups.map(|group| group.ok().map(|group| group.name.to_owned()));
+            Ok::<_, Error>((users.collect::<Vec<_>>(), groups.collect::<Vec<_>>()))
+        });
+        assert_eq!(listed.unwrap(), (vec![Some("ann".to_owned()), None], vec![None]));
+    }
+
+    /// The docs of [`Cache::read`] and [`Snapshot`]: a build that is kept in the meantime changes nothing in
+    /// a snapshot, an entry's texts are the store's own, and the cache itself is not asked within a read.
+    #[test]
+    fn a_snapshot_is_of_one_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let ann = user("ann", 1, Some("S-1-5-21-1-1001"));
+        let users = [ann.clone(), user("bo", 2, None)];
+        write(&path, &users, &[group("g", 10)], &[naming("d")]).unwrap();
+        let cache = Cache::open(&path).unwrap();
+        cache
+            .read(|snapshot| {
+                let found = snapshot.user_by_uid(1)?.unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| write(&path, &[user("cy", 3, None)], &[], &[naming("e")]).unwrap());
+                });
+                assert_eq!(User::from(found.clone()), ann);
+                let again = snapshot.user_by_sid(&sid("S-1-5-21-1-1001"))?.unwrap();
+                assert!(std::ptr::eq(again.name, found.name));
+                let named = snapshot.user_by_name_matched("ann", Case::Sensitive)?;
+                assert_eq!(named, Some((found, NameMatch::Exact)));
+                let listed = snapshot.users(&all())?.map(|user| Ok(user?.name));
+                assert_eq!(listed.collect::<Result<Vec<_>, Error>>()?, ["ann", "bo"]);
+                let listed = snapshot.groups(&all())?.map(|found| Ok(Group::from(found?)));
+                assert_eq!(listed.collect::<Result<Vec<_>, Error>>()?, [group("g", 10)]);
+                assert_eq!(snapshot.gids_of("a1")?, [10]);
+                assert_eq!(snapshot.domains()?, ["d"]);
+                assert!(matches!(cache.user_by_uid(1), Err(Error::Store(_))));
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        assert_eq!(names(cache.users(&all()).unwrap()), ["cy"]);
+        assert_eq!(cache.gids_of("a1").unwrap(), [0u32; 0]);
+        assert_eq!(cache.domains().unwrap(), ["e"]);
     }
 
     /// The store in the crate doc: before another build can begin, one transaction names a build's
@@ -3071,7 +3593,8 @@ mod tests {
     fn a_build_replaces_the_last() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache");
-        write(&path, &[user("a", 1, None), user("b", 2, None)], &[], &[]).unwrap();
+        let users = [user("a", 1, None), user("b", 2, None)];
+        write(&path, &users, &[group("g", 10)], &[]).unwrap();
         write(&path, &[user("c", 3, None)], &[], &[]).unwrap();
         let cache = Cache::open(&path).unwrap();
         let all = Page {
@@ -3080,6 +3603,9 @@ mod tests {
         };
         assert_eq!(names(cache.users(&all).unwrap()), ["c"]);
         assert_eq!(cache.user_by_uid(1).unwrap(), None);
+        assert_eq!(cache.gids_of("a1").unwrap(), [0u32; 0]);
+        write(&path, &[user("c", 3, None)], &[group("h", 11)], &[]).unwrap();
+        assert_eq!(cache.gids_of("a1").unwrap(), [11]);
     }
 
     /// The records in the crate doc hold no NUL in a text: an entry with one is passed over and said so, a
@@ -3590,12 +4116,6 @@ mod tests {
     /// kept refuses every read until the version is this crate's again.
     #[test]
     fn a_reader_open_across_a_change_of_version() {
-        fn stale<T: std::fmt::Debug>(read: crate::error::Result<T>) -> std::path::PathBuf {
-            match read {
-                Err(Error::Stale(path)) => path,
-                other => panic!("{other:?}"),
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache");
         let sid_text = "S-1-5-21-1-2-3-1104";
@@ -3622,6 +4142,40 @@ mod tests {
         assert_eq!(stale(cache.user_by_uid(2)), held);
         version(&version_of(VERSION, (major, minor, update)));
         assert_eq!(alice().as_deref(), Some("alice"));
+    }
+
+    /// The store in the crate doc: a build over a store of another version begins from an empty store, so a
+    /// cache that was opened before it refuses every read from then on, and the path holds no build until
+    /// that one is kept.
+    #[test]
+    fn a_reader_open_while_another_version_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        let sid_text = "S-1-5-21-1-2-3-1104";
+        write(&path, &[user("alice", 2, Some(sid_text))], &[], &[naming("d")]).unwrap();
+        let cache = Cache::open(&path).unwrap();
+        assert_eq!(names(cache.users(&all()).unwrap()), ["alice"]);
+        let env = Env::open_with(&path, &options()).unwrap();
+        let meta = Db::open(&env, META).unwrap();
+        let (major, minor, update) = char::UNICODE_VERSION;
+        let another = version_of(VERSION + 1, (major, minor, update));
+        env.write(|txn| txn.put(&meta, META_VERSION, &another)).unwrap();
+        let staging = Staging::begin(&path).unwrap();
+        let held = path.canonicalize().unwrap();
+        assert_eq!(stale(cache.user_by_uid(2)), held);
+        assert_eq!(stale(cache.user_by_sid(&sid(sid_text))), held);
+        assert_eq!(stale(cache.user_by_name("alice", Case::Sensitive)), held);
+        assert_eq!(stale(cache.users(&all())), held);
+        assert_eq!(stale(cache.groups(&all())), held);
+        assert_eq!(stale(cache.domains()), held);
+        assert_eq!(stale(cache.trusted_cas("d")), held);
+        drop(staging);
+        assert_eq!(stale(cache.user_by_uid(2)), held);
+        let opened = Cache::open(&path);
+        assert!(
+            matches!(opened, Err(Error::Record("no build has been kept here"))),
+            "{opened:?}"
+        );
     }
 
     /// The store in the crate doc: a build over a store of another version, of the layout or of the Unicode
@@ -3776,24 +4330,6 @@ mod tests {
         )
         .unwrap();
         let env = Env::open_with(&path, &options()).unwrap();
-        let meta = Db::open(&env, META).unwrap();
-        let live = env
-            .read(|txn| Ok(txn.get(&meta, META_GENERATION)?.unwrap().to_vec()))
-            .unwrap();
-        let held = |name: &str| {
-            let db = Db::open(&env, &format!("{name}.{}", live[3])).unwrap();
-            env.read(|txn| {
-                let mut cursor = txn.cursor(&db)?;
-                let mut held = Vec::new();
-                let mut at = cursor.seek(b"")?;
-                while let Some((key, value)) = at {
-                    held.push((key.to_vec(), value.to_vec()));
-                    at = cursor.next()?;
-                }
-                Ok(held)
-            })
-            .unwrap()
-        };
         let key = |folded: &str, name: &str| [sha256(folded.as_bytes()), sha256(name.as_bytes())].concat();
         let value = |kind: u8, name: &str| [&[0, 0, 0, kind][..], name.as_bytes()].concat();
         let mut users = vec![
@@ -3801,8 +4337,40 @@ mod tests {
             (key("carol", "Carol"), value(3, "Carol")),
         ];
         users.sort();
-        assert_eq!(held(USERS_FOLDED), users);
-        assert_eq!(held(GROUPS_FOLDED), [(key("ops", "Ops"), value(2, "Ops"))]);
+        assert_eq!(held(&env, USERS_FOLDED), users);
+        assert_eq!(held(&env, GROUPS_FOLDED), [(key("ops", "Ops"), value(2, "Ops"))]);
+    }
+
+    /// The store's layout in the crate doc: a folded name leads to the kind of its entry's domain and then
+    /// to the entry's key, so a value that ends before its key is a damaged record.
+    #[test]
+    fn a_folded_record_that_is_cut_off() {
+        fn cut<T: std::fmt::Debug>(read: crate::error::Result<T>) {
+            assert!(
+                matches!(read, Err(Error::Record("a folded name that is cut off"))),
+                "{read:?}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache");
+        write(&path, &[ad("AD\\Bob", 1)], &[group("Ops", 7)], &[]).unwrap();
+        let env = Env::open_with(&path, &options()).unwrap();
+        let key = |folded: &str, name: &str| [sha256(folded.as_bytes()), sha256(name.as_bytes())].concat();
+        let (users, groups) = (live(&env, USERS_FOLDED), live(&env, GROUPS_FOLDED));
+        env.write(|txn| {
+            txn.put(&users, key("ad\\bob", "AD\\Bob"), [0, 0])?;
+            txn.put(&groups, key("ops", "Ops"), [])?;
+            txn.put(&groups, key("ops", "oPs"), [0, 0, 0])
+        })
+        .unwrap();
+        let cache = Cache::open(&path).unwrap();
+        cut(cache.user_by_name("ad\\BOB", Case::Daemon));
+        cut(cache.user_by_name("ad\\BOB", Case::Insensitive));
+        cut(cache.group_by_name("OPS", Case::Insensitive));
+        cut(cache.group_by_name("oPs", Case::Sensitive));
+        assert_eq!(cache.user_by_name("ad\\BOB", Case::Sensitive).unwrap(), None);
+        let bob = cache.user_by_name("AD\\Bob", Case::Daemon).unwrap();
+        assert_eq!(bob.map(|user| user.uid), Some(1));
     }
 
     /// RFC 4506 and [MS-DTYP] 2.4.2.2.
@@ -3837,7 +4405,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(encode_user(&ad_user()).unwrap(), bytes);
-        assert_eq!(decode_user(&bytes).unwrap(), ad_user());
+        assert_eq!(User::from(decode_user(&bytes).unwrap()), ad_user());
     }
 
     /// RFC 4506 and the `user_record` of the crate doc, whose principal is an optional text.
@@ -3867,7 +4435,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(encode_user(&viewed).unwrap(), bytes);
-        assert_eq!(decode_user(&bytes).unwrap(), viewed);
+        assert_eq!(User::from(decode_user(&bytes).unwrap()), viewed);
     }
 
     /// RFC 4506.
@@ -4097,7 +4665,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(encode_group(&group).unwrap(), bytes);
-        assert_eq!(decode_group(&bytes).unwrap(), group);
+        assert_eq!(Group::from(decode_group(&bytes).unwrap()), group);
     }
 
     /// RFC 4122 §3.
@@ -4176,7 +4744,7 @@ mod tests {
             };
             let bytes = [&head[..], &tail].concat();
             assert_eq!(encode_group(&group).unwrap(), bytes, "{group:?}");
-            assert_eq!(decode_group(&bytes).unwrap(), group);
+            assert_eq!(Group::from(decode_group(&bytes).unwrap()), group);
         }
     }
 

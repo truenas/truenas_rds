@@ -31,7 +31,7 @@ env:
     valgrind --error-exitcode=99 --leak-check=full
     --errors-for-leak-kinds=definite --quiet --fair-sched=yes
     --trace-children=yes
-    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify
+    --trace-children-skip=*/krb5kdc,*/kadmind,*/kadmin.local,*/kdb5_util,*/kinit,*/slapd,*/slapadd,*/openssl,*/unshare,*/setpriv,*/net,*/pdbedit,*/ldbmodify,*/cc,*/python3
 
 # Every cargo step passes --locked: Cargo.lock is committed, so a lockfile that
 # has drifted from the manifests fails here rather than being rewritten in
@@ -92,6 +92,18 @@ jobs:
       run: cargo doc --workspace --no-deps --locked
       env:
         RUSTDOCFLAGS: "-D warnings"
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    # The version is stated, because ruff's checks change from one version to
+    # the next.
+    - name: ruff
+      run: |
+        python -m pip install ruff==0.16.0
+        ruff check crates/truenas_dsd_capi/python
+        ruff format --check crates/truenas_dsd_capi/python
 
   test:
     name: build + test (stable)
@@ -167,6 +179,7 @@ jobs:
         TRUENAS_DS_REQUIRE_KDC: "1"
         TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_DSD_REQUIRE_PYTHON: "1"
         TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
         TRUENAS_IPA_REQUIRE_HTTPS: "1"
@@ -251,6 +264,7 @@ jobs:
         TRUENAS_DS_REQUIRE_KDC: "1"
         TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_DSD_REQUIRE_PYTHON: "1"
         TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
         TRUENAS_IPA_REQUIRE_HTTPS: "1"
@@ -314,6 +328,7 @@ jobs:
         TRUENAS_DS_REQUIRE_KDC: "1"
         TRUENAS_AD_REQUIRE_KDC: "1"
         TRUENAS_REQUIRE_IO_URING: "1"
+        TRUENAS_DSD_REQUIRE_PYTHON: "1"
         TRUENAS_REQUIRE_KTLS: "1"
         TRUENAS_LDAP_REQUIRE_KTLS: "1"
         TRUENAS_IPA_REQUIRE_HTTPS: "1"

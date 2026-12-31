@@ -9,7 +9,7 @@ mod join;
 mod peer;
 
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use truenas_gssapi::{AcceptorCred, Context, OwningAcceptor, Step};
 use truenas_ldap::ResultCode;
 use truenas_ldap::message::{Authentication, BindResponse, LdapResult, Message, ModifyOperation, Op};
 use truenas_testkit::event_loop::{new_loop, turn_until, wait};
+use truenas_testkit::framed;
 use truenas_testkit::kdc::{REALM, Realm, Tools};
 
 use peer::Peer;
@@ -101,11 +102,7 @@ fn child() {
 impl Peer {
     /// RFC 4422 §3.7: one buffer of the security layer, after its length in four octets of network order.
     fn buffer(&mut self) -> Option<Vec<u8>> {
-        let mut length = [0; 4];
-        self.0.read_exact(&mut length).ok()?;
-        let mut token = vec![0; usize::try_from(u32::from_be_bytes(length)).unwrap()];
-        self.0.read_exact(&mut token).ok()?;
-        Some(token)
+        framed::message(&mut self.0)
     }
 
     fn bind(&mut self) -> (i32, Vec<u8>) {

@@ -75,8 +75,8 @@ pub enum Error {
     Busy(&'static str),
     /// Another build of the cache at the path is under way.
     Building(PathBuf),
-    /// A build of another version of this crate has rewritten the cache at the path since it was opened. The
-    /// cache must be opened again.
+    /// A build of another version of this crate has cleared or rewritten the cache at the path since it was
+    /// opened. The cache must be opened again.
     Stale(PathBuf),
     /// The file that a build holds locked could not be opened or locked.
     Lock(std::io::Error),
